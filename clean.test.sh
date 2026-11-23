@@ -1635,8 +1635,8 @@ esac
 # does not, and the single-word control still flags exactly as before.
 DC_DIR="$TMP_ROOT/dead-cask"
 mkdir -p "$DC_DIR/apps/Present Multi.app"
-cat > "$DC_DIR/brew" <<'EOF'
-#!/usr/bin/env bash
+printf '#!%s\n' "$(command -v bash)" > "$DC_DIR/brew"
+cat >> "$DC_DIR/brew" <<'EOF'
 if [ "$1" = list ]; then printf '%s\n' dead-multi present-multi single-word; exit 0; fi
 if [ "$1" = info ]; then
   case "$3" in

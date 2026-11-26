@@ -599,13 +599,15 @@ agent_answers() {
         bound=${HEALTH_TIMEOUT:-60}
       fi
       limit=$(( SECONDS + bound ))
-      (eval "$cmd") >/dev/null 2>&1 &
+      # Give the probe its own session so timeout cleanup can stop descendants
+      # too; killing only the eval shell leaves commands it started running.
+      python3 -c 'import os, sys; os.setsid(); os.execlp("zsh", "zsh", "-c", sys.argv[1])' "$cmd" >/dev/null 2>&1 &
       pid=$!
       while kill -0 "$pid" 2>/dev/null; do
         if (( SECONDS >= limit )); then
-          kill "$pid" 2>/dev/null
+          python3 -c 'import os, signal, sys; os.killpg(int(sys.argv[1]), signal.SIGTERM)' "$pid" 2>/dev/null || true
           sleep 1
-          kill -9 "$pid" 2>/dev/null
+          python3 -c 'import os, signal, sys; os.killpg(int(sys.argv[1]), signal.SIGKILL)' "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null
           echo "health check timed out after ${bound}s: $cmd" >&2
           return 1

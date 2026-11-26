@@ -312,6 +312,18 @@ EOF
     *) fail "agent_answers timeout diagnostic did not name the hung check (got: $AGENT_ERR)" ;;
   esac
 
+  # A timed-out wrapper must not leave a command it launched alive (#2221).
+  # The delayed marker makes descendant survival observable without relying
+  # on platform-specific process-table or zombie-state behavior.
+  rm -f "$AGENT_RUN/child-survived"
+  agent_case "cmd:sh -c 'sleep 2; echo survived > $AGENT_RUN/child-survived' & wait" "1"
+  sleep 3
+  if [ ! -e "$AGENT_RUN/child-survived" ]; then
+    ok "agent_answers timeout terminates descendants of the health check (#2221)"
+  else
+    fail "agent_answers timeout left a descendant running after it returned (#2221)"
+  fi
+
   agent_case "cmd:sleep 30" "3"
   if [ "$AGENT_STATUS" -eq 1 ] && [ "$AGENT_ELAPSED" -lt 15 ]; then
     ok "agent_answers hung check is bounded by HEALTH_TIMEOUT=3 when that is smaller (#2101)"

@@ -2098,8 +2098,26 @@ rec {
             mcpx-runtime = inputs.openchamber.inputs.opencode.packages.aarch64-darwin.mcpx.override {
               doCheck = false;
             };
-            host = inputs.self.darwinConfigurations.MGM9JJ4V3R.extendModules {
-              modules = [ { services.mcpx.package = pkgs.lib.mkForce mcpx-runtime; } ];
+            baseHost = inputs.self.darwinConfigurations.MGM9JJ4V3R;
+            # services.mcpx.package is not the only reference: the same
+            # CLI is also installed via environment.systemPackages
+            # (systemPackages.nix), so the activation text pulls the
+            # original mcpx — with its full checkPhase — alongside the
+            # override. Swap every copy of it for the check-skipped
+            # runtime so only one mcpx builds here. Matched by output
+            # path against the already-evaluated base host (referencing
+            # the extended config here would recurse).
+            origMcpxOut = baseHost.config.services.mcpx.package.outPath;
+            systemPackages' =
+              builtins.filter (p: (p.outPath or "") != origMcpxOut) baseHost.config.environment.systemPackages
+              ++ [ mcpx-runtime ];
+            host = baseHost.extendModules {
+              modules = [
+                {
+                  services.mcpx.package = pkgs.lib.mkForce mcpx-runtime;
+                  environment.systemPackages = pkgs.lib.mkForce systemPackages';
+                }
+              ];
             };
             activation = host.config.system.activationScripts;
             extra = pkgs.writeText "extra-activation" activation.extraActivation.text;

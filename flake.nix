@@ -2098,24 +2098,26 @@ rec {
             mcpx-runtime = inputs.openchamber.inputs.opencode.packages.aarch64-darwin.mcpx.override {
               doCheck = false;
             };
-            baseHost = inputs.self.darwinConfigurations.MGM9JJ4V3R;
-            # services.mcpx.package is not the only reference: the same
-            # CLI is also installed via environment.systemPackages
-            # (systemPackages.nix), so the activation text pulls the
-            # original mcpx — with its full checkPhase — alongside the
-            # override. Swap every copy of it for the check-skipped
-            # runtime so only one mcpx builds here. Matched by output
-            # path against the already-evaluated base host (referencing
-            # the extended config here would recurse).
-            origMcpxOut = baseHost.config.services.mcpx.package.outPath;
-            systemPackages' =
-              builtins.filter (p: (p.outPath or "") != origMcpxOut) baseHost.config.environment.systemPackages
-              ++ [ mcpx-runtime ];
-            host = baseHost.extendModules {
+            # Evaluate the module on a minimal host, not the full laptop
+            # host: the full host's activation text pulls the original
+            # mcpx through unrelated closures (home-manager's
+            # openchamber deploy links the opencode build, which
+            # bundles the fork's mcpx with its Go suite), so the
+            # check built the 30m suite it meant to skip
+            # (dezren39/darwin-nix#2285). The install/restart blocks
+            # under test come only from the mcpx daemon module.
+            host = inputs.darwin.lib.darwinSystem {
               modules = [
+                inputs.self.darwinModules.mcpx
                 {
-                  services.mcpx.package = pkgs.lib.mkForce mcpx-runtime;
-                  environment.systemPackages = pkgs.lib.mkForce systemPackages';
+                  nixpkgs.hostPlatform = "aarch64-darwin";
+                  system.stateVersion = 5;
+                  system.primaryUser = "mcpx-check";
+                  users.users.mcpx-check.home = "/Users/mcpx-check";
+                  services.mcpx = {
+                    enable = true;
+                    package = pkgs.lib.mkForce mcpx-runtime;
+                  };
                 }
               ];
             };

@@ -17,7 +17,10 @@
 #     the daemon's socket name derives from that path;
 #   - every systemctl call carries a deadline (#2268): a stubbed
 #     systemctl that never answers must fail the probe / the restart
-#     in bounded time, never hang the deploy.
+#     in bounded time, never hang the deploy;
+#   - a mcpx config path containing spaces arrives quoted in
+#     ExecStart and must be parsed whole, not truncated at the
+#     first space.
 #
 # Usage: deploy-services.test.sh <path-to-deploy-service.sh>
 set -euo pipefail
@@ -66,7 +69,11 @@ case "$*" in
     exit 0
     ;;
   *show*)
-    printf '{ path=stub ; argv[]=stub daemon --config %s ; }\n' "$STUB_DIR/rendered.json"
+    if [ -f "$STUB_DIR/exec-start-spaced" ]; then
+      printf '{ path=stub ; argv[]=stub daemon --config "%s" ; }\n' "$STUB_DIR/spaced home/config.json"
+    else
+      printf '{ path=stub ; argv[]=stub daemon --config %s ; }\n' "$STUB_DIR/rendered.json"
+    fi
     exit 0
     ;;
   *restart*)
@@ -133,7 +140,8 @@ reset_state() {
   rm -rf "$tmp/home/.local"
   rm -f "$STUB_DIR/curl-fail" "$STUB_DIR/not-active" \
     "$STUB_DIR/fail-old" "$STUB_DIR/fail-new" "$STUB_DIR/restart-count" \
-    "$STUB_DIR/hang-all" "$STUB_DIR/hang-restart-from"
+    "$STUB_DIR/hang-all" "$STUB_DIR/hang-restart-from" \
+    "$STUB_DIR/exec-start-spaced"
   : >"$STUB_LOG"
   export RESTART_CLEARS_AT=0
   export RESTART_FAILS_AT=0
@@ -376,6 +384,17 @@ for case_name in tries-zero tries-alpha delay-bogus; do
   check "$case_name leaves the link alone" link_is "$oc_link" "$old_target"
   check "$case_name does not restart" test "$(restart_count)" -eq 0
 done
+
+# --- scenario 17: mcpx health parses a quoted, spaced --config path ---------
+
+reset_state
+mkdir -p "$(dirname "$mcpx_link")"
+ln -s "$old_target" "$mcpx_link"
+touch "$STUB_DIR/exec-start-spaced"
+run_deploy mcpx mcpx.service mcpx/bin/mcpx "$new_target"
+check "mcpx spaced config exits 0" test "$rc" -eq 0
+check "mcpx health uses the full quoted spaced config path" \
+  grep -qF "target-new --config $STUB_DIR/spaced home/config.json health" "$STUB_LOG"
 
 # --- verdict -----------------------------------------------------------------
 

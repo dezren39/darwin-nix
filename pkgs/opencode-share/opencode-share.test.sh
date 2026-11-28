@@ -601,6 +601,65 @@ out_s2="$(SPACED_SRC_ENV="$SPACED_SRC" S_TGT_ENV="$S_TGT" PATH="$STUB_BIN_S:$PAT
 [[ $rc_s2 -eq 0 ]] || fail "S: --status expected exit 0, got $rc_s2; output: $out_s2"
 grep -qF ".opencode: mounted (source: $SPACED_SRC)" <<<"$out_s2" || fail "S: --status did not report the full spaced source; output: $out_s2"
 [[ $failures -eq $start ]] && ok "S: source path containing spaces parses in full; same-source mount recognised (dry-run + status)"
+# ─── Scenario U (#2296): a failed source plans/ mkdir must name itself ────
+# do_mount created $SOURCE/plans with a bare unchecked mkdir: on a
+# read-only source the raw mkdir error scrolled by, the run blamed the
+# downstream plans overlay instead (or rode through to success), and the
+# mkdir step never contributed its own error. This drives the REAL
+# (non-dry-run) mount path reusing scenario R's stub mode: the base
+# mount is present from the requested source, the plans overlay is not.
+start=$failures
+SRC_RO_S="$TMP_ROOT/src-ro-s"; mkdir -p "$SRC_RO_S"; chmod a-w "$SRC_RO_S"
+SRC_W_S="$TMP_ROOT/src-w-s"; mkdir -p "$SRC_W_S"
+S_TGT_RO="$TMP_ROOT/s-tgt-ro"; mkdir -p "$S_TGT_RO/.opencode"
+S_TGT_GOOD="$TMP_ROOT/s-tgt-good"; mkdir -p "$S_TGT_GOOD/.opencode/plans"
+S_TGT_W="$TMP_ROOT/s-tgt-w"; mkdir -p "$S_TGT_W/.opencode"
+run_s() {
+  local src="$1"; shift
+  : > "$BINDFS_LOG"
+  if [[ "$k_mode" == "direct" ]]; then
+    env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$@" 2>&1
+  elif [[ "$k_mode" == "namespace" ]]; then
+    local up="$TMP_ROOT/ov-up-s-$RANDOM" work="$TMP_ROOT/ov-work-s-$RANDOM"
+    mkdir -p "$up" "$work"
+    unshare -rm bash "$TMP_ROOT/fake-macfuse.sh" "$up" "$work" \
+      env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$@" 2>&1
+  else
+    OPENCODE_SHARE_TEST_MACFUSE_MARKER="$FAKE_MACFUSE_MARKER" \
+      PATH="$STUB_BIN_R:$PATH" bash "$SCRIPT" --source "$src" "$@" 2>&1
+  fi
+}
+# S1: read-only source, plans missing -> the mkdir itself is named in an
+# [er] line, the target counts, and the plans overlay is never blamed.
+printf '%s %s\n' "$SRC_RO_S" "$S_TGT_RO/.opencode" > "$MOUNT_STATE_R"
+out_s1="$(run_s "$SRC_RO_S" "$S_TGT_RO")"; rc_s1=$?
+chmod u+w "$SRC_RO_S"
+[[ $rc_s1 -ne 0 ]] || fail "U: read-only source expected non-zero exit, got $rc_s1"
+grep -qF "Cannot create plans/ in source .opencode: $SRC_RO_S/plans" <<<"$out_s1" || fail "U: failed mkdir not named with the source plans dir; output: $out_s1"
+grep -q "1 target(s) had errors" <<<"$out_s1" || fail "U: read-only target not counted in the summary"
+if grep -q "Failed to mount plans overlay" <<<"$out_s1"; then
+  fail "U: downstream plans overlay still blamed for the mkdir failure (regression)"
+fi
+[[ ! -d "$SRC_RO_S/plans" ]] || fail "U: plans/ appeared in the read-only source"
+# S2: multi-target -- the read-only target fails with its own diagnosis
+# while the other target (its plans/ already visible) still mounts.
+printf '%s %s\n%s %s\n' "$SRC_RO_S" "$S_TGT_RO/.opencode" "$SRC_RO_S" "$S_TGT_GOOD/.opencode" > "$MOUNT_STATE_R"
+chmod a-w "$SRC_RO_S"
+out_s2="$(run_s "$SRC_RO_S" "$S_TGT_RO" "$S_TGT_GOOD")"; rc_s2=$?
+chmod u+w "$SRC_RO_S"
+[[ $rc_s2 -eq 1 ]] || fail "U: multi-target expected exit 1, got $rc_s2"
+grep -qF "Cannot create plans/ in source .opencode: $SRC_RO_S/plans" <<<"$out_s2" || fail "U: multi-target read-only diagnosis missing; output: $out_s2"
+grep -q "Shared .opencode mounted at $S_TGT_GOOD/.opencode" <<<"$out_s2" || fail "U: multi-target good target never mounted"
+grep -q "1 target(s) had errors" <<<"$out_s2" || fail "U: multi-target summary did not count exactly the read-only target"
+# S3 control: writable source -- plans/ is created and the mount proceeds.
+printf '%s %s\n' "$SRC_W_S" "$S_TGT_W/.opencode" > "$MOUNT_STATE_R"
+out_s3="$(run_s "$SRC_W_S" "$S_TGT_W")"; rc_s3=$?
+[[ $rc_s3 -eq 0 ]] || fail "U: writable control expected exit 0, got $rc_s3; output: $out_s3"
+[[ -d "$SRC_W_S/plans" ]] || fail "U: writable control did not create the source plans/"
+grep -q "Done (mount 1 target(s))" <<<"$out_s3" || fail "U: writable control missing the Done line"
+[[ $failures -eq $start ]] && ok "U: failed source plans/ mkdir names the source plans dir, counts the target, no overlay blame; multi-target peer still mounts; writable control unchanged"
 
 if [[ $failures -gt 0 ]]; then
   echo "$failures failure(s)" >&2

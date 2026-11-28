@@ -14,10 +14,6 @@ fi
 
 path=("$HOME/.nix-profile/bin" "/nix/var/nix/profiles/default/bin" "/run/current-system/sw/bin" "$path[@]")
 set -exuo pipefail
-#ulimit -n $(ulimit -Hn)
-#sudo prlimit --pid $$ --nofile=1000000:1000000
-#nix-shell -p nixVersions.nix_2_18 git cachix jq
-#cat /mnt/c/wsl/cachix.key | cachix authtoken --stdin
 # Get the directory of the script. `${BASH_SOURCE[0]}` does not exist under
 # this zsh shebang: with `set -u` it errored inside the command substitution,
 # script_dir came out empty and `cd ''` silently stayed in the caller's

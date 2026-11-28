@@ -51,11 +51,16 @@ context7-login:
     echo "Complete the sign-in, then this returns automatically."
     # mcp-remote is a stdio MCP server: it exits the moment stdin closes, which
     # would abort the OAuth callback. Hold stdin open with a FIFO instead.
-    fifo=$(mktemp -u); mkfifo "$fifo"
+    # Create the FIFO inside a private (0700) directory from mktemp -d:
+    # the name-only mktemp mode prints a path without creating it, so
+    # mkfifo on that name raced any other local process that squatted
+    # the path first (#2323). Inside our own 0700 directory the name
+    # cannot be raced.
+    fifo_dir=$(mktemp -d); fifo="$fifo_dir/fifo"; mkfifo "$fifo"
     exec 3<>"$fifo"; rm -f "$fifo"
     "$bin" "$url" <&3 >/dev/null 2>&1 &
     pid=$!
-    trap 'kill "$pid" 2>/dev/null || true; exec 3>&-' EXIT
+    trap 'kill "$pid" 2>/dev/null || true; exec 3>&-; rm -rf "$fifo_dir"' EXIT
     for _ in $(seq 1 120); do
         if find "$auth" -name "$token_name" -newermt '-10 minutes' 2>/dev/null | grep -q .; then
             echo "Authenticated. Credentials cached under $auth."

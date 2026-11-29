@@ -32,6 +32,110 @@ def free_port():
         return s.getsockname()[1]
 
 
+def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
+    """Spawn laptop_agent.py on a fresh port, healing port theft (#2325).
+
+    free_port() closes its probe socket before the agent binds, so a
+    concurrent process can claim the port in between (TOCTOU); the
+    agent then dies at bind time in main() and the caller only learns
+    about it as a health-check timeout. spawn_agent owns the spawn:
+    it (re)allocates the port on every attempt, and watches the child
+    until it answers a /health probe over a fresh connection
+    (a bare stolen listener accepts but never speaks HTTP) or exits. An early exit means the race was lost, so it retries on a
+    fresh port. If every attempt dies early, the last (proc, port) is
+    returned so the caller's own assertions report the real failure.
+    env's LAPTOP_AGENT_PORT entry is overwritten per attempt; the
+    returned port is the one the live agent actually bound.
+    """
+    proc = port = None
+    for _ in range(attempts):
+        port = free_port()
+        env = dict(env, LAPTOP_AGENT_PORT=str(port))
+        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
+                                **popen_kwargs)
+        deadline = time.time() + grace_s
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port),
+                                              timeout=0.3) as probe:
+                    probe.sendall(b"GET /health HTTP/1.1\r\n"
+                                  b"Host: 127.0.0.1\r\n"
+                                  b"Connection: close\r\n\r\n")
+                    probe.settimeout(0.3)
+                    heard = probe.recv(64)
+                # A bare stolen listener accepts but never speaks
+                # HTTP; only the agent answers. Re-check the child is
+                # still alive so a thief agent's reply cannot pass.
+                if heard.startswith(b"HTTP/") and proc.poll() is None:
+                    return proc, port
+            except OSError:
+                pass
+            time.sleep(0.02)
+        if proc.poll() is None:
+            return proc, port
+    return proc, port
+
+
+class SpawnAgentPortRaceTest(unittest.TestCase):
+    """#2325 regression: a port stolen between free_port() and the
+    agent's bind must not flake the spawn -- spawn_agent re-allocates
+    and re-spawns. Oracle: the returned agent answers /health on the
+    returned port, which is never the stolen one."""
+
+    def _env(self):
+        f = tempfile.NamedTemporaryFile("w", delete=False)
+        f.write("race-test-token\n")
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return dict(os.environ,
+                    LAPTOP_AGENT_TOKEN_FILE=f.name,
+                    LAPTOP_AGENT_HOST="127.0.0.1",
+                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
+
+    def _health_ok(self, port):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={"X-Agent-Token": "race-test-token"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status == 200 and json.loads(r.read())["ok"]
+
+    def _spawn_with_stolen_first_port(self):
+        thief = socket.socket()
+        thief.bind(("127.0.0.1", 0))
+        thief.listen(1)
+        self.addCleanup(thief.close)
+        stolen = thief.getsockname()[1]
+        real_free_port = free_port
+        offers = [stolen]
+
+        def fake_free_port():
+            return offers.pop(0) if offers else real_free_port()
+
+        with patch(f"{__name__}.free_port", side_effect=fake_free_port):
+            proc, port = spawn_agent(
+                self._env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE)
+        self.addCleanup(proc.kill)
+        return proc, port, stolen
+
+    def test_spawn_agent_recovers_when_first_port_is_stolen(self):
+        proc, port, stolen = self._spawn_with_stolen_first_port()
+        self.assertNotEqual(port, stolen)
+        self.assertIsNone(proc.poll())
+        self.assertTrue(self._health_ok(port))
+
+    def test_spawn_agent_survives_repeated_theft_50_iterations(self):
+        for _ in range(50):
+            proc, port, stolen = self._spawn_with_stolen_first_port()
+            self.assertNotEqual(port, stolen)
+            self.assertTrue(self._health_ok(port))
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+
 class EmptyTokenTest(unittest.TestCase):
     """PR #1459 codex P1: an empty/whitespace token must fail closed."""
 
@@ -135,8 +239,8 @@ class AuthHeaderTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         try:
             deadline = time.time() + 10
             while time.time() < deadline:
@@ -184,9 +288,8 @@ class AuthNonAsciiTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         self.addCleanup(os.unlink, f.name)
         self.addCleanup(proc.kill)
         deadline = time.time() + 10
@@ -264,9 +367,8 @@ class AuthFailureConnectionTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -348,9 +450,8 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -749,9 +850,8 @@ class JobsListShapeTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -826,9 +926,8 @@ class JobSlotsTest(unittest.TestCase):
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_SLOTS="1",
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -904,9 +1003,8 @@ class JobSlotsTest(unittest.TestCase):
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_SLOTS="1",
                    LAPTOP_AGENT_STATE=state_dir)
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -1024,9 +1122,8 @@ class ExecSpoolFailureTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=state_dir)
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -1110,9 +1207,8 @@ class MalformedRequestTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -1311,9 +1407,8 @@ class StalledHeaderTest(unittest.TestCase):
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp(),
                    LAPTOP_AGENT_HEADER_TIMEOUT_S="1")
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -1401,9 +1496,8 @@ class StalledResponseReaderTest(unittest.TestCase):
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp(),
                    LAPTOP_AGENT_WRITE_TIMEOUT_S="1")
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -2677,9 +2771,8 @@ class ReaperStartupTest(unittest.TestCase):
                        LAPTOP_AGENT_HOST="127.0.0.1",
                        LAPTOP_AGENT_PORT=str(port),
                        LAPTOP_AGENT_STATE=state_dir)
-            proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE)
+            proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
             try:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/jobs",
@@ -2733,9 +2826,8 @@ class ReaperStartupTest(unittest.TestCase):
                        LAPTOP_AGENT_HOST="127.0.0.1",
                        LAPTOP_AGENT_PORT=str(port),
                        LAPTOP_AGENT_STATE=state_dir)
-            proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
+            proc, port = spawn_agent(env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
             try:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/jobs",
@@ -2796,9 +2888,8 @@ class ExecBatchBoundsTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=self.state)
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:

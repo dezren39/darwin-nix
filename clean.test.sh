@@ -1256,6 +1256,122 @@ grep -q 'Permission denied' "$IP_DIR/stderr.log" \
 echo "ok: idleness probes keep (read active) and count the failure on a failed freshness find at all three sites; stale still reads idle and fresh active on success"
 rm -rf "$IP_DIR"
 
+# ─── #2250: failed git probes in the idleness gates read as active ───
+# Drive the extracted git_tree_is_clean + repo_is_idle +
+# opencode_entry_is_idle + repo_tree_group_is_idle against real git
+# fixtures. A corrupt index must read as not clean / not idle at all
+# three callers, with a warning naming the path; a git shim that
+# fails outright must do the same; a git shim that fails only
+# `git log` must trip the unpushed probe in opencode_entry_is_idle.
+# Happy-path controls through real git in the same run: a clean repo
+# still reads clean/idle, a dirty repo reads not clean, an unpushed
+# commit still blocks, and a clean worktree group still reads idle.
+GT_DIR="$TMP_ROOT/git-gates"
+mkdir -p "$GT_DIR/bin-fail" "$GT_DIR/bin-logfail" \
+         "$GT_DIR/repo-clean" "$GT_DIR/repo-dirty" "$GT_DIR/repo-corrupt" \
+         "$GT_DIR/group-main" "$GT_DIR/repo-up"
+gt_commit() {
+  git -C "$1" init -q
+  GIT_AUTHOR_NAME=clean-test GIT_AUTHOR_EMAIL=clean@test GIT_COMMITTER_NAME=clean-test GIT_COMMITTER_EMAIL=clean@test git -C "$1" add -A
+  GIT_AUTHOR_NAME=clean-test GIT_AUTHOR_EMAIL=clean@test GIT_COMMITTER_NAME=clean-test GIT_COMMITTER_EMAIL=clean@test git -C "$1" commit -qm fixture
+}
+for _r in repo-clean repo-dirty repo-corrupt group-main repo-up; do
+  printf 'old\n' > "$GT_DIR/$_r/old.txt"
+  touch -t 200001010000 "$GT_DIR/$_r/old.txt"
+  gt_commit "$GT_DIR/$_r"
+done
+printf 'new\n' > "$GT_DIR/repo-dirty/new.txt"
+printf 'CORRUPT' > "$GT_DIR/repo-corrupt/.git/index"
+git -C "$GT_DIR/group-main" worktree add -q "$GT_DIR/group-wt"
+touch -t 200001010000 "$GT_DIR/group-wt/old.txt"
+git init -q --bare "$GT_DIR/remote.git"
+git -C "$GT_DIR/repo-up" remote add origin "$GT_DIR/remote.git"
+git -C "$GT_DIR/repo-up" push -q -u origin HEAD
+cat > "$GT_DIR/bin-fail/git" <<'STUB'
+#!/bin/sh
+echo "git: fixture failure" >&2
+exit 128
+STUB
+REAL_GIT="$(command -v git)"
+export REAL_GIT
+cat > "$GT_DIR/bin-logfail/git" <<'STUB'
+#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "log" ]; then echo "git: log fixture failure" >&2; exit 128; fi
+done
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$GT_DIR/bin-fail/git" "$GT_DIR/bin-logfail/git"
+: > "$GT_DIR/fns.sh"
+for _f in git_tree_is_clean fresh_probe repo_is_idle opencode_entry_is_idle repo_tree_group_is_idle; do
+  sed -n "/^$_f() {/,/^}/p" "$SCRIPT" >> "$GT_DIR/fns.sh"
+done
+grep -q 'repo_tree_group_is_idle' "$GT_DIR/fns.sh" || fail "could not extract the #2250 git gates"
+# shellcheck disable=SC2034 # consumed by the extracted probes
+CACHE_EXPR=(-name node_modules)
+# shellcheck disable=SC2034 # consumed by the extracted probes
+RISK_EXPR=(-name target)
+ARTIFACT_STALE_DAYS=3
+IDLE_PROBE_FAILURES=0
+FRESH_PROBE_RESULT=""
+warn() { printf '%s\n' "$*" >> "$GT_DIR/warnings"; }
+as_user() { "$@"; }
+# shellcheck disable=SC1091
+. "$GT_DIR/fns.sh"
+: > "$GT_DIR/warnings"
+gt_rc=0; git_tree_is_clean "$GT_DIR/repo-clean" || gt_rc=$?
+[ "$gt_rc" -eq 0 ] || fail "git_tree_is_clean read a clean repo as not clean (rc=$gt_rc)"
+gt_rc=0; git_tree_is_clean "$GT_DIR/repo-dirty" || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "git_tree_is_clean read a dirty repo as clean (rc=$gt_rc)"
+gt_rc=0; git_tree_is_clean "$GT_DIR/repo-corrupt" 2> "$GT_DIR/corrupt.err" || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "git_tree_is_clean read a corrupt-index repo as clean (rc=$gt_rc)"
+grep -q 'git status failed' "$GT_DIR/corrupt.err" \
+  || fail "corrupt-index git_tree_is_clean did not warn"
+grep -q "$GT_DIR/repo-corrupt" "$GT_DIR/corrupt.err" \
+  || fail "corrupt-index warning did not name the path"
+gt_rc=0; repo_is_idle "$GT_DIR/repo-clean" || gt_rc=$?
+[ "$gt_rc" -eq 0 ] || fail "repo_is_idle read a clean stale repo as active (rc=$gt_rc)"
+gt_rc=0; repo_is_idle "$GT_DIR/repo-corrupt" 2>/dev/null || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "repo_is_idle read a corrupt-index repo as idle (rc=$gt_rc)"
+gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-corrupt" 7 2>/dev/null || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read a corrupt-index entry as idle (rc=$gt_rc)"
+gt_rc=0; repo_tree_group_is_idle "$GT_DIR/repo-corrupt" 2>/dev/null || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a corrupt-index repo as idle (rc=$gt_rc)"
+gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" || gt_rc=$?
+[ "$gt_rc" -eq 0 ] || fail "repo_tree_group_is_idle read a clean group as active (rc=$gt_rc)"
+printf 'new\n' > "$GT_DIR/group-wt/new.txt"
+gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a dirty-worktree group as idle (rc=$gt_rc)"
+rm "$GT_DIR/group-wt/new.txt"
+gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-up" 7 || gt_rc=$?
+[ "$gt_rc" -eq 0 ] || fail "opencode_entry_is_idle read a pushed stale entry as active (rc=$gt_rc)"
+printf 'old\n' > "$GT_DIR/repo-up/second.txt"
+touch -t 200001010000 "$GT_DIR/repo-up/second.txt"
+GIT_AUTHOR_NAME=clean-test GIT_AUTHOR_EMAIL=clean@test GIT_COMMITTER_NAME=clean-test GIT_COMMITTER_EMAIL=clean@test git -C "$GT_DIR/repo-up" add -A
+GIT_AUTHOR_NAME=clean-test GIT_AUTHOR_EMAIL=clean@test GIT_COMMITTER_NAME=clean-test GIT_COMMITTER_EMAIL=clean@test git -C "$GT_DIR/repo-up" commit -qm second
+gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-up" 7 || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read an unpushed entry as idle (rc=$gt_rc)"
+git -C "$GT_DIR/repo-up" push -q
+GT_OLD_PATH="$PATH"
+PATH="$GT_DIR/bin-fail:$PATH"
+export PATH
+gt_rc=0; git_tree_is_clean "$GT_DIR/repo-clean" 2> "$GT_DIR/fail.err" || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "git_tree_is_clean read a repo as clean when git fails (rc=$gt_rc)"
+grep -q 'git status failed' "$GT_DIR/fail.err" \
+  || fail "failing-git git_tree_is_clean did not warn"
+gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" 2>/dev/null || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a group as idle when git fails (rc=$gt_rc)"
+PATH="$GT_DIR/bin-logfail:$PATH"
+export PATH
+gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-up" 7 2> "$GT_DIR/logfail.err" || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read an entry as idle when git log fails (rc=$gt_rc)"
+grep -q 'git log' "$GT_DIR/logfail.err" \
+  || fail "failing git log did not warn"
+PATH="$GT_OLD_PATH"
+export PATH
+echo "ok: git idleness gates fail closed -- corrupt index and failing git read as active at all three callers, failing git log trips the unpushed probe; clean/dirty/unpushed/group happy paths unchanged"
+rm -rf "$GT_DIR"
+
 # ─── #2286: failed staleness find probes keep at the four remaining sites ───
 # Drive the extracted fresh_probe + the four sweeps it now guards
 # (unknown-scratch catch-all, ad-hoc postgres, in-repo postgres,

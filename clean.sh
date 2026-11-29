@@ -1735,7 +1735,22 @@ echo "   $n_repos repos, $n_wt worktrees, $n_found artifact dirs"
 # not. Irrelevant to artifact deletion in any case, per the note above.
 git_tree_is_clean() {
   [ -e "$1/.git" ] || return 0     # not a repo/worktree: nothing git can say
-  [ -z "$(git -C "$1" status --porcelain 2>/dev/null | head -1)" ]
+  # Fail closed on a failed status scan (#2250): a corrupt index, an
+  # unreadable object store, a broken worktree .git pointer or a
+  # transient git failure makes `git status` exit non-zero with empty
+  # output, which the old piped one-liner read as "clean" -- and this
+  # gate guards deletion paths. Same fail-closed shape as #1861:
+  # capture the output without a pipe (a pipe would mask git's exit
+  # status), warn, and read "could not check" as not clean. (Plain
+  # assignment, not local: local would mask the substitution's exit
+  # status.)
+  local status_out
+  status_out="$(git -C "$1" status --porcelain 2>/dev/null)"
+  if [ $? -ne 0 ]; then
+    echo "  warning: git status failed for $1; treating tree as not clean (fail closed)" >&2
+    return 1
+  fi
+  [ -z "$status_out" ]
 }
 
 repo_is_idle() {
@@ -2048,12 +2063,21 @@ OPENCODE_TMP_STALE_DAYS="${OPENCODE_TMP_STALE_DAYS:-7}"
 OPENCODE_WORKTREE_STALE_DAYS="${OPENCODE_WORKTREE_STALE_DAYS:-7}"
 
 opencode_entry_is_idle() {
-  local path="$1" days="$2" up
+  local path="$1" days="$2" up unpushed
   if [ -e "$path/.git" ]; then
     git_tree_is_clean "$path" || return 1
     up="$(as_user git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
     if [ -n "$up" ]; then
-      [ -z "$(as_user git -C "$path" log '@{u}..HEAD' --oneline 2>/dev/null)" ] || return 1
+      # Fail closed on a failed unpushed scan (#2250): empty output
+      # used to read as "nothing unpushed" even when git log itself
+      # failed. (Plain assignment, not local: local would mask the
+      # substitution's exit status.)
+      unpushed="$(as_user git -C "$path" log '@{u}..HEAD' --oneline 2>/dev/null)"
+      if [ $? -ne 0 ]; then
+        echo "  warning: git log @{u}..HEAD failed for $path; treating entry as not idle (fail closed)" >&2
+        return 1
+      fi
+      [ -z "$unpushed" ] || return 1
     fi
   fi
   if [ -d "$path" ]; then
@@ -2457,13 +2481,23 @@ repair_git_ownership() {
 # a live worktree. --quick rewrites no packs at all, so the 24 repos downgraded
 # on the last run reclaimed nothing; --safe reclaims almost all of it.
 repo_tree_group_is_idle() {
-  local repo="$1" wt
+  local repo="$1" wt wt_list
   repo_is_idle "$repo" || return 1
+  # Fail closed on a failed worktree list (#2250): the process-
+  # substitution feed used to drop git's exit status, so a failed
+  # list read as "no worktrees" and the group read as idle even when
+  # a registered worktree held unprotected work. (Plain assignment,
+  # not local: local would mask the substitution's exit status.)
+  wt_list="$(as_user git -C "$repo" worktree list --porcelain 2>/dev/null)"
+  if [ $? -ne 0 ]; then
+    echo "  warning: git worktree list failed for $repo; treating group as not idle (fail closed)" >&2
+    return 1
+  fi
   while IFS= read -r wt; do
     [ -d "$wt" ] || continue          # registered but swept: nothing to check
     [ "$wt" = "$repo" ] && continue
     repo_is_idle "$wt" || return 1
-  done < <(as_user git -C "$repo" worktree list --porcelain 2>/dev/null |
+  done < <(printf '%s\n' "$wt_list" |
              awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""}')
   return 0
 }

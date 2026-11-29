@@ -957,9 +957,8 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(None)
         return b"".join(chunks)
 
-    def _body(self):
-        _check_body_framing(self.headers)
     def _body(self, max_body=MAX_BODY):
+        _check_body_framing(self.headers)
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):

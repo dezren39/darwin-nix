@@ -657,8 +657,13 @@ if grep -q "bindfs $TGT_T1/plans $TGT_T1/.opencode/plans" "$BINDFS_LOG"; then
 fi
 # T2 (#2298): multi-target -- the read-only target fails with its own
 # diagnosis while the other target (its plans/ already visible) still
-# mounts.
-SRC_T_RO="$TMP_ROOT/src-t-ro"; mkdir -p "$SRC_T_RO"; chmod a-w "$SRC_T_RO"
+# mounts. Same privileged-runner guard as T1: a regular file sits at
+# $SOURCE/plans so the mkdir fails even when permission bits do not
+# bind (the fleet-command executor runs as root); the good target
+# skips the mkdir entirely because its target-side plans/ exists.
+SRC_T_RO="$TMP_ROOT/src-t-ro"; mkdir -p "$SRC_T_RO"
+touch "$SRC_T_RO/plans"
+chmod a-w "$SRC_T_RO"
 TGT_T_RO="$TMP_ROOT/t-tgt-ro"; mkdir -p "$TGT_T_RO/.opencode"
 TGT_T_GOOD="$TMP_ROOT/t-tgt-good"; mkdir -p "$TGT_T_GOOD/.opencode/plans"
 printf '%s %s\n%s %s\n' "$SRC_T_RO" "$TGT_T_RO/.opencode" "$SRC_T_RO" "$TGT_T_GOOD/.opencode" > "$MOUNT_STATE_R"

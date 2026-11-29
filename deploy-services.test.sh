@@ -411,7 +411,6 @@ check "mcpx health uses the full quoted spaced config path" \
   grep -qF "target-new --config $STUB_DIR/spaced home/config.json health" "$STUB_LOG"
 
 # --- scenario 18: a held deploy lock fails a contender closed (#2307) -------
-
 reset_state
 mkdir -p "$(dirname "$oc_link")"
 ln -s "$old_target" "$oc_link"
@@ -428,6 +427,39 @@ exec 8>&-
 run_deploy openchamber openchamber.service openchamber/start "$new_target"
 check "after release the same deploy succeeds" test "$rc" -eq 0
 check "after release the link is repointed" link_is "$oc_link" "$new_target"
+# --- scenario 19: directory target is refused before anything is touched ---
+# A directory passes the existence and executable (searchable) tests,
+# so without a regular-file check it sails through validation, the
+# entrypoint gets pointed at it, and rollback cannot restore the link
+# (#2287). It must fail at validation, mirroring scenarios 3/8.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+mkdir -p "$tmp/targets/dir-target"
+run_deploy openchamber openchamber.service openchamber/start "$tmp/targets/dir-target"
+check "directory target exits non-zero" test "$rc" -ne 0
+check "directory target is named as not a regular file" \
+  grep -q 'not a regular file' "$out"
+check "directory target leaves the link alone" link_is "$oc_link" "$old_target"
+check "directory target does not restart" test "$(restart_count)" -eq 0
+
+# --- scenario 20: repoint over a directory-pointing entrypoint restores -----
+# The wedged state #2287 leaves behind: the entrypoint symlink points
+# at a directory. A fresh deploy of a healthy build must replace the
+# symlink itself (mv -T), not drop the temp symlink inside the
+# directory it points at.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+mkdir -p "$tmp/targets/bad-dir"
+ln -s "$tmp/targets/bad-dir" "$oc_link"
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "directory-pointing entrypoint deploy exits 0" test "$rc" -eq 0
+check "directory-pointing entrypoint is repointed" link_is "$oc_link" "$new_target"
+check "directory-pointing entrypoint restarts once" test "$(restart_count)" -eq 1
+check "no temp-symlink litter inside the old directory target" \
+  bash -c 'test -z "$(find "$1" -name "*.tmp.*")"' _ "$tmp/targets/bad-dir"
 
 # --- scenario 19: wedged mcpx daemon fails within the bound, rolls back -----
 

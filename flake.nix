@@ -2112,8 +2112,25 @@ rec {
               modules = [ { services.mcpx.package = pkgs.lib.mkForce mcpx-runtime; } ];
             };
             activation = host.config.system.activationScripts;
-            extra = pkgs.writeText "extra-activation" activation.extraActivation.text;
-            post = pkgs.writeText "post-activation" activation.postActivation.text;
+            # Discard the texts' string context before writing them.
+            # The test asserts on the text and executes only from the
+            # mcpx package path inside the install block; with the
+            # context kept, the writeText derivations drag every store
+            # path the whole host's activation scripts reference into
+            # this check's build graph — including a second, checked
+            # mcpx build (run 46289248644: its Go suite hit the 30m
+            # timeout) and openchamber-serve. The doCheck override
+            # above cannot stop that build, because it enters through
+            # other references in the same texts, not through
+            # services.mcpx.package. The one path the test needs
+            # realised is referenced explicitly in the build script
+            # below. (#2362)
+            extra = pkgs.writeText "extra-activation" (
+              builtins.unsafeDiscardStringContext activation.extraActivation.text
+            );
+            post = pkgs.writeText "post-activation" (
+              builtins.unsafeDiscardStringContext activation.postActivation.text
+            );
           in
           pkgs.runCommandLocal "mcpx-agent-restart-test"
             {
@@ -2126,6 +2143,9 @@ rec {
               ];
             }
             ''
+              # The install block copies from this package path; keep
+              # exactly it realised now that the texts carry no context.
+              test -d ${mcpx-runtime}
               bash ${./mcpx-agent-restart.test.sh} ${extra} ${post}
               touch $out
             '';

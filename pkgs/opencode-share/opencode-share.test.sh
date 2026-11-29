@@ -602,6 +602,87 @@ out_s2="$(SPACED_SRC_ENV="$SPACED_SRC" S_TGT_ENV="$S_TGT" PATH="$STUB_BIN_S:$PAT
 grep -qF ".opencode: mounted (source: $SPACED_SRC)" <<<"$out_s2" || fail "S: --status did not report the full spaced source; output: $out_s2"
 [[ $failures -eq $start ]] && ok "S: source path containing spaces parses in full; same-source mount recognised (dry-run + status)"
 
+# ─── Scenario T (#2296): a failed source plans/ mkdir must name itself ────
+# Consolidation of PRs #2298 + #2299 (shepherd issue #2346): both fixed
+# the same bare unchecked mkdir in do_mount with the identical checked
+# line; this scenario keeps #2299's privileged-runner failure mechanism
+# and no-overlay-bindfs assertion (T1) and #2298's multi-target case
+# (T2) and writable control (T3).
+# The bug: do_mount created $SOURCE/plans with a bare unchecked mkdir:
+# on a read-only source the raw mkdir error scrolled by, the run blamed
+# the downstream plans overlay instead (or rode through to success),
+# and the mkdir step never contributed its own error. The mkdir result
+# is now checked: the run names $SOURCE/plans in an [er] line, returns
+# non-zero, and the target is counted in the dispatch summary. Drives
+# the REAL (non-dry-run) mount path reusing scenario R's stub mode: the
+# base mount is present from the requested source, the plans overlay
+# is not.
+start=$failures
+run_t() {
+  local src="$1"; shift
+  : > "$BINDFS_LOG"
+  if [[ "$k_mode" == "direct" ]]; then
+    env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$@" 2>&1
+  elif [[ "$k_mode" == "namespace" ]]; then
+    local up="$TMP_ROOT/ov-up-t-$RANDOM" work="$TMP_ROOT/ov-work-t-$RANDOM"
+    mkdir -p "$up" "$work"
+    unshare -rm bash "$TMP_ROOT/fake-macfuse.sh" "$up" "$work" \
+      env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$@" 2>&1
+  else
+    OPENCODE_SHARE_TEST_MACFUSE_MARKER="$FAKE_MACFUSE_MARKER" \
+      PATH="$STUB_BIN_R:$PATH" bash "$SCRIPT" --source "$src" "$@" 2>&1
+  fi
+}
+# T1 (#2299): read-only source with a regular file at $SOURCE/plans, so
+# mkdir -p fails even for a privileged runner -> the mkdir itself is
+# named in an [er] line, the target counts, the plans overlay is never
+# blamed, and no overlay bindfs is attempted.
+SRC_T1="$TMP_ROOT/src-t1"; mkdir -p "$SRC_T1"
+touch "$SRC_T1/plans"
+chmod a-w "$SRC_T1"
+TGT_T1="$TMP_ROOT/t-tgt1"; mkdir -p "$TGT_T1/.opencode"
+printf '%s %s\n' "$SRC_T1" "$TGT_T1/.opencode" > "$MOUNT_STATE_R"
+out_t1="$(run_t "$SRC_T1" "$TGT_T1")"; rc_t1=$?
+chmod u+w "$SRC_T1"
+[[ $rc_t1 -ne 0 ]] || fail "T: read-only source expected non-zero exit, got $rc_t1"
+grep -qF "Cannot create plans/ in source .opencode: $SRC_T1/plans" <<<"$out_t1" || fail "T: failed mkdir not named with the source plans dir; output: $out_t1"
+grep -q "1 target(s) had errors" <<<"$out_t1" || fail "T: read-only target not counted in the summary"
+if grep -q "Failed to mount plans overlay" <<<"$out_t1"; then
+  fail "T: downstream plans overlay still blamed for the mkdir failure (regression)"
+fi
+if grep -q "bindfs $TGT_T1/plans $TGT_T1/.opencode/plans" "$BINDFS_LOG"; then
+  fail "T: plans overlay bindfs attempted after the failed mkdir (regression)"
+fi
+# T2 (#2298): multi-target -- the read-only target fails with its own
+# diagnosis while the other target (its plans/ already visible) still
+# mounts. Same privileged-runner guard as T1: a regular file sits at
+# $SOURCE/plans so the mkdir fails even when permission bits do not
+# bind (the fleet-command executor runs as root); the good target
+# skips the mkdir entirely because its target-side plans/ exists.
+SRC_T_RO="$TMP_ROOT/src-t-ro"; mkdir -p "$SRC_T_RO"
+touch "$SRC_T_RO/plans"
+chmod a-w "$SRC_T_RO"
+TGT_T_RO="$TMP_ROOT/t-tgt-ro"; mkdir -p "$TGT_T_RO/.opencode"
+TGT_T_GOOD="$TMP_ROOT/t-tgt-good"; mkdir -p "$TGT_T_GOOD/.opencode/plans"
+printf '%s %s\n%s %s\n' "$SRC_T_RO" "$TGT_T_RO/.opencode" "$SRC_T_RO" "$TGT_T_GOOD/.opencode" > "$MOUNT_STATE_R"
+out_t2="$(run_t "$SRC_T_RO" "$TGT_T_RO" "$TGT_T_GOOD")"; rc_t2=$?
+chmod u+w "$SRC_T_RO"
+[[ $rc_t2 -eq 1 ]] || fail "T: multi-target expected exit 1, got $rc_t2"
+grep -qF "Cannot create plans/ in source .opencode: $SRC_T_RO/plans" <<<"$out_t2" || fail "T: multi-target read-only diagnosis missing; output: $out_t2"
+grep -q "Shared .opencode mounted at $TGT_T_GOOD/.opencode" <<<"$out_t2" || fail "T: multi-target good target never mounted"
+grep -q "1 target(s) had errors" <<<"$out_t2" || fail "T: multi-target summary did not count exactly the read-only target"
+# T3 (#2298): writable control -- plans/ is created and the mount proceeds.
+SRC_T_W="$TMP_ROOT/src-t-w"; mkdir -p "$SRC_T_W"
+TGT_T_W="$TMP_ROOT/t-tgt-w"; mkdir -p "$TGT_T_W/.opencode"
+printf '%s %s\n' "$SRC_T_W" "$TGT_T_W/.opencode" > "$MOUNT_STATE_R"
+out_t3="$(run_t "$SRC_T_W" "$TGT_T_W")"; rc_t3=$?
+[[ $rc_t3 -eq 0 ]] || fail "T: writable control expected exit 0, got $rc_t3; output: $out_t3"
+[[ -d "$SRC_T_W/plans" ]] || fail "T: writable control did not create the source plans/"
+grep -q "Done (mount 1 target(s))" <<<"$out_t3" || fail "T: writable control missing the Done line"
+[[ $failures -eq $start ]] && ok "T: failed source plans/ mkdir names the source plans dir, counts the target, no overlay blame or attempt (privileged-proof); multi-target peer still mounts; writable control unchanged"
+
 if [[ $failures -gt 0 ]]; then
   echo "$failures failure(s)" >&2
   exit 1

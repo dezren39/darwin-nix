@@ -1617,6 +1617,15 @@ rec {
                 pkgs.bash
                 pkgs.coreutils
                 pkgs.gnugrep
+                # #2307 put a flock gate in the core (and drives
+                # flock directly in scenario 18); the runtime
+                # wrapper carries util-linux for it, but this
+                # sandbox did not — every deploy died at the lock
+                # step and the check failed on both architectures
+                # (#2337). pkgs.flock is the cross-platform
+                # discoteq flock (platforms.all): the same input
+                # serves the Linux and Darwin checks.
+                pkgs.flock
               ];
               src = inputs.self;
             }

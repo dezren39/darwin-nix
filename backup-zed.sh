@@ -28,16 +28,77 @@ echo "entered: $script_dir"
 # atomic lock primitive on both macOS and Linux, unlike platform-specific
 # flock/lockf commands. A live owner keeps the lock until this process exits.
 lock_dir="./.zed/.backup-zed.lock"
+# Waiting on a live owner is intentionally unbounded (a backup may run
+# for a long time), but it is never silent: the wait loop names the lock
+# and its recorded pid/state on stderr, and a stale lock whose pid file
+# is missing, empty, or malformed is reclaimed after a grace period
+# (the owner writes its pid in a separate step right after mkdir, so a
+# pid-less lock is only treated as stale once it has stayed pid-less —
+# about 2 seconds — well past that write window; #2313).
+lock_wait=0
+pidless_wait=0
 while ! mkdir "$lock_dir" 2>/dev/null; do
     lock_pid=""
-    if [[ -r "$lock_dir/pid" ]]; then
-        read -r lock_pid < "$lock_dir/pid"
+    lock_state="pid file missing"
+    if [[ -e "$lock_dir/pid" ]]; then
+        # Guard the read: an empty pid file makes read hit EOF and return
+        # 1, which under `set -e` used to kill every later run silently
+        # at this line (#2313).
+        read -r lock_pid < "$lock_dir/pid" || lock_pid=""
+        if [[ -n "$lock_pid" ]]; then
+            lock_state="pid recorded"
+        else
+            lock_state="pid file empty"
+        fi
     fi
+    reclaimed=0
     if [[ "$lock_pid" == <-> ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
+        pidless_wait=0
         # Reclaim only a lock whose recorded process is definitely gone.
-        rm -f "$lock_dir/pid"
-        rmdir "$lock_dir" 2>/dev/null || true
+        # Re-verify the pid immediately before removal and rename the
+        # stale dir away atomically, so a lock a new owner has since
+        # acquired is never deleted out from under it (#2313).
+        verify_pid=""
+        if [[ -e "$lock_dir/pid" ]]; then
+            read -r verify_pid < "$lock_dir/pid" || verify_pid=""
+        fi
+        if [[ "$verify_pid" == "$lock_pid" ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
+            stale_dir="${lock_dir}.stale.$$.$lock_wait"
+            if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+                rm -f "$stale_dir/pid"
+                rmdir "$stale_dir" 2>/dev/null || true
+                reclaimed=1
+            fi
+        fi
+    elif [[ "$lock_pid" != <-> ]]; then
+        # Missing, empty, or malformed pid: no live owner can be named.
+        # After the grace period, re-verify the pid file is unchanged
+        # (still missing/empty/the same malformed value), then reclaim
+        # via the same atomic rename-then-delete as the dead-pid case.
+        pidless_wait=$((pidless_wait + 1))
+        if [[ $pidless_wait -ge 20 ]]; then
+            verify_pid=""
+            if [[ -e "$lock_dir/pid" ]]; then
+                read -r verify_pid < "$lock_dir/pid" || verify_pid=""
+            fi
+            if [[ "$verify_pid" == "$lock_pid" ]]; then
+                stale_dir="${lock_dir}.stale.$$.$lock_wait"
+                if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+                    rm -f "$stale_dir/pid"
+                    rmdir "$stale_dir" 2>/dev/null || true
+                    reclaimed=1
+                fi
+            fi
+            pidless_wait=0
+        fi
     else
+        pidless_wait=0
+    fi
+    if [[ $reclaimed -eq 0 ]]; then
+        lock_wait=$((lock_wait + 1))
+        if [[ $((lock_wait % 50)) -eq 1 ]]; then
+            echo "backup-zed: waiting for lock $lock_dir (state: $lock_state, pid: ${lock_pid:-none}); if no backup is running, remove $lock_dir to clear a stale lock" >&2
+        fi
         sleep 0.1
     fi
 done

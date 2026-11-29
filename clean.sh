@@ -2498,7 +2498,7 @@ repo_tree_group_is_idle() {
     [ "$wt" = "$repo" ] && continue
     repo_is_idle "$wt" || return 1
   done < <(printf '%s\n' "$wt_list" |
-             awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""}')
+             awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""} END{if(p!="")print p}')
   return 0
 }
 

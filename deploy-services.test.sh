@@ -14,7 +14,10 @@
 #     back to the previous target and restarts again;
 #   - the mcpx health check asks through the config path the unit
 #     itself was started with (read back from ExecStart), because
-#     the daemon's socket name derives from that path.
+#     the daemon's socket name derives from that path;
+#   - every systemctl call carries a deadline (#2268): a stubbed
+#     systemctl that never answers must fail the probe / the restart
+#     in bounded time, never hang the deploy.
 #
 # Usage: deploy-services.test.sh <path-to-deploy-service.sh>
 set -euo pipefail
@@ -54,6 +57,9 @@ bash_path=$(command -v bash)
   printf '#!%s\n' "$bash_path"
   cat <<'STUB'
 echo "systemctl $*" >>"$STUB_LOG"
+# A wedged user manager never answers at all (#2268): hang-all makes
+# every call sleep past any deadline the deploy sets.
+[ -f "$STUB_DIR/hang-all" ] && exec sleep 60
 case "$*" in
   *is-active*)
     [ -f "$STUB_DIR/not-active" ] && exit 1
@@ -67,8 +73,18 @@ case "$*" in
     n=$(cat "$STUB_DIR/restart-count" 2>/dev/null || echo 0)
     n=$((n + 1))
     echo "$n" >"$STUB_DIR/restart-count"
+    if [ "${RESTART_FAILS_AT:-0}" = "$n" ]; then
+      echo "stub: restart $n fails" >&2
+      exit 1
+    fi
     if [ "${RESTART_CLEARS_AT:-0}" = "$n" ]; then
       rm -f "$STUB_DIR/curl-fail"
+    fi
+    # hang-restart-from holds a restart count: that restart and
+    # later ones never answer (the rollback-restart hang, #2268).
+    if [ -f "$STUB_DIR/hang-restart-from" ] &&
+      [ "$n" -ge "$(cat "$STUB_DIR/hang-restart-from")" ]; then
+      exec sleep 60
     fi
     exit 0
     ;;
@@ -116,9 +132,12 @@ mcpx_link="$state_home/mcpx/bin/mcpx"
 reset_state() {
   rm -rf "$tmp/home/.local"
   rm -f "$STUB_DIR/curl-fail" "$STUB_DIR/not-active" \
-    "$STUB_DIR/fail-old" "$STUB_DIR/fail-new" "$STUB_DIR/restart-count"
+    "$STUB_DIR/fail-old" "$STUB_DIR/fail-new" "$STUB_DIR/restart-count" \
+    "$STUB_DIR/hang-all" "$STUB_DIR/hang-restart-from"
   : >"$STUB_LOG"
   export RESTART_CLEARS_AT=0
+  export RESTART_FAILS_AT=0
+  unset TEST_SYSTEMCTL_TIMEOUT
 }
 
 restart_count() {
@@ -136,6 +155,7 @@ run_deploy() {
     DEPLOY_HEALTH="$health" \
     DEPLOY_HEALTH_TRIES=3 \
     DEPLOY_HEALTH_DELAY=0.1 \
+    DEPLOY_SYSTEMCTL_TIMEOUT="${TEST_SYSTEMCTL_TIMEOUT:-5}" \
     HOME="$tmp/home" \
     PATH="$tmp/bin:$PATH" \
     bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
@@ -154,6 +174,7 @@ run_deploy openchamber openchamber.service openchamber/start "$new_target"
 check "unchanged+healthy exits 0" test "$rc" -eq 0
 check "unchanged+healthy does not restart" test "$(restart_count)" -eq 0
 check "unchanged+healthy still health-checks" grep -q 'curl ' "$STUB_LOG"
+check "health-check curl carries a deadline (-m 5)" grep -q 'curl -fsS -m 5 ' "$STUB_LOG"
 check "unchanged+healthy says what it did" grep -q 'already points' "$out"
 
 # --- scenario 2: changed entrypoint, healthy new build = one restart -------
@@ -243,6 +264,118 @@ run_deploy openchamber openchamber.service openchamber/start "$new_target"
 check "non-symlink entrypoint exits non-zero" test "$rc" -ne 0
 check "non-symlink entrypoint is left untouched" grep -q 'hand-maintained' "$oc_link"
 check "non-symlink entrypoint does not restart" test "$(restart_count)" -eq 0
+
+# --- scenario 10: rollback restart itself fails = named restart failure -----
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+touch "$STUB_DIR/curl-fail"
+export RESTART_FAILS_AT=2
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "failed rollback restart exits non-zero" test "$rc" -ne 0
+check "failed rollback restart still rolls the link back" link_is "$oc_link" "$old_target"
+check "failed rollback restart was attempted" test "$(restart_count)" -eq 2
+check "failed rollback restart is named as the cause" \
+  grep -q 'systemctl --user restart openchamber.service failed' "$out"
+check "failed rollback restart is not reported as merely unhealthy" \
+  bash -c '! grep -q "still not healthy" "$1"' _ "$out"
+
+# --- scenario 11: hung systemctl, mcpx health probe times out ---------------
+
+reset_state
+mkdir -p "$(dirname "$mcpx_link")"
+ln -s "$new_target" "$mcpx_link"
+touch "$STUB_DIR/hang-all"
+TEST_SYSTEMCTL_TIMEOUT=1
+start=$SECONDS
+run_deploy mcpx mcpx.service mcpx/bin/mcpx "$new_target"
+check "hung probe exits non-zero" test "$rc" -ne 0
+check "hung probe is named as a timeout" grep -q 'timed out after 1s' "$out"
+check "hung probe still advances the retry budget" \
+  test "$(grep -c 'is-active' "$STUB_LOG")" -ge 3
+check "hung probe deploy finishes in bounded time" \
+  test $((SECONDS - start)) -lt 30
+
+# --- scenario 12: hung systemctl, forward restart times out -----------------
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+touch "$STUB_DIR/hang-all"
+TEST_SYSTEMCTL_TIMEOUT=1
+start=$SECONDS
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "hung restart exits non-zero" test "$rc" -ne 0
+check "hung restart is named as a timeout" grep -q 'timed out after 1s' "$out"
+check "hung restart fails the deploy" grep -q 'restart openchamber.service failed' "$out"
+check "hung restart deploy finishes in bounded time" \
+  test $((SECONDS - start)) -lt 30
+
+# --- scenario 13: hung systemctl, rollback restart times out ----------------
+# Consolidated semantics (#2317): the rollback restart is bounded AND
+# failure-named — it goes through restart(), so a hung rollback restart
+# fails the deploy naming the restart, exactly like scenario 10's failed
+# one. (PR #2271's original scenario 12 expected the old swallowed
+# semantics, ending in a "rolled back" report; that expectation is
+# superseded by #2265's fail-hard semantics.)
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+touch "$STUB_DIR/curl-fail"
+export RESTART_CLEARS_AT=2
+echo 2 >"$STUB_DIR/hang-restart-from"
+TEST_SYSTEMCTL_TIMEOUT=1
+start=$SECONDS
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "hung rollback restart exits non-zero" test "$rc" -ne 0
+check "hung rollback restart is named as a timeout" \
+  grep -q 'timed out after 1s' "$out"
+check "hung rollback restart still rolls the link back" \
+  link_is "$oc_link" "$old_target"
+check "hung rollback restart is named as the cause" \
+  grep -q 'systemctl --user restart openchamber.service failed' "$out"
+check "hung rollback restart is not reported as a successful rollback" \
+  bash -c '! grep -q "rolled back" "$1"' _ "$out"
+check "hung rollback deploy finishes in bounded time" \
+  test $((SECONDS - start)) -lt 30
+
+# --- scenarios 14-16: invalid health budget env fails fast ------------------
+#
+# DEPLOY_HEALTH_TRIES / DEPLOY_HEALTH_DELAY come purely from the
+# ambient environment; an invalid value must fail before step 1,
+# naming the variable, with no repoint and no restart (#2274).
+
+run_deploy_bad_env() {
+  # run_deploy_bad_env <tries> <delay>; sets rc, out.
+  out="$tmp/last-out"
+  DEPLOY_NAME="deploy-test" \
+    DEPLOY_UNIT="openchamber.service" \
+    DEPLOY_LINK_REL="openchamber/start" \
+    DEPLOY_TARGET="$new_target" \
+    DEPLOY_HEALTH="openchamber" \
+    DEPLOY_HEALTH_TRIES="$1" \
+    DEPLOY_HEALTH_DELAY="$2" \
+    HOME="$tmp/home" \
+    PATH="$tmp/bin:$PATH" \
+    bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
+}
+
+for case_name in tries-zero tries-alpha delay-bogus; do
+  reset_state
+  mkdir -p "$(dirname "$oc_link")"
+  ln -s "$old_target" "$oc_link"
+  case "$case_name" in
+    tries-zero) run_deploy_bad_env 0 0.1; var=DEPLOY_HEALTH_TRIES ;;
+    tries-alpha) run_deploy_bad_env abc 0.1; var=DEPLOY_HEALTH_TRIES ;;
+    delay-bogus) run_deploy_bad_env 3 bogus; var=DEPLOY_HEALTH_DELAY ;;
+  esac
+  check "$case_name exits non-zero" test "$rc" -ne 0
+  check "$case_name names the offending variable" grep -q "$var" "$out"
+  check "$case_name leaves the link alone" link_is "$oc_link" "$old_target"
+  check "$case_name does not restart" test "$(restart_count)" -eq 0
+done
 
 # --- verdict -----------------------------------------------------------------
 

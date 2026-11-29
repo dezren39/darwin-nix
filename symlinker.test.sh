@@ -83,6 +83,11 @@
 #          destructive forward path run with no undo/log artifacts at
 #          all, reporting success. It now fails closed before any
 #          mutation. Scenario U pins this.
+#   #2338 — PR #2304 silently dropped symlinker.sh's executable bit
+#          (100755 -> 100644). The suite drives the script via
+#          `bash "$SCRIPT"`, so the direct-execution path broke
+#          silently. The bit is restored, and the mode check below
+#          (before Scenario A) pins it.
 # This drives the REAL symlinker.sh (no pasted copies) against temp dirs.
 # The #886 scenario stubs `date` so every invocation lands in the same
 # "second" deterministically.
@@ -107,6 +112,13 @@ check() { # check <description> <command...>
     fail "$desc"
   fi
 }
+
+# ─── Mode pin (#2338): symlinker.sh is a directly-invoked operator script ──
+# Its executable bit is part of the contract: `./symlinker.sh` must work
+# without a `bash` prefix. Pin it so a future mode drop fails here instead
+# of shipping silently (this suite itself cannot see the drop — it drives
+# the script via `bash "$SCRIPT"`).
+check "mode: symlinker.sh is directly executable (#2338)" test -x "$SCRIPT"
 
 undo_ts_of() { # undo_ts_of <cache-dir> — basename of the single .undo file
   local f

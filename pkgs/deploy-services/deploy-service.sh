@@ -34,9 +34,18 @@
 #      a failed deploy leaves the old build running, not a down
 #      service.
 #
+#   0. Serialize against other deploys of the same entrypoint: a
+#      per-link flock is taken before anything is read or touched
+#      and held until exit, so `previous`, the repoint, the restart
+#      and any rollback all happen under the same exclusion. A
+#      contender fails closed immediately — it never races, and
+#      never prints a healthy line for a build it did not deploy
+#      (#2307).
+#
 # systemctl is deliberately NOT one of the app's runtime inputs: the
 # deploy must talk to the host's user manager through the host's
-# systemctl, not a store copy pinned by this flake.
+# systemctl, not a store copy pinned by this flake. Every call to it
+# is bounded by a deadline (run_systemctl below, #2268).
 set -euo pipefail
 
 name="${DEPLOY_NAME:?DEPLOY_NAME is set by the deploy app wrapper}"
@@ -49,10 +58,44 @@ state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 link="$state_home/$link_rel"
 health_tries="${DEPLOY_HEALTH_TRIES:-60}"
 health_delay="${DEPLOY_HEALTH_DELAY:-0.5}"
+systemctl_bound="${DEPLOY_SYSTEMCTL_TIMEOUT:-5}"
 
 fail() {
   echo "$name: $*" >&2
   exit 1
+}
+
+# Validate the health-check retry budget before anything is touched:
+# both values come purely from the ambient environment (the deploy-app
+# wrapper never sets them), so a stray export must fail fast and name
+# itself instead of silently zeroing the budget (TRIES=0/-5/abc makes
+# wait_healthy run zero checks) or turning the paced wait into a tight
+# busy loop (a bogus DELAY makes every sleep fail, suppressed at the
+# wait_healthy call sites).
+[[ "$health_tries" =~ ^[1-9][0-9]*$ ]] ||
+  fail "invalid DEPLOY_HEALTH_TRIES: '$health_tries' (must be a positive integer)"
+[[ "$health_delay" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
+  fail "invalid DEPLOY_HEALTH_DELAY: '$health_delay' (must be a non-negative number)"
+
+# run_systemctl <args...>: every host systemctl call goes through
+# here so each one carries a deadline (#2268). A wedged user manager
+# must not hang the deploy forever: wait_healthy's retry budget only
+# advances when health_check returns, and the restart sites have no
+# budget at all. timeout(1) is coreutils — already a runtime input
+# (default.nix) — and these apps only deploy the Linux systemd units,
+# so it is always on hand here (unlike simple-rebuild.sh, which runs
+# on stock macOS and polls by hand, #2101). A timeout (rc 124, or 137
+# when the follow-up KILL was needed) is named on stderr and returned
+# as a plain failure: a timed-out probe counts as unhealthy, and a
+# timed-out restart fails the deploy.
+run_systemctl() {
+  local rc=0
+  timeout --kill-after=1 "$systemctl_bound" systemctl --user "$@" || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "$name: systemctl --user $* timed out after ${systemctl_bound}s" >&2
+    return 1
+  fi
+  return "$rc"
 }
 
 health_check() {
@@ -63,14 +106,22 @@ health_check() {
       curl -fsS -m 5 -o /dev/null "http://127.0.0.1:3000/" 2>/dev/null
       ;;
     mcpx)
-      systemctl --user is-active --quiet "$unit" || return 1
+      run_systemctl is-active --quiet "$unit" || return 1
       # The daemon's health is keyed by its config path (the socket
       # name derives from it), so ask through the very config the
       # unit itself was started with — read back from ExecStart —
       # rather than guessing a path that would name another socket.
       local exec_start config
-      exec_start="$(systemctl --user show "$unit" -p ExecStart --value 2>/dev/null || true)"
-      config="$(printf '%s' "$exec_start" | grep -o -- '--config [^ ;]*' | head -n 1 | cut -d' ' -f2 || true)"
+      exec_start="$(run_systemctl show "$unit" -p ExecStart --value 2>/dev/null || true)"
+      # ExecStart argv is space-separated text, so a config path
+      # containing spaces arrives quoted (--config "/path with
+      # spaces/..."). Parse that quoted form first and strip the
+      # quotes; the bare [^ ;]* pattern would truncate the path at
+      # its first space and point health at a nonexistent config.
+      config="$(printf '%s' "$exec_start" | grep -o -- '--config "[^"]*"' | head -n 1 | sed 's/^--config "//; s/"$//' || true)"
+      if [ -z "$config" ]; then
+        config="$(printf '%s' "$exec_start" | grep -o -- '--config [^ ;]*' | head -n 1 | cut -d' ' -f2 || true)"
+      fi
       if [ -z "$config" ]; then
         config="$HOME/.config/mcpx/config.json"
       fi
@@ -114,8 +165,24 @@ repoint() {
 }
 
 restart() {
-  systemctl --user restart "$unit" || fail "systemctl --user restart $unit failed"
+  run_systemctl restart "$unit" || fail "systemctl --user restart $unit failed"
 }
+
+# 0. Serialize concurrent deploys of this entrypoint (#2307). The
+# lock is taken before `previous` is read below, so the rollback
+# target is captured under the same exclusion that repoints and
+# restarts. flock -n: a contender fails closed instead of queueing
+# behind a ~30s health budget and then racing the winner's state.
+# Fd 9 stays open for the process's whole life; the kernel releases
+# the lock on any exit (including fail() and signals), so there is
+# no stale-lock state to clean up.
+command -v flock >/dev/null 2>&1 ||
+  fail "flock not found: cannot serialize deploys of $unit"
+mkdir -p "$(dirname "$link")"
+lock_file="$link.lock"
+exec 9>"$lock_file"
+flock -n 9 ||
+  fail "another deploy of $unit is already in progress (lock: $lock_file); not racing it"
 
 # 1. Validate the target before touching anything.
 [ -e "$target" ] || fail "target does not exist: $target"
@@ -163,7 +230,7 @@ fi
 echo "$name: $unit did not become healthy on $target" >&2
 if [ -n "$previous" ]; then
   repoint "$previous"
-  systemctl --user restart "$unit" || true
+  restart
   if wait_healthy; then
     fail "rolled back to $previous and the service is healthy again; the new build was NOT deployed"
   fi

@@ -14,19 +14,11 @@ path=("$HOME/.nix-profile/bin" "/nix/var/nix/profiles/default/bin" "/run/current
 PS4='+%x:%I> '
 set -exuo pipefail
 
-# error: opening Git repository "/Users/drewry.pope/.config/nix": repository path '/Users/drewry.pope/.config/nix' is not owned by current user
-# # if not root rerun as root
-# if [[ $EUID -ne 0 ]]; then
-#     echo "Rerunning as root..."
-#     sudo "$0"
-#     exit $?
-# else
-#     echo "Running as root..."
-# fi
-#ulimit -n $(ulimit -Hn)
-#sudo prlimit --pid $$ --nofile=1000000:1000000
-#nix-shell -p nixVersions.nix_2_18 git cachix jq
-#cat /mnt/c/wsl/cachix.key | cachix authtoken --stdin
+# This script intentionally does NOT re-exec as root: it runs as the
+# user and uses sudo only for the specific steps that need it
+# (reclaim_root_owned below). (#2322: the commented-out root re-exec /
+# ulimit / prlimit / nix-shell / Cachix scaffolding from the WSL era
+# was removed, not kept "just in case".)
 # Get the directory of the script.
 #
 # This was `$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)`, which is bash. The
@@ -186,12 +178,37 @@ fi
 # nix as root against this flake, so it is not proven that nothing can slip
 # through. The difference is that it now costs a password only when it finds
 # something, and says what it found.
+#
+# Detector and action cover ONE set (#2281): every path in the tree -- .git
+# included -- that is not owned by the invoking user. The old detector
+# excluded ./.git/* while the action chowned the whole tree, so .git-internal
+# strays (the ones that break every later git command) read as clean, and a
+# single outside stray rewrote the entire object store. Now find enumerates
+# the strays and chown touches exactly those paths (find lists every stray
+# individually, so no -R is needed), and a failed find is an error, never a
+# "clean" verdict.
 reclaim_root_owned() {
-  local owner="${USER:-$(id -un)}" strays
-  strays=$(find . -not -user "$owner" -not -path './.git/*' -print -quit 2>/dev/null)
-  if [[ -n "$strays" ]]; then
-    echo "reclaiming root-owned files (first: $strays)"
-    sudo chown -R "$owner" .
+  local owner="${USER:-$(id -un)}"
+  local errlog found
+  local find_status=0
+  local -a strays
+  errlog="$(mktemp "${TMPDIR:-/tmp}/simple-rebuild-reclaim.XXXXXX")" || {
+    echo "simple-rebuild.sh: reclaim: could not create a temp file; refusing to call the tree clean" >&2
+    return 1
+  }
+  found="$(find . -not -user "$owner" -print 2>"$errlog")" || find_status=$?
+  if [[ $find_status -ne 0 ]]; then
+    echo "simple-rebuild.sh: reclaim: find failed (status $find_status); not treating the tree as clean:" >&2
+    cat "$errlog" >&2
+    rm -f "$errlog"
+    return 1
+  fi
+  rm -f "$errlog"
+  strays=()
+  [[ -n "$found" ]] && strays=("${(@f)found}")
+  if (( ${#strays[@]} > 0 )); then
+    echo "reclaiming root-owned files (first: ${strays[1]})"
+    sudo chown -- "$owner" "${strays[@]}"
   else
     echo "no root-owned files; skipping chown"
   fi
@@ -787,7 +804,17 @@ phase_activate() {
     local macfuse_ready=0
     ensure_macfuse && macfuse_ready=1
     local log_dir="$HOME/Library/Logs/nix-services" log
-    mkdir -p "$log_dir"
+    # The system profile already names the new generation at this point,
+    # so a bare `mkdir -p` failing under `set -e` would exit with neither
+    # a switch.begin nor a switch.fail event -- the
+    # registered-but-never-current state from #656/#670, with nothing in
+    # the event log saying where the switch stopped (#2302). Record the
+    # failure as an event before exiting instead.
+    if ! mkdir -p "$log_dir"; then
+      service_event switch.fail system="$system_config" exit=2 log=""
+      echo "activation logging unavailable: could not create $log_dir; the system profile already names $system_config but nothing was activated" >&2
+      return 1
+    fi
     log="$log_dir/switch-$(date +%Y%m%dT%H%M%S).log"
     service_event switch.begin system="$system_config" \
       previous="$(readlink -f /run/current-system)" log="$log"

@@ -1281,8 +1281,14 @@ for _pg in "$SP_DIR/pgscratch/pg-fresh" "$SP_DIR/pgscratch/pg-stale" "$SP_DIR/pg
            "$SP_DIR/repo1/pg-stale" "$SP_DIR/repo1/data/pg-broken"; do
   printf '16\n' > "$_pg/PG_VERSION"
 done
+# Age every file of the two stale postgres fixtures, PG_VERSION included:
+# the probe scans all files except the spotlight marker, so a PG_VERSION
+# left at setup time (fresh) would read the cluster as active. The #1977
+# fixture ages PG_VERSION the same way.
 touch -t 200001010000 "$SP_DIR/home/node_modules/old.txt" "$SP_DIR/pgscratch/pg-stale/old.txt" \
-      "$SP_DIR/repo1/pg-stale/old.txt" "$SP_DIR/scratch/zz-stale-entry" "$SP_DIR/scratch/zz-broken-entry"
+      "$SP_DIR/pgscratch/pg-stale/PG_VERSION" "$SP_DIR/repo1/pg-stale/old.txt" \
+      "$SP_DIR/repo1/pg-stale/PG_VERSION" \
+      "$SP_DIR/scratch/zz-stale-entry" "$SP_DIR/scratch/zz-broken-entry"
 printf '%s\n' "$SP_DIR/repo1" > "$SP_DIR/owners"
 : > "$SP_DIR/fns.sh"
 for _f in fresh_probe short_scratch_is_kept unknown_scratch_is_known sweep_unknown_large_scratch \

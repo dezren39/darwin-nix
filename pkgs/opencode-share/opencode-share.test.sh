@@ -658,17 +658,21 @@ run_t() {
       PATH="$STUB_BIN_T:$PATH" bash "$SCRIPT" --source "$1" "${@:2}" 2>&1
   fi
 }
-# T1: base mount present, source read-only, plans absent in source ->
+# T1: base mount present, plans cannot be created in the source ->
 # the mkdir failure itself is diagnosed; the overlay is never blamed
-# and bindfs is never invoked.
+# and bindfs is never invoked. The creation is blocked by a regular
+# file occupying $SOURCE/plans (mkdir -p fails with EEXIST) rather
+# than by permission bits: this suite also runs as root in sandboxes,
+# where a read-only directory does not stop mkdir. The defect under
+# test -- the step's result going unchecked -- is the same either
+# way; the issue's read-only-source repro is the same failure class.
 SRC_RO_T="$TMP_ROOT/source-ro-t"; mkdir -p "$SRC_RO_T"
+touch "$SRC_RO_T/plans"
 T_TGT="$TMP_ROOT/t-tgt"; mkdir -p "$T_TGT/.opencode"
 printf '%s %s\n' "$SRC_RO_T" "$T_TGT/.opencode" > "$MOUNT_STATE_T"
 : > "$BINDFS_LOG_T"
-chmod a-w "$SRC_RO_T"
 out_t1="$(run_t "$SRC_RO_T" "$T_TGT")"; rc_t1=$?
-chmod u+w "$SRC_RO_T"
-[[ $rc_t1 -ne 0 ]] || fail "T: read-only source expected non-zero exit, got $rc_t1"
+[[ $rc_t1 -ne 0 ]] || fail "T: blocked plans creation expected non-zero exit, got $rc_t1"
 grep -qF "Cannot create plans directory in source .opencode: $SRC_RO_T/plans" <<<"$out_t1" || fail "T: mkdir failure not diagnosed by name; output: $out_t1"
 if grep -q "Failed to mount plans overlay" <<<"$out_t1"; then
   fail "T: downstream overlay still blamed for the mkdir failure (regression)"
@@ -679,9 +683,7 @@ grep -q "1 target(s) had errors" <<<"$out_t1" || fail "T: mkdir failure not coun
 # failing target gets its own diagnosis, the other still processes.
 T_TGT_OK="$TMP_ROOT/t-tgt-ok"; mkdir -p "$T_TGT_OK/.opencode" "$T_TGT_OK/plans"
 printf '%s %s\n%s %s\n%s %s\n' "$SRC_RO_T" "$T_TGT/.opencode" "$SRC_RO_T" "$T_TGT_OK/.opencode" "$T_TGT_OK/plans" "$T_TGT_OK/.opencode/plans" > "$MOUNT_STATE_T"
-chmod a-w "$SRC_RO_T"
 out_t2="$(run_t "$SRC_RO_T" "$T_TGT" "$T_TGT_OK")"; rc_t2=$?
-chmod u+w "$SRC_RO_T"
 [[ $rc_t2 -eq 1 ]] || fail "T: mixed run expected exit 1, got $rc_t2"
 grep -qF "Cannot create plans directory in source .opencode: $SRC_RO_T/plans" <<<"$out_t2" || fail "T: mixed run lost the mkdir diagnosis; output: $out_t2"
 grep -q "Already fully mounted" <<<"$out_t2" || fail "T: fully mounted target after the failing one was not processed"

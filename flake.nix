@@ -2489,7 +2489,8 @@ rec {
                 keeperPersistent = if keeperTim.Timer.Persistent then "true" else "false";
                 keeperTimerUnit = keeperTim.Timer.Unit;
                 keeperWantedBy = pkgs.lib.concatStringsSep " " keeperTim.Install.WantedBy;
-                targetManaged = if eval.config.home.file ? ".config/fleet/agy-lanes-target" then "true" else "false";
+                targetManaged =
+                  if eval.config.home.file ? ".config/fleet/agy-lanes-target" then "true" else "false";
               }
               ''
                 [ "$bridgeExec" = "/run/current-system/sw/bin/node %h/git/code/bin/agy-acp-bridge.mjs" ] || { echo "bridge ExecStart wrong: $bridgeExec" >&2; exit 1; }

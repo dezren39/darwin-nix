@@ -2112,21 +2112,33 @@ rec {
               modules = [ { services.mcpx.package = pkgs.lib.mkForce mcpx-runtime; } ];
             };
             activation = host.config.system.activationScripts;
-            # Discard the texts' string context before writing them.
-            # The test asserts on the text and executes only from the
-            # mcpx package path inside the install block; with the
-            # context kept, the writeText derivations drag every store
-            # path the whole host's activation scripts reference into
-            # this check's build graph — including a second, checked
-            # mcpx build (run 46289248644: its Go suite hit the 30m
-            # timeout) and openchamber-serve. The doCheck override
-            # above cannot stop that build, because it enters through
-            # other references in the same texts, not through
-            # services.mcpx.package. The one path the test needs
-            # realised is referenced explicitly in the build script
-            # below. (#2362)
+            # Discard the texts' string context before writing them:
+            # with the context kept, the writeText derivations drag
+            # every store path the whole host's activation scripts
+            # reference into this check's build graph — including a
+            # second, checked mcpx build (run 46289248644: its Go
+            # suite hit the 30m timeout) and openchamber-serve. The
+            # doCheck override above cannot stop that build, because
+            # it enters through other references in the same texts,
+            # not through services.mcpx.package. (#2362)
+            #
+            # One carve-out: the test executes the module's install
+            # block, which copies from the module's writeShellScript
+            # "mcpx" agent wrapper — not from the runtime package.
+            # With all context discarded, that wrapper is in nobody's
+            # closure, and the test fails on a clean store with
+            # "agent wrapper store path not found in the install
+            # block" (run 46315904481, #2312). So recover the
+            # wrapper's derivation from the extra text's context and
+            # re-attach only it: the wrapper is a shell script over
+            # the already-realised runtime, so realising it drags
+            # nothing else back in.
+            extraText = activation.extraActivation.text;
+            wrapperContext = pkgs.lib.filterAttrs (path: _: pkgs.lib.hasSuffix "-mcpx.drv" path) (
+              builtins.getContext extraText
+            );
             extra = pkgs.writeText "extra-activation" (
-              builtins.unsafeDiscardStringContext activation.extraActivation.text
+              builtins.appendContext (builtins.unsafeDiscardStringContext extraText) wrapperContext
             );
             post = pkgs.writeText "post-activation" (
               builtins.unsafeDiscardStringContext activation.postActivation.text
@@ -2143,8 +2155,10 @@ rec {
               ];
             }
             ''
-              # The install block copies from this package path; keep
-              # exactly it realised now that the texts carry no context.
+              # Keep the runtime realised: the agent wrapper the
+              # install block copies from is built against it (the
+              # wrapper itself is realised through the extra text's
+              # re-attached context above).
               test -d ${mcpx-runtime}
               bash ${./mcpx-agent-restart.test.sh} ${extra} ${post}
               touch $out

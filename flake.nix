@@ -332,6 +332,7 @@ rec {
     darwinModules.mcpx = inputs.openchamber.darwinModules.mcpx;
     homeManagerModules.meta-quota-export = import ./pkgs/meta-quota-export/home-module.nix;
     homeManagerModules.rustdesk-units = import ./pkgs/rustdesk-units/home-module.nix;
+    homeManagerModules.agy-acp-units = import ./pkgs/agy-acp-units/home-module.nix;
 
     # Shared package definitions — used by packages, apps, devShells, and checks
     mkPackages =
@@ -2436,6 +2437,80 @@ rec {
                 case "$pickerSource" in *"rd-picker-autogrant.py") ;; *) echo "picker source wrong: $pickerSource" >&2; exit 1 ;; esac
                 [ "$pickerExec" = "true" ] || { echo "picker not executable" >&2; exit 1; }
                 [ "$wantedBy" = "default.target" ] || { echo "WantedBy wrong: $wantedBy" >&2; exit 1; }
+                touch $out
+              '';
+        # darwin-nix#2356: the agy-acp-units home-manager module must
+        # render the Antigravity ACP lane stack units faithful to the
+        # live hand-installed units on amd, pointing at the tracked
+        # script copies in ~/git/code/bin, and must NOT manage the
+        # user-editable spin target file ~/.config/fleet/agy-lanes-target.
+        agy-acp-units-home-manager-module =
+          if !pkgs.stdenv.hostPlatform.isLinux then
+            pkgs.runCommandLocal "agy-acp-units-home-manager-module-check" { } "touch $out"
+          else
+            let
+              eval = inputs.home-manager.lib.homeManagerConfiguration {
+                inherit pkgs;
+                modules = [
+                  inputs.self.homeManagerModules.agy-acp-units
+                  {
+                    services.agy-acp-units.enable = true;
+                    home = {
+                      username = "fleet-test";
+                      homeDirectory = "/home/fleet-test";
+                      stateVersion = "25.11";
+                    };
+                  }
+                ];
+              };
+              bridge = eval.config.systemd.user.services.agy-acp-bridge.Service;
+              verify = eval.config.systemd.user.services.agy-auth-verify.Service;
+              verifyTim = eval.config.systemd.user.timers.agy-auth-verify;
+              keeper = eval.config.systemd.user.services.agy-lane-keeper.Service;
+              keeperTim = eval.config.systemd.user.timers.agy-lane-keeper;
+            in
+            pkgs.runCommandLocal "agy-acp-units-home-manager-module-check"
+              {
+                bridgeExec = bridge.ExecStart;
+                bridgeType = bridge.Type;
+                bridgeRestart = bridge.Restart;
+                bridgeRestartSec = toString bridge.RestartSec;
+                bridgeWantedBy = pkgs.lib.concatStringsSep " " eval.config.systemd.user.services.agy-acp-bridge.Install.WantedBy;
+                verifyExec = verify.ExecStart;
+                verifyType = verify.Type;
+                verifyOnBootSec = verifyTim.Timer.OnBootSec;
+                verifyOnCalendar = verifyTim.Timer.OnCalendar;
+                verifyPersistent = if verifyTim.Timer.Persistent then "true" else "false";
+                verifyTimerUnit = verifyTim.Timer.Unit;
+                verifyWantedBy = pkgs.lib.concatStringsSep " " verifyTim.Install.WantedBy;
+                keeperExec = keeper.ExecStart;
+                keeperType = keeper.Type;
+                keeperOnCalendar = keeperTim.Timer.OnCalendar;
+                keeperPersistent = if keeperTim.Timer.Persistent then "true" else "false";
+                keeperTimerUnit = keeperTim.Timer.Unit;
+                keeperWantedBy = pkgs.lib.concatStringsSep " " keeperTim.Install.WantedBy;
+                targetManaged = if eval.config.home.file ? ".config/fleet/agy-lanes-target" then "true" else "false";
+              }
+              ''
+                [ "$bridgeExec" = "/run/current-system/sw/bin/node %h/git/code/bin/agy-acp-bridge.mjs" ] || { echo "bridge ExecStart wrong: $bridgeExec" >&2; exit 1; }
+                [ "$bridgeType" = "simple" ] || { echo "bridge Type wrong: $bridgeType" >&2; exit 1; }
+                [ "$bridgeRestart" = "on-failure" ] || { echo "bridge Restart wrong: $bridgeRestart" >&2; exit 1; }
+                [ "$bridgeRestartSec" = "5" ] || { echo "bridge RestartSec wrong: $bridgeRestartSec" >&2; exit 1; }
+                [ "$bridgeWantedBy" = "default.target" ] || { echo "bridge WantedBy wrong: $bridgeWantedBy" >&2; exit 1; }
+                case "$verifyExec" in *agy-auth-verify-unit*"%h/git/code/bin/agy-auth-verify.sh") ;; *) echo "verify ExecStart wrong: $verifyExec" >&2; exit 1 ;; esac
+                [ "$verifyType" = "oneshot" ] || { echo "verify Type wrong: $verifyType" >&2; exit 1; }
+                [ "$verifyOnBootSec" = "2min" ] || { echo "verify OnBootSec wrong: $verifyOnBootSec" >&2; exit 1; }
+                [ "$verifyOnCalendar" = "daily" ] || { echo "verify OnCalendar wrong: $verifyOnCalendar" >&2; exit 1; }
+                [ "$verifyPersistent" = "true" ] || { echo "verify Persistent wrong: $verifyPersistent" >&2; exit 1; }
+                [ "$verifyTimerUnit" = "agy-auth-verify.service" ] || { echo "verify timer Unit wrong: $verifyTimerUnit" >&2; exit 1; }
+                [ "$verifyWantedBy" = "timers.target" ] || { echo "verify timer WantedBy wrong: $verifyWantedBy" >&2; exit 1; }
+                [ "$keeperExec" = "/run/current-system/sw/bin/node %h/git/code/bin/agy-lane-keeper.mjs" ] || { echo "keeper ExecStart wrong: $keeperExec" >&2; exit 1; }
+                [ "$keeperType" = "oneshot" ] || { echo "keeper Type wrong: $keeperType" >&2; exit 1; }
+                [ "$keeperOnCalendar" = "*:0/5" ] || { echo "keeper OnCalendar wrong: $keeperOnCalendar" >&2; exit 1; }
+                [ "$keeperPersistent" = "true" ] || { echo "keeper Persistent wrong: $keeperPersistent" >&2; exit 1; }
+                [ "$keeperTimerUnit" = "agy-lane-keeper.service" ] || { echo "keeper timer Unit wrong: $keeperTimerUnit" >&2; exit 1; }
+                [ "$keeperWantedBy" = "timers.target" ] || { echo "keeper timer WantedBy wrong: $keeperWantedBy" >&2; exit 1; }
+                [ "$targetManaged" = "false" ] || { echo "agy-lanes-target must stay a plain user-editable file, not home.file-managed" >&2; exit 1; }
                 touch $out
               '';
         # code#5343: the laptop-agent must reject an empty token at startup

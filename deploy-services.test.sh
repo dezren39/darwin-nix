@@ -29,7 +29,16 @@
 #     first space;
 #   - the mcpx health probe is bounded (DEPLOY_HEALTH_TIMEOUT), so
 #     a wedged daemon fails the attempt instead of hanging the
-#     deploy past its rollback budget (#2258).
+#     deploy past its rollback budget (#2258);
+#   - a DEPLOY_TARGET outside /nix/store is refused unless the
+#     caller explicitly opts in (#2352): the deploy apps only ever
+#     deploy store targets, and a hand-pointed core once repointed
+#     the live openchamber entrypoint into a deleted /tmp fixture
+#     (the harness opts in for its own fixtures);
+#   - an openchamber deploy refuses to run when the live opencode
+#     config carries unresolved merge-conflict markers (#2352,
+#     code#16546): the markers silently disable every route model
+#     defined after them.
 #
 # Usage: deploy-services.test.sh <path-to-deploy-service.sh>
 set -euo pipefail
@@ -146,7 +155,7 @@ oc_link="$state_home/openchamber/start"
 mcpx_link="$state_home/mcpx/bin/mcpx"
 
 reset_state() {
-  rm -rf "$tmp/home/.local"
+  rm -rf "$tmp/home/.local" "$tmp/home/.config"
   rm -f "$STUB_DIR/curl-fail" "$STUB_DIR/not-active" \
     "$STUB_DIR/fail-old" "$STUB_DIR/fail-new" "$STUB_DIR/restart-count" \
     "$STUB_DIR/hang-all" "$STUB_DIR/hang-restart-from" \
@@ -172,6 +181,7 @@ run_deploy() {
     DEPLOY_HEALTH="$health" \
     DEPLOY_HEALTH_TRIES=3 \
     DEPLOY_HEALTH_DELAY=0.1 \
+    DEPLOY_ALLOW_NON_STORE_TARGET="${TEST_ALLOW_NON_STORE:-1}" \
     DEPLOY_SYSTEMCTL_TIMEOUT="${TEST_SYSTEMCTL_TIMEOUT:-5}" \
     DEPLOY_HEALTH_TIMEOUT="${TEST_HEALTH_TIMEOUT:-5}" \
     HOME="$tmp/home" \
@@ -525,6 +535,61 @@ for case_name in systemctl-zero systemctl-alpha health-zero health-alpha; do
   check "$case_name leaves the link alone" link_is "$oc_link" "$old_target"
   check "$case_name does not restart" test "$(restart_count)" -eq 0
 done
+
+# --- scenario: non-store target refused without the opt-in (#2352) -----------
+#
+# The deploy apps only ever deploy /nix/store targets; the harness
+# opts in for its $tmp fixtures (run_deploy). Without the opt-in a
+# non-store target must fail before anything is touched, naming the
+# target, with no repoint and no restart — the 2026-11-28 rehearsal
+# failure that repointed the live entrypoint into a deleted fixture.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+TEST_ALLOW_NON_STORE=0 run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "non-store target without opt-in exits non-zero" test "$rc" -ne 0
+check "non-store refusal names the target" grep -q "$new_target" "$out"
+check "non-store refusal leaves the link alone" link_is "$oc_link" "$old_target"
+check "non-store refusal does not restart" test "$(restart_count)" -eq 0
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "non-store target with opt-in exits 0" test "$rc" -eq 0
+check "non-store target with opt-in repoints the link" link_is "$oc_link" "$new_target"
+check "non-store target with opt-in restarts once" test "$(restart_count)" -eq 1
+
+# --- scenario: marked opencode config refuses an openchamber deploy (#2352) --
+#
+# A live opencode.jsonc carrying conflict markers silently disables
+# the route models after them (code#16546); the deploy must refuse
+# before touching anything. An absent config is fine — every other
+# openchamber scenario in this file runs without one.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+config_home="${XDG_CONFIG_HOME:-$tmp/home/.config}"
+mkdir -p "$config_home/opencode"
+cat >"$config_home/opencode/opencode.jsonc" <<'JSONC'
+{
+  "plugin": [
+<<<<<<< Updated upstream
+    "/abs/path/mcpx.js"
+=======
+    "opencode-route"
+>>>>>>> Stashed changes
+  ]
+}
+JSONC
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "marked opencode config exits non-zero" test "$rc" -ne 0
+check "marked opencode config is named" grep -q "opencode.jsonc" "$out"
+check "marked opencode config leaves the link alone" link_is "$oc_link" "$old_target"
+check "marked opencode config does not restart" test "$(restart_count)" -eq 0
+rm -rf "$config_home/opencode"
 
 # --- verdict -----------------------------------------------------------------
 

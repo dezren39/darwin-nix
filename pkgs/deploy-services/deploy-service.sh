@@ -95,6 +95,32 @@ fail() {
 [[ "${DEPLOY_HEALTH_TIMEOUT:-5}" =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*|\.[0-9]*[1-9][0-9]*)$ ]] ||
   fail "invalid DEPLOY_HEALTH_TIMEOUT: '${DEPLOY_HEALTH_TIMEOUT:-5}' (must be a positive number)"
 
+# Refuse a non-store target unless the caller explicitly opts in
+# (#2352): the deploy apps only ever build /nix/store targets
+# (default.nix bakes the store path into the wrapper), so a
+# DEPLOY_TARGET outside the store means the core was pointed at a
+# throwaway path by hand — which is exactly how a 2026-11-28
+# rehearsal repointed the live openchamber entrypoint into a
+# /tmp/deploy-services-test.* fixture that was then deleted,
+# leaving the service unable to start. The deploy-services test
+# harness sets DEPLOY_ALLOW_NON_STORE_TARGET=1 for its fixtures.
+[[ "$target" == /nix/store/* || "${DEPLOY_ALLOW_NON_STORE_TARGET:-0}" == "1" ]] ||
+  fail "refusing non-store DEPLOY_TARGET: '$target' (the deploy apps only deploy /nix/store targets; set DEPLOY_ALLOW_NON_STORE_TARGET=1 to override)"
+
+# OpenChamber preflight (#2352): a live opencode config carrying
+# unresolved merge-conflict markers silently disables every route
+# model defined after the markers — a 2026-11-28 stash pop left
+# markers in ~/.config/opencode/opencode.jsonc and every scheduled
+# OpenChamber task died instantly for a day while reporting success
+# (developing-today/code#16546). Refuse the deploy before anything
+# is touched; an absent config is fine.
+if [[ "$health_kind" == "openchamber" ]]; then
+  opencode_config="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc"
+  if [[ -f "$opencode_config" ]] && grep -qE '^(<<<<<<<|>>>>>>>|=======$)' "$opencode_config"; then
+    fail "refusing to deploy $unit: $opencode_config contains unresolved merge-conflict markers"
+  fi
+fi
+
 # run_systemctl <args...>: every host systemctl call goes through
 # here so each one carries a deadline (#2268). A wedged user manager
 # must not hang the deploy forever: wait_healthy's retry budget only

@@ -10,11 +10,9 @@
 set -euo pipefail
 
 here=$(dirname -- "$(realpath "$0")")
-# Exec via bash, not directly: a direct exec relies on the
-# #!/usr/bin/env bash shebang of symlink-commands, which does not
-# resolve in sandboxed environments without /usr/bin/env — in the
-# symlink-scripts-tests flake check it failed with "bad interpreter"
-# (exit 126) on every plugins scenario (#2334). bash is already a
-# hard requirement of both scripts, so this adds no new dependency;
-# pkgs/symlinker launches its script the same way.
-SYMLINK_DIR_KIND=plugins exec bash "$here/symlink-commands" "$@"
+# Invoke symlink-commands through the bash already running us instead of
+# relying on its `#!/usr/bin/env bash` shebang: direct exec would require
+# /usr/bin/env to exist, which it does not inside Nix build sandboxes
+# (exit 126, "bad interpreter"). $BASH is this script's own interpreter;
+# `bash` on PATH is the fallback.
+SYMLINK_DIR_KIND=plugins exec "${BASH:-bash}" "$here/symlink-commands" "$@"

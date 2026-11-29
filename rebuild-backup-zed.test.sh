@@ -387,6 +387,43 @@ check "backup-zed.sh success installed list has ext-b" \
   grep -qx "ext-b" "$ZED_OUT/installed.txt"
 check_no_zed_leftovers "backup-zed.sh success leaves no temp files"
 
+# --- backup-zed.sh: stale lock reclaim (#2313) --------------------------------
+# PR #2242's mkdir lock could only reclaim a lock whose pid file held a
+# dead numeric pid. An owner killed between mkdir and writing its pid
+# left a lock with a missing pid file (later runs hung forever, silently)
+# or an empty pid file (later runs died at the read under `set -e`).
+# Each stale shape below must be reclaimed so the run proceeds, and the
+# wait must name the lock on stderr.
+LOCK_DIR="$BACKUP_WORK/.zed/.backup-zed.lock"
+
+rm -rf "$LOCK_DIR"; mkdir -p "$LOCK_DIR"
+run_script "$BACKUP_WORK" backup-zed.sh
+expect_rc "backup-zed.sh stale lock with no pid file is reclaimed and exits 0" 0
+check "backup-zed.sh stale lock with no pid file names the lock on stderr" \
+  grep -q "waiting for lock ./.zed/.backup-zed.lock" "$TMP_ROOT/err"
+check "backup-zed.sh stale lock with no pid file still publishes settings" \
+  grep -qx 'NEW settings' "$ZED_OUT/settings.json"
+check "backup-zed.sh stale lock with no pid file leaves no lock behind" \
+  test ! -e "$LOCK_DIR"
+
+rm -rf "$LOCK_DIR"; mkdir -p "$LOCK_DIR"; : > "$LOCK_DIR/pid"
+run_script "$BACKUP_WORK" backup-zed.sh
+expect_rc "backup-zed.sh stale lock with empty pid file is reclaimed and exits 0" 0
+check "backup-zed.sh stale lock with empty pid file names the lock on stderr" \
+  grep -q "waiting for lock ./.zed/.backup-zed.lock" "$TMP_ROOT/err"
+check "backup-zed.sh stale lock with empty pid file still publishes settings" \
+  grep -qx 'NEW settings' "$ZED_OUT/settings.json"
+check "backup-zed.sh stale lock with empty pid file leaves no lock behind" \
+  test ! -e "$LOCK_DIR"
+
+rm -rf "$LOCK_DIR"; mkdir -p "$LOCK_DIR"; echo 999999 > "$LOCK_DIR/pid"
+run_script "$BACKUP_WORK" backup-zed.sh
+expect_rc "backup-zed.sh stale lock with dead pid is reclaimed and exits 0" 0
+check "backup-zed.sh stale lock with dead pid still publishes settings" \
+  grep -qx 'NEW settings' "$ZED_OUT/settings.json"
+check "backup-zed.sh stale lock with dead pid leaves no lock behind" \
+  test ! -e "$LOCK_DIR"
+
 # Deterministic concurrent publish: A pauses at its first rename, B starts,
 # then A resumes. Without a whole-run lock B publishes between A's renames,
 # producing a mixed snapshot. Oracle: all three final outputs match one source

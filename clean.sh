@@ -2496,8 +2496,14 @@ repo_tree_group_is_idle() {
   # to run through process substitution with stderr dropped, so a git
   # failure produced an empty list and read as "no live worktrees" --
   # exactly the state --deep maintenance must not assume. Capture the
-  # list to a temp file so git's exit status survives; on failure warn,
-  # count it, and report the group active (downgrade, do not prune).
+  # list to a temp file so git's exit status survives; on failure warn
+  # and report the group active. Deliberately NOT counted in
+  # IDLE_PROBE_FAILURES, unlike the deletion gates above: the complete
+  # consequence of an unverifiable list is the --deep -> --safe
+  # downgrade itself, a non-destructive outcome that needs no run
+  # failure on top -- and the feed runs via as_user, whose sudo can be
+  # unavailable in restricted environments where the downgrade is
+  # still exactly the right answer.
   local _list _list_err _list_rc
   _list=$(mktemp); _list_err=$(mktemp)
   as_user git -C "$repo" worktree list --porcelain >"$_list" 2>"$_list_err"; _list_rc=$?
@@ -2505,7 +2511,6 @@ repo_tree_group_is_idle() {
     warn "git worktree list probe failed for $repo -- idleness unverifiable; treating as active (keeping)"
     [ -s "$_list_err" ] && sed 's/^/     /' "$_list_err" >&2
     rm -f "$_list" "$_list_err"
-    IDLE_PROBE_FAILURES=$((IDLE_PROBE_FAILURES + 1))
     return 1
   fi
   while IFS= read -r wt; do

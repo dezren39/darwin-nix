@@ -1269,9 +1269,10 @@ rm -rf "$IP_DIR"
 # failing-git shim (non-zero, no stdout), an upstream repo whose
 # unpushed-commits `log` probe fails, and a repo whose `worktree list`
 # feed fails. Every git failure must read as active (keep), warn
-# naming the path, surface git's stderr, and count in
-# IDLE_PROBE_FAILURES; genuine dirt/unpushed commits stay plain
-# "active" with no failure counted.
+# naming the path, and surface git's stderr; the deletion-gate
+# failures also count in IDLE_PROBE_FAILURES (the worktree-list
+# failure only warns + downgrades, by design); genuine dirt/unpushed
+# commits stay plain "active" with no failure counted.
 GP_DIR="$TMP_ROOT/git-probe"
 mkdir -p "$GP_DIR/clean-stale" "$GP_DIR/dirty" "$GP_DIR/corrupt" "$GP_DIR/upstream" \
          "$GP_DIR/bin-failall" "$GP_DIR/bin-logfail" "$GP_DIR/bin-wtlistfail"
@@ -1368,7 +1369,7 @@ gp_rc=0; repo_tree_group_is_idle "$GP_DIR/clean-stale" 2>> "$GP_DIR/stderr.log" 
 PATH="$GP_OLD_PATH"; export PATH
 if [ -n "$GP_TMPDIR_SAVE" ]; then TMPDIR="$GP_TMPDIR_SAVE"; else unset TMPDIR; fi
 export TMPDIR
-[ "$IDLE_PROBE_FAILURES" -eq 6 ] || fail "failed git probes not counted (IDLE_PROBE_FAILURES=$IDLE_PROBE_FAILURES, want 6)"
+[ "$IDLE_PROBE_FAILURES" -eq 5 ] || fail "failed git probes not counted (IDLE_PROBE_FAILURES=$IDLE_PROBE_FAILURES, want 5: status x3 + failing-git + unpushed; the worktree-list failure warns and downgrades without counting, by design)"
 grep -q 'git status probe failed' "$GP_DIR/warnings" \
   || fail "failed git status probe did not warn"
 grep -q "$GP_DIR/corrupt" "$GP_DIR/warnings" \

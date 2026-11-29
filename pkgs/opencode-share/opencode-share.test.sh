@@ -602,6 +602,103 @@ out_s2="$(SPACED_SRC_ENV="$SPACED_SRC" S_TGT_ENV="$S_TGT" PATH="$STUB_BIN_S:$PAT
 grep -qF ".opencode: mounted (source: $SPACED_SRC)" <<<"$out_s2" || fail "S: --status did not report the full spaced source; output: $out_s2"
 [[ $failures -eq $start ]] && ok "S: source path containing spaces parses in full; same-source mount recognised (dry-run + status)"
 
+# ─── Scenario T (#2296): a failed plans mkdir in the source is diagnosed ──
+# do_mount created $SOURCE/plans with a bare, result-unchecked mkdir.
+# When it failed (read-only source) the run continued to the plans
+# bindfs, whose mountpoint was still missing, so the operator got
+# "Failed to mount plans overlay" -- the downstream symptom -- and the
+# true cause was never named. This drives the REAL (non-dry-run) mount
+# path with scenario R's stateful stub mount table plus a faithful
+# bindfs double: like real bindfs it refuses a mountpoint that does
+# not exist, where a mountpoint inside a live base mount exists iff
+# it exists in that base mount's source (the mount serves the
+# source's tree).
+start=$failures
+STUB_BIN_T="$TMP_ROOT/stub-bin-t"; mkdir -p "$STUB_BIN_T"
+export MOUNT_STATE_T="$TMP_ROOT/mount-state-t"
+export BINDFS_LOG_T="$TMP_ROOT/bindfs-calls-t.log"
+write_bash_stub "$STUB_BIN_T/mount" <<'STUB'
+while read -r src mp; do
+  [[ -n "$mp" ]] && printf '%s on %s (fuse, local)\n' "$src" "$mp"
+done < "$MOUNT_STATE_T"
+STUB
+write_bash_stub "$STUB_BIN_T/bindfs" <<'STUB'
+echo "bindfs $*" >> "$BINDFS_LOG_T"
+src="$1"; mp="$2"
+if [[ ! -d "$mp" ]]; then
+  parent="$(dirname "$mp")"; base="$(basename "$mp")"
+  found=""
+  while read -r s m; do
+    if [[ "$m" == "$parent" && -d "$s/$base" ]]; then found=1; fi
+  done < "$MOUNT_STATE_T"
+  if [[ -z "$found" ]]; then
+    echo "bindfs: $mp: mountpoint does not exist" >&2
+    exit 1
+  fi
+fi
+printf '%s %s\n' "$src" "$mp" >> "$MOUNT_STATE_T"
+exit 0
+STUB
+write_bash_stub "$STUB_BIN_T/umount" <<'STUB'
+exit 0
+STUB
+chmod +x "$STUB_BIN_T/mount" "$STUB_BIN_T/bindfs" "$STUB_BIN_T/umount"
+run_t() {
+  if [[ "$k_mode" == "direct" ]]; then
+    env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_T:$PATH" \
+      bash "$SCRIPT" --source "$1" "${@:2}" 2>&1
+  elif [[ "$k_mode" == "namespace" ]]; then
+    local up="$TMP_ROOT/ov-up-t-$RANDOM" work="$TMP_ROOT/ov-work-t-$RANDOM"
+    mkdir -p "$up" "$work"
+    unshare -rm bash "$TMP_ROOT/fake-macfuse.sh" "$up" "$work" \
+      env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_T:$PATH" \
+      bash "$SCRIPT" --source "$1" "${@:2}" 2>&1
+  else
+    OPENCODE_SHARE_TEST_MACFUSE_MARKER="$FAKE_MACFUSE_MARKER" \
+      PATH="$STUB_BIN_T:$PATH" bash "$SCRIPT" --source "$1" "${@:2}" 2>&1
+  fi
+}
+# T1: base mount present, source read-only, plans absent in source ->
+# the mkdir failure itself is diagnosed; the overlay is never blamed
+# and bindfs is never invoked.
+SRC_RO_T="$TMP_ROOT/source-ro-t"; mkdir -p "$SRC_RO_T"
+T_TGT="$TMP_ROOT/t-tgt"; mkdir -p "$T_TGT/.opencode"
+printf '%s %s\n' "$SRC_RO_T" "$T_TGT/.opencode" > "$MOUNT_STATE_T"
+: > "$BINDFS_LOG_T"
+chmod a-w "$SRC_RO_T"
+out_t1="$(run_t "$SRC_RO_T" "$T_TGT")"; rc_t1=$?
+chmod u+w "$SRC_RO_T"
+[[ $rc_t1 -ne 0 ]] || fail "T: read-only source expected non-zero exit, got $rc_t1"
+grep -qF "Cannot create plans directory in source .opencode: $SRC_RO_T/plans" <<<"$out_t1" || fail "T: mkdir failure not diagnosed by name; output: $out_t1"
+if grep -q "Failed to mount plans overlay" <<<"$out_t1"; then
+  fail "T: downstream overlay still blamed for the mkdir failure (regression)"
+fi
+grep -q "1 target(s) had errors" <<<"$out_t1" || fail "T: mkdir failure not counted in the summary"
+[[ ! -s "$BINDFS_LOG_T" ]] || fail "T: bindfs invoked after the failed mkdir"
+# T2: the failing target and a fully mounted target in one run -- the
+# failing target gets its own diagnosis, the other still processes.
+T_TGT_OK="$TMP_ROOT/t-tgt-ok"; mkdir -p "$T_TGT_OK/.opencode" "$T_TGT_OK/plans"
+printf '%s %s\n%s %s\n%s %s\n' "$SRC_RO_T" "$T_TGT/.opencode" "$SRC_RO_T" "$T_TGT_OK/.opencode" "$T_TGT_OK/plans" "$T_TGT_OK/.opencode/plans" > "$MOUNT_STATE_T"
+chmod a-w "$SRC_RO_T"
+out_t2="$(run_t "$SRC_RO_T" "$T_TGT" "$T_TGT_OK")"; rc_t2=$?
+chmod u+w "$SRC_RO_T"
+[[ $rc_t2 -eq 1 ]] || fail "T: mixed run expected exit 1, got $rc_t2"
+grep -qF "Cannot create plans directory in source .opencode: $SRC_RO_T/plans" <<<"$out_t2" || fail "T: mixed run lost the mkdir diagnosis; output: $out_t2"
+grep -q "Already fully mounted" <<<"$out_t2" || fail "T: fully mounted target after the failing one was not processed"
+grep -q "1 target(s) had errors" <<<"$out_t2" || fail "T: mixed run summary did not count exactly the failing target"
+# T3 control: writable source -- plans is created in the source, the
+# overlay mounts, exit 0 (behavior unchanged).
+SRC_W_T="$TMP_ROOT/source-w-t"; mkdir -p "$SRC_W_T"
+T_TGT_W="$TMP_ROOT/t-tgt-w"; mkdir -p "$T_TGT_W/.opencode"
+printf '%s %s\n' "$SRC_W_T" "$T_TGT_W/.opencode" > "$MOUNT_STATE_T"
+: > "$BINDFS_LOG_T"
+out_t3="$(run_t "$SRC_W_T" "$T_TGT_W")"; rc_t3=$?
+[[ $rc_t3 -eq 0 ]] || fail "T: writable-source control expected exit 0, got $rc_t3; output: $out_t3"
+[[ -d "$SRC_W_T/plans" ]] || fail "T: writable-source control did not create plans/ in the source"
+grep -q "bindfs $T_TGT_W/plans $T_TGT_W/.opencode/plans" "$BINDFS_LOG_T" || fail "T: writable-source control never overlaid plans via bindfs"
+grep -q "Shared .opencode mounted at $T_TGT_W/.opencode" <<<"$out_t3" || fail "T: writable-source control did not complete the mount"
+[[ $failures -eq $start ]] && ok "T: failed source plans mkdir is diagnosed by name and counted, overlay never blamed, other targets still process; writable source unchanged (#2296)"
+
 if [[ $failures -gt 0 ]]; then
   echo "$failures failure(s)" >&2
   exit 1

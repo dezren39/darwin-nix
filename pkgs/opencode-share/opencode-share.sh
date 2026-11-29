@@ -254,9 +254,20 @@ do_mount() {
   fi
 
   # Ensure plans/ exists in source (needed as mount point inside bindfs)
+  # NOTE (#2296): this mkdir used to be the one setup step in do_mount
+  # whose result was never checked. When it failed (read-only or
+  # root-owned $SOURCE, full disk) the run continued to the plans
+  # bindfs, whose mountpoint was still missing, so the operator got
+  # "Failed to mount plans overlay" -- the downstream symptom -- and
+  # the true cause (the source is not writable) was never diagnosed.
+  # Check it like every other step: name the failed creation and
+  # return non-zero so the target counts in the dispatch summary.
   if ! $DRY_RUN && [[ ! -d "$target_opencode/plans" ]]; then
     info "Creating plans/ in source .opencode"
-    mkdir -p "$SOURCE/plans"
+    if ! mkdir -p "$SOURCE/plans"; then
+      err "Cannot create plans directory in source .opencode: $SOURCE/plans (mkdir failed -- is the source writable?)"
+      return 1
+    fi
   fi
 
   # Create project-local plans directory

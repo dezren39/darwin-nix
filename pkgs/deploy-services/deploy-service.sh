@@ -15,7 +15,8 @@
 #
 # What a deploy does, in order:
 #
-#   1. Validate the target (exists, executable) BEFORE touching
+#   1. Validate the target (exists, a regular file, executable)
+#      BEFORE touching
 #      anything — the stable-entrypoints rule from
 #      developing-today/code#14187: a bad target fails the deploy,
 #      never the service.
@@ -185,7 +186,14 @@ repoint() {
   tmp="$link.tmp.$$"
   rm -f "$tmp"
   ln -s "$to" "$tmp"
-  mv -f "$tmp" "$link"
+  # -T (--no-target-directory): when the current entrypoint resolves
+  # to a directory (a bad target that validation now refuses, but a
+  # state a wedged entrypoint can already be in), plain `mv` would
+  # move the temp symlink INTO that directory instead of replacing
+  # the entrypoint - rollback would report success while restoring
+  # nothing and littering <target>/entry.tmp.<pid> (#2287). -T makes
+  # the rename replace the symlink itself, as rename(2) does.
+  mv -Tf "$tmp" "$link"
 }
 
 restart() {
@@ -210,6 +218,11 @@ flock -n 9 ||
 
 # 1. Validate the target before touching anything.
 [ -e "$target" ] || fail "target does not exist: $target"
+# A directory passes -e and -x (searchable), so refuse anything that
+# is not a regular file before the entrypoint can be pointed at it
+# (#2287): a directory target bounces the service and wedges the
+# entrypoint where rollback cannot restore it.
+[ -f "$target" ] || fail "target is not a regular file: $target"
 [ -x "$target" ] || fail "target is not executable: $target"
 command -v systemctl >/dev/null 2>&1 ||
   fail "systemctl not found: these apps deploy the Linux systemd user units (on macOS the deploy path is \`just switch\`)"

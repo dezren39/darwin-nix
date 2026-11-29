@@ -10,7 +10,9 @@
 # This drives the REAL code-install-extensions.sh with a stub `code`
 # binary on PATH (the repo's stub-binary style) and pins:
 #   all succeed           -> exit 0, success summary, every extension
-#                            attempted once, in list order, with --force
+#                            attempted, in list order, with --force,
+#                            in batched invocations: far fewer `code`
+#                            processes than extensions (#2324)
 #   middle-of-list failure -> non-zero exit, the failed extension named
 #                            and counted in the summary, and every later
 #                            extension still attempted
@@ -51,8 +53,15 @@ EXPECTED_COUNT="$(wc -l <"$EXPECTED_LOG" | tr -d ' ')"
 FIRST_EXT="$(head -1 "$EXPECTED_LOG" | awk '{print $2}')"
 LAST_EXT="$(tail -1 "$EXPECTED_LOG" | awk '{print $2}')"
 
-# Stub `code`: logs "$*" one line per call, fails (exit 1) for any
-# extension id listed in the space-separated $FAIL_EXTENSIONS.
+# Stub `code`: understands both call shapes the script makes --
+# batched (repeated --install-extension flags in one invocation,
+# #2324) and per-extension. For each requested extension it logs one
+# canonical "--install-extension <id> --force" line to $CODE_STUB_LOG
+# (so the attempted-set checks below read the same shape whichever
+# shape the script used), appends the raw "$*" line to
+# $CODE_STUB_CALLS (one line per process, for the batching check),
+# and fails the whole invocation (exit 1) if any requested id is in
+# the space-separated $FAIL_EXTENSIONS, naming each failed id.
 # The shebang must name a real interpreter: /usr/bin/env does not
 # exist in the nix build sandbox. Resolved bash works in both the
 # sandbox and direct runs.
@@ -61,29 +70,39 @@ mkdir -p "$STUB_DIR"
 {
   printf '#!%s\n' "$(command -v bash)"
   cat <<'STUB_EOF'
-printf '%s\n' "$*" >>"$CODE_STUB_LOG"
-for _ext in ${FAIL_EXTENSIONS:-}; do
-  if [ "${2:-}" = "$_ext" ]; then
-    echo "stub code: install failed for ${2:-}" >&2
-    exit 1
+printf '%s\n' "$*" >>"$CODE_STUB_CALLS"
+_stub_failed=0
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--install-extension" ]; then
+    shift
+    printf '%s\n' "--install-extension ${1:-} --force" >>"$CODE_STUB_LOG"
+    for _ext in ${FAIL_EXTENSIONS:-}; do
+      if [ "${1:-}" = "$_ext" ]; then
+        echo "stub code: install failed for ${1:-}" >&2
+        _stub_failed=1
+      fi
+    done
   fi
+  shift
 done
-exit 0
+exit "$_stub_failed"
 STUB_EOF
 } >"$STUB_DIR/code"
 chmod +x "$STUB_DIR/code"
 
-run() { # run <fail-extensions> — sets OUT, ERR, STATUS, CALL_LOG
+run() { # run <fail-extensions> — sets OUT, ERR, STATUS, CALL_LOG, RAW_CALLS
   CALL_LOG="$TMP_ROOT/calls.log"
-  : >"$CALL_LOG"
-  OUT="$(FAIL_EXTENSIONS="$1" CODE_STUB_LOG="$CALL_LOG" PATH="$STUB_DIR:$PATH" bash "$SCRIPT" 2>"$TMP_ROOT/err")"; STATUS=$?
+  RAW_CALLS="$TMP_ROOT/raw-calls.log"
+  : >"$CALL_LOG"; : >"$RAW_CALLS"
+  OUT="$(FAIL_EXTENSIONS="$1" CODE_STUB_LOG="$CALL_LOG" CODE_STUB_CALLS="$RAW_CALLS" PATH="$STUB_DIR:$PATH" bash "$SCRIPT" 2>"$TMP_ROOT/err")"; STATUS=$?
   ERR="$(cat "$TMP_ROOT/err")"
 }
 
-run_args() { # run_args <arg> -- sets OUT, ERR, STATUS, CALL_LOG
+run_args() { # run_args <arg> -- sets OUT, ERR, STATUS, CALL_LOG, RAW_CALLS
   CALL_LOG="$TMP_ROOT/calls.log"
-  : >"$CALL_LOG"
-  OUT="$(FAIL_EXTENSIONS="" CODE_STUB_LOG="$CALL_LOG" PATH="$STUB_DIR:$PATH" bash "$SCRIPT" "$1" 2>"$TMP_ROOT/err")"; STATUS=$?
+  RAW_CALLS="$TMP_ROOT/raw-calls.log"
+  : >"$CALL_LOG"; : >"$RAW_CALLS"
+  OUT="$(FAIL_EXTENSIONS="" CODE_STUB_LOG="$CALL_LOG" CODE_STUB_CALLS="$RAW_CALLS" PATH="$STUB_DIR:$PATH" bash "$SCRIPT" "$1" 2>"$TMP_ROOT/err")"; STATUS=$?
   ERR="$(cat "$TMP_ROOT/err")"
 }
 
@@ -96,7 +115,10 @@ check_no_attempts() { # check_no_attempts <label>
 }
 
 check_all_attempted() { # check_all_attempted <label>
-  if [ "$(cat "$CALL_LOG")" = "$(cat "$EXPECTED_LOG")" ]; then
+  # First attempts, in order, must be exactly the script's list. A
+  # failed batched chunk is retried per extension (#2324), so the raw
+  # log may contain later duplicates; dedupe keeping first occurrence.
+  if [ "$(awk '!seen[$0]++' "$CALL_LOG")" = "$(cat "$EXPECTED_LOG")" ]; then
     ok "$1: all $EXPECTED_COUNT extensions attempted in order with --force"
   else
     fail "$1: attempted calls differ from the script's list/order"
@@ -111,6 +133,15 @@ case "$OUT" in
   *) fail "all-succeed: success summary missing (got: $OUT)" ;;
 esac
 check_all_attempted "all-succeed"
+# Batching (#2324): the all-succeed run must spawn far fewer `code`
+# processes than there are extensions -- one per chunk, not one per
+# extension (691 sequential processes was the defect).
+RAW_COUNT="$(wc -l <"$RAW_CALLS" | tr -d ' ')"
+if [ "$RAW_COUNT" -gt 0 ] && [ "$RAW_COUNT" -le 20 ] && [ "$RAW_COUNT" -lt "$EXPECTED_COUNT" ]; then
+  ok "batching: all-succeed used $RAW_COUNT code processes for $EXPECTED_COUNT extensions (want <= 20)"
+else
+  fail "batching: all-succeed used $RAW_COUNT code processes for $EXPECTED_COUNT extensions (want <= 20)"
+fi
 
 # ─── Middle-of-list failure ──────────────────────────────────────────
 # vscode.go is line 22 of the list — well before the end, so the old

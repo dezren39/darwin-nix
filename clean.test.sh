@@ -1256,6 +1256,129 @@ grep -q 'Permission denied' "$IP_DIR/stderr.log" \
 echo "ok: idleness probes keep (read active) and count the failure on a failed freshness find at all three sites; stale still reads idle and fresh active on success"
 rm -rf "$IP_DIR"
 
+# ─── #2250: failed git idleness probes read as active ─────────────
+# Drive the extracted git_tree_is_clean + repo_is_idle +
+# opencode_entry_is_idle + repo_tree_group_is_idle against: a clean
+# stale repo (happy path unchanged), a dirty repo (active, but NOT a
+# probe failure), a corrupt-index repo (git status exits 128), a
+# failing-git shim (non-zero, no stdout), an upstream repo whose
+# unpushed-commits `log` probe fails, and a repo whose `worktree list`
+# feed fails. Every git failure must read as active (keep), warn
+# naming the path, surface git's stderr, and count in
+# IDLE_PROBE_FAILURES; genuine dirt/unpushed commits stay plain
+# "active" with no failure counted.
+GP_DIR="$TMP_ROOT/git-probe"
+mkdir -p "$GP_DIR/clean-stale" "$GP_DIR/dirty" "$GP_DIR/corrupt" "$GP_DIR/upstream" \
+         "$GP_DIR/bin-failall" "$GP_DIR/bin-logfail" "$GP_DIR/bin-wtlistfail"
+export GIT_AUTHOR_NAME=clean-test GIT_AUTHOR_EMAIL=clean@test GIT_COMMITTER_NAME=clean-test GIT_COMMITTER_EMAIL=clean@test
+for _r in clean-stale dirty corrupt; do
+  printf 'x\n' > "$GP_DIR/$_r/file.txt"
+  git -C "$GP_DIR/$_r" init -q -b main
+  git -C "$GP_DIR/$_r" add -A
+  git -C "$GP_DIR/$_r" commit -qm fixture
+done
+printf 'dirty\n' >> "$GP_DIR/dirty/file.txt"
+git init -q --bare "$GP_DIR/remote.git"
+printf 'x\n' > "$GP_DIR/upstream/file.txt"
+git -C "$GP_DIR/upstream" init -q -b main
+git -C "$GP_DIR/upstream" add -A
+git -C "$GP_DIR/upstream" commit -qm fixture
+git -C "$GP_DIR/upstream" remote add origin "$GP_DIR/remote.git"
+git -C "$GP_DIR/upstream" push -q -u origin main
+for _r in clean-stale dirty corrupt upstream; do
+  find "$GP_DIR/$_r" -exec touch -t 200001010000 {} +
+done
+printf 'CORRUPT' > "$GP_DIR/corrupt/.git/index"
+: > "$GP_DIR/fns.sh"
+for _f in git_tree_is_clean fresh_probe repo_is_idle opencode_entry_is_idle repo_tree_group_is_idle; do
+  sed -n "/^$_f() {/,/^}/p" "$SCRIPT" >> "$GP_DIR/fns.sh"
+done
+grep -q 'repo_tree_group_is_idle' "$GP_DIR/fns.sh" || fail "could not extract the #2250 git idleness probes"
+REAL_GIT="$(command -v git)"
+export REAL_GIT
+cat > "$GP_DIR/bin-failall/git" <<'STUB'
+#!/bin/sh
+echo "stub git failure" >&2
+exit 128
+STUB
+cat > "$GP_DIR/bin-logfail/git" <<'STUB'
+#!/bin/sh
+for _a in "$@"; do
+  if [ "$_a" = "log" ]; then echo "stub git log failure" >&2; exit 128; fi
+done
+exec "$REAL_GIT" "$@"
+STUB
+cat > "$GP_DIR/bin-wtlistfail/git" <<'STUB'
+#!/bin/sh
+for _a in "$@"; do
+  if [ "$_a" = "worktree" ]; then echo "stub git worktree failure" >&2; exit 128; fi
+done
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$GP_DIR/bin-failall/git" "$GP_DIR/bin-logfail/git" "$GP_DIR/bin-wtlistfail/git"
+# shellcheck disable=SC2034 # consumed by the extracted probes
+CACHE_EXPR=(-name node_modules)
+# shellcheck disable=SC2034 # consumed by the extracted probes
+RISK_EXPR=(-name target)
+ARTIFACT_STALE_DAYS=3
+IDLE_PROBE_FAILURES=0
+FRESH_PROBE_RESULT=""
+warn() { printf '%s\n' "$*" >> "$GP_DIR/warnings"; }
+as_user() { "$@"; }
+# shellcheck disable=SC1091
+. "$GP_DIR/fns.sh"
+: > "$GP_DIR/warnings"; : > "$GP_DIR/stderr.log"
+GP_OLD_PATH="$PATH"
+GP_TMPDIR_SAVE="${TMPDIR:-}"
+TMPDIR="$GP_DIR"
+export TMPDIR
+gp_rc=0; git_tree_is_clean "$GP_DIR/clean-stale" || gp_rc=$?
+[ "$gp_rc" -eq 0 ] || fail "git_tree_is_clean read a clean repo as dirty (rc=$gp_rc)"
+gp_rc=0; git_tree_is_clean "$GP_DIR/dirty" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "git_tree_is_clean read a dirty repo as clean (rc=$gp_rc)"
+[ "$IDLE_PROBE_FAILURES" -eq 0 ] || fail "genuine dirt counted as a probe failure (IDLE_PROBE_FAILURES=$IDLE_PROBE_FAILURES)"
+gp_rc=0; git_tree_is_clean "$GP_DIR/corrupt" 2>> "$GP_DIR/stderr.log" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "git_tree_is_clean read a corrupt-index repo as clean (rc=$gp_rc)"
+gp_rc=0; repo_is_idle "$GP_DIR/corrupt" 2>> "$GP_DIR/stderr.log" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "repo_is_idle read a corrupt-index repo as idle (rc=$gp_rc)"
+gp_rc=0; opencode_entry_is_idle "$GP_DIR/corrupt" 7 2>> "$GP_DIR/stderr.log" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "opencode_entry_is_idle read a corrupt-index repo as idle (rc=$gp_rc)"
+gp_rc=0; opencode_entry_is_idle "$GP_DIR/clean-stale" 7 || gp_rc=$?
+[ "$gp_rc" -eq 0 ] || fail "opencode_entry_is_idle read a clean stale no-upstream entry as active (rc=$gp_rc)"
+gp_rc=0; opencode_entry_is_idle "$GP_DIR/upstream" 7 || gp_rc=$?
+[ "$gp_rc" -eq 0 ] || fail "opencode_entry_is_idle read a clean stale pushed entry as active (rc=$gp_rc)"
+gp_rc=0; repo_tree_group_is_idle "$GP_DIR/clean-stale" || gp_rc=$?
+[ "$gp_rc" -eq 0 ] || fail "repo_tree_group_is_idle read a clean stale repo as active (rc=$gp_rc)"
+PATH="$GP_DIR/bin-failall:$PATH"; export PATH
+gp_rc=0; git_tree_is_clean "$GP_DIR/clean-stale" 2>> "$GP_DIR/stderr.log" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "git_tree_is_clean read a failing git as clean (rc=$gp_rc)"
+PATH="$GP_OLD_PATH"; export PATH
+PATH="$GP_DIR/bin-logfail:$PATH"; export PATH
+gp_rc=0; opencode_entry_is_idle "$GP_DIR/upstream" 7 2>> "$GP_DIR/stderr.log" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "opencode_entry_is_idle read a failed unpushed-commits probe as idle (rc=$gp_rc)"
+PATH="$GP_OLD_PATH"; export PATH
+PATH="$GP_DIR/bin-wtlistfail:$PATH"; export PATH
+gp_rc=0; repo_tree_group_is_idle "$GP_DIR/clean-stale" 2>> "$GP_DIR/stderr.log" || gp_rc=$?
+[ "$gp_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a failed worktree list as idle (rc=$gp_rc)"
+PATH="$GP_OLD_PATH"; export PATH
+if [ -n "$GP_TMPDIR_SAVE" ]; then TMPDIR="$GP_TMPDIR_SAVE"; else unset TMPDIR; fi
+export TMPDIR
+[ "$IDLE_PROBE_FAILURES" -eq 6 ] || fail "failed git probes not counted (IDLE_PROBE_FAILURES=$IDLE_PROBE_FAILURES, want 6)"
+grep -q 'git status probe failed' "$GP_DIR/warnings" \
+  || fail "failed git status probe did not warn"
+grep -q "$GP_DIR/corrupt" "$GP_DIR/warnings" \
+  || fail "failed git status probe warning did not name the path"
+grep -q 'unpushed-commits probe failed' "$GP_DIR/warnings" \
+  || fail "failed unpushed-commits probe did not warn"
+grep -q 'worktree list probe failed' "$GP_DIR/warnings" \
+  || fail "failed worktree list probe did not warn"
+grep -q 'stub git failure' "$GP_DIR/stderr.log" \
+  || fail "failing-git probe did not surface git's stderr"
+grep -qi 'fatal' "$GP_DIR/stderr.log" \
+  || fail "corrupt-index probe did not surface git's stderr"
+echo "ok: git idleness probes keep (read active), warn and count the failure on corrupt index and failing git at all three callers plus the unpushed and worktree-list probes; clean still reads idle and dirty/unpushed stay plain active"
+rm -rf "$GP_DIR"
+
 # ─── Bash 3.2 compatibility: no associative-array cache (#1829) ─────
 # clean.sh's supported entrypoints (./clean.sh via its env-bash shebang,
 # just clean) can resolve to the Bash 3.2 macOS ships at /bin/bash, and

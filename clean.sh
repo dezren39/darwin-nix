@@ -52,7 +52,7 @@ TIDY_MOVE_FAILURES=0   # incremented by tidy_file_to_bucket/tidy_dir_to_bucket w
 BREW_DRIFT_FAILURES=0  # incremented by brew_cask_drift_check when `brew list --cask` fails (#1918)
 MAS_DRIFT_FAILURES=0   # incremented by mas_app_drift_check when `mas list` fails (#2018)
 EVAL_CACHE_FAILURES=0  # incremented by sweep_eval_caches when the Tier-3 freshness `find` fails (#2167)
-IDLE_PROBE_FAILURES=0  # incremented by fresh_probe when an idleness freshness `find` fails (#2253)
+IDLE_PROBE_FAILURES=0  # incremented by fresh_probe when an idleness freshness `find` fails (#2253), and by the git idleness probes when a `git` scan fails (#2250)
 EXPIRE_REFLOG="${EXPIRE_REFLOG:-0}" # opt-in: force reflog expiry during maintenance
 DOCKER_AGE_DAYS="${DOCKER_AGE_DAYS:-}"  # set = age-scoped docker prune, VM preserved
 PRUNE_UNKNOWN_SCRATCH="${PRUNE_UNKNOWN_SCRATCH:-0}" # opt-in: delete, not just flag, the name-blind catch-all
@@ -1693,9 +1693,31 @@ echo "   $n_repos repos, $n_wt worktrees, $n_found artifact dirs"
 # upstream at all and 5 are detached, so `log @{u}..HEAD` cannot be evaluated
 # for most of them -- it silently reports 0 and reads as a safety signal it is
 # not. Irrelevant to artifact deletion in any case, per the note above.
+# Fail closed on a failed git scan (#2250): `git status` used to run
+# with stderr discarded into a command substitution, so a corrupt index,
+# an unreadable object store, a broken worktree .git pointer, or any
+# other git failure produced empty output and read as "clean" -- and
+# this gate feeds three deletion/idle paths (repo_is_idle,
+# opencode_entry_is_idle, repo_tree_group_is_idle). Capture git's exit
+# status via temp files (a pipe or `local` would mask it; same shape as
+# #1861/#2253): on failure warn naming the path, surface git's stderr,
+# count the failure in IDLE_PROBE_FAILURES so the run exits non-zero,
+# and return 1 (not clean = active = keep).
 git_tree_is_clean() {
   [ -e "$1/.git" ] || return 0     # not a repo/worktree: nothing git can say
-  [ -z "$(git -C "$1" status --porcelain 2>/dev/null | head -1)" ]
+  local _out _err _rc
+  _out=$(mktemp); _err=$(mktemp)
+  git -C "$1" status --porcelain >"$_out" 2>"$_err"; _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    warn "git status probe failed for $1 -- idleness unverifiable; treating as active (keeping)"
+    [ -s "$_err" ] && sed 's/^/     /' "$_err" >&2
+    rm -f "$_out" "$_err"
+    IDLE_PROBE_FAILURES=$((IDLE_PROBE_FAILURES + 1))
+    return 1
+  fi
+  [ -s "$_out" ] && { rm -f "$_out" "$_err"; return 1; }
+  rm -f "$_out" "$_err"
+  return 0
 }
 # Fail-closed freshness probe (#2253): run `find` with the caller's args
 # and leave the first match in FRESH_PROBE_RESULT, exactly like the inline
@@ -2028,9 +2050,43 @@ opencode_entry_is_idle() {
   local path="$1" days="$2" up
   if [ -e "$path/.git" ]; then
     git_tree_is_clean "$path" || return 1
-    up="$(as_user git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
+    # Fail closed on a failed unpushed-commit probe (#2250): both git
+    # calls used to drop stderr and read empty output as "nothing
+    # unpushed". Whether an upstream exists is decided structurally --
+    # branch.<name>.remote/.merge in config -- not by parsing
+    # rev-parse's stderr (an unborn or detached HEAD reports that
+    # failure in unrelated words). No upstream configured stays a
+    # pass, as before. With an upstream configured, a failed rev-parse
+    # or log means the probe did not run: warn, count it, keep.
+    local _branch _up_err _up_rc _log_out _log_err _log_rc
+    up=""
+    _branch="$(as_user git -C "$path" symbolic-ref --short -q HEAD 2>/dev/null)"
+    if [ -n "$_branch" ] \
+       && as_user git -C "$path" config --get "branch.$_branch.remote" >/dev/null 2>&1 \
+       && as_user git -C "$path" config --get "branch.$_branch.merge" >/dev/null 2>&1; then
+      _up_err=$(mktemp)
+      up="$(as_user git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>"$_up_err")"; _up_rc=$?
+      if [ "$_up_rc" -ne 0 ]; then
+        warn "git upstream probe failed for $path -- idleness unverifiable; treating as active (keeping)"
+        [ -s "$_up_err" ] && sed 's/^/     /' "$_up_err" >&2
+        rm -f "$_up_err"
+        IDLE_PROBE_FAILURES=$((IDLE_PROBE_FAILURES + 1))
+        return 1
+      fi
+      rm -f "$_up_err"
+    fi
     if [ -n "$up" ]; then
-      [ -z "$(as_user git -C "$path" log '@{u}..HEAD' --oneline 2>/dev/null)" ] || return 1
+      _log_out=$(mktemp); _log_err=$(mktemp)
+      as_user git -C "$path" log '@{u}..HEAD' --oneline >"$_log_out" 2>"$_log_err"; _log_rc=$?
+      if [ "$_log_rc" -ne 0 ]; then
+        warn "git unpushed-commits probe failed for $path -- idleness unverifiable; treating as active (keeping)"
+        [ -s "$_log_err" ] && sed 's/^/     /' "$_log_err" >&2
+        rm -f "$_log_out" "$_log_err"
+        IDLE_PROBE_FAILURES=$((IDLE_PROBE_FAILURES + 1))
+        return 1
+      fi
+      [ -s "$_log_out" ] && { rm -f "$_log_out" "$_log_err"; return 1; }
+      rm -f "$_log_out" "$_log_err"
     fi
   fi
   if [ -d "$path" ]; then
@@ -2436,12 +2492,28 @@ repair_git_ownership() {
 repo_tree_group_is_idle() {
   local repo="$1" wt
   repo_is_idle "$repo" || return 1
+  # Fail closed on a failed `worktree list` feed (#2250): the list used
+  # to run through process substitution with stderr dropped, so a git
+  # failure produced an empty list and read as "no live worktrees" --
+  # exactly the state --deep maintenance must not assume. Capture the
+  # list to a temp file so git's exit status survives; on failure warn,
+  # count it, and report the group active (downgrade, do not prune).
+  local _list _list_err _list_rc
+  _list=$(mktemp); _list_err=$(mktemp)
+  as_user git -C "$repo" worktree list --porcelain >"$_list" 2>"$_list_err"; _list_rc=$?
+  if [ "$_list_rc" -ne 0 ]; then
+    warn "git worktree list probe failed for $repo -- idleness unverifiable; treating as active (keeping)"
+    [ -s "$_list_err" ] && sed 's/^/     /' "$_list_err" >&2
+    rm -f "$_list" "$_list_err"
+    IDLE_PROBE_FAILURES=$((IDLE_PROBE_FAILURES + 1))
+    return 1
+  fi
   while IFS= read -r wt; do
     [ -d "$wt" ] || continue          # registered but swept: nothing to check
     [ "$wt" = "$repo" ] && continue
     repo_is_idle "$wt" || return 1
-  done < <(as_user git -C "$repo" worktree list --porcelain 2>/dev/null |
-             awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""}')
+  done < <(awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""} END{if(p!="")print p}' "$_list")
+  rm -f "$_list" "$_list_err"
   return 0
 }
 
@@ -2555,12 +2627,12 @@ if [ "$EVAL_CACHE_FAILURES" -gt 0 ]; then
   exit 1
 fi
 
-# A failed idleness freshness probe fails the run (#2253), same
-# convention: fresh_probe kept the unverifiable entries (read them as
-# active) and recorded the failures in IDLE_PROBE_FAILURES at the probe
-# sites above.
+# A failed idleness probe fails the run (#2253 freshness, #2250 git),
+# same convention: the probes kept the unverifiable entries (read them
+# as active) and recorded the failures in IDLE_PROBE_FAILURES at the
+# probe sites above.
 if [ "$IDLE_PROBE_FAILURES" -gt 0 ]; then
-  warn "idleness probes: $IDLE_PROBE_FAILURES freshness probe failure(s) -- clean.sh exiting non-zero"
+  warn "idleness probes: $IDLE_PROBE_FAILURES probe failure(s) -- clean.sh exiting non-zero"
   exit 1
 fi
 outcome_finish

@@ -90,14 +90,15 @@ prepare_case() { # $1 fixture root; $2 password text or missing; $3 previous mar
   fi
 }
 
-run_deploy() { # $1 fixture root; $2 output file; echoes exit status
+run_deploy() { # $1 fixture root; $2 output file; $3 kickstart exit status (default 0); echoes exit status
   local root=$1 out=$2
   ROOT="$root" HOME="$root/home" PATH="$work/bin:$PATH" \
-    DEPLOY_SCRIPT="$work/deploy.sh" bash -c '
+    DEPLOY_SCRIPT="$work/deploy.sh" KICKSTART_RC="${3:-0}" bash -c '
       set -u
       launchctl() {
         if [ "$1" = print ]; then echo "state = running"; return 0; fi
         printf "%s\n" "$*" >> "$ROOT/calls.log"
+        return "$KICKSTART_RC"
       }
       run() { "$@"; }
       sleep() { :; }
@@ -194,6 +195,23 @@ grep -q 'deploy.restart cause=ui-password-changed' "$ok_start/events.log"
 check "successful kickstart emits deploy.restart" $?
 [ "$(cat "$ok_start/state/deployed")" = "$ok_start/start-script:$real_hash" ]
 check "successful kickstart writes deployed marker" $?
+
+# A failed restart of an already-running service must not record the new
+# key either: the kickstart -k branch is the one a password rotation
+# takes on a healthy machine, and writing the marker on failure would
+# suppress the retry the same way the not-running branch did (#2000).
+failed_restart="$work/failed-restart"
+prepare_case "$failed_restart" hunter2 "$failed_restart/start-script:$old_hash"
+rc=$(run_deploy "$failed_restart" "$work/failed-restart.out" 1)
+[ "$rc" -eq 1 ]; check "failed running kickstart -k fails activation" $?
+grep -q 'deploy.start-failed cause=ui-password-changed' "$failed_restart/events.log"
+check "failed running kickstart emits deploy.start-failed" $?
+! grep -q 'deploy.restart' "$failed_restart/events.log"
+check "failed running kickstart does not emit deploy.restart" $?
+grep -q 'kickstart -k' "$failed_restart/calls.log"
+check "failed running kickstart was attempted with -k" $?
+[ "$(cat "$failed_restart/state/deployed")" = "$failed_restart/start-script:$old_hash" ]
+check "failed running kickstart leaves deployed marker unchanged" $?
 
 # The start script (launchd's ProgramArguments) and the boot race: after a
 # reboot sops-nix can decrypt the password after this agent starts, and the

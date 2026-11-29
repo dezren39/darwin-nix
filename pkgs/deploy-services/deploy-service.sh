@@ -76,6 +76,15 @@ fail() {
   fail "invalid DEPLOY_HEALTH_TRIES: '$health_tries' (must be a positive integer)"
 [[ "$health_delay" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
   fail "invalid DEPLOY_HEALTH_DELAY: '$health_delay' (must be a non-negative number)"
+# The systemctl deadline gets the same treatment (#2339): it also
+# comes purely from the ambient environment, and GNU timeout treats 0
+# as "no deadline", so DEPLOY_SYSTEMCTL_TIMEOUT=0 would silently
+# restore the wedged-systemctl hang #2268 fixed; a non-numeric value
+# makes timeout exit 125, which run_systemctl never names.
+[[ "$systemctl_bound" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
+  fail "invalid DEPLOY_SYSTEMCTL_TIMEOUT: '$systemctl_bound' (must be a positive number)"
+[[ "$systemctl_bound" =~ ^0*(\.0*)?$ ]] &&
+  fail "invalid DEPLOY_SYSTEMCTL_TIMEOUT: '$systemctl_bound' (must be a positive number)"
 
 # run_systemctl <args...>: every host systemctl call goes through
 # here so each one carries a deadline (#2268). A wedged user manager

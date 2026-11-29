@@ -421,6 +421,44 @@ run_deploy openchamber openchamber.service openchamber/start "$new_target"
 check "after release the same deploy succeeds" test "$rc" -eq 0
 check "after release the link is repointed" link_is "$oc_link" "$new_target"
 
+# --- scenarios 19-20: invalid systemctl timeout env fails fast --------------
+#
+# DEPLOY_SYSTEMCTL_TIMEOUT also comes purely from the ambient
+# environment; 0 would silently disable the systemctl deadline (GNU
+# timeout treats 0 as "no deadline", restoring the #2268 hang) and a
+# non-numeric value makes timeout exit 125 unnamed, so an invalid
+# value must fail before step 1, naming the variable, with no
+# repoint and no restart (#2339).
+
+run_deploy_bad_timeout() {
+  # run_deploy_bad_timeout <timeout>; sets rc, out.
+  out="$tmp/last-out"
+  DEPLOY_NAME="deploy-test" \
+    DEPLOY_UNIT="openchamber.service" \
+    DEPLOY_LINK_REL="openchamber/start" \
+    DEPLOY_TARGET="$new_target" \
+    DEPLOY_HEALTH="openchamber" \
+    DEPLOY_SYSTEMCTL_TIMEOUT="$1" \
+    HOME="$tmp/home" \
+    PATH="$tmp/bin:$PATH" \
+    bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
+}
+
+for case_name in timeout-zero timeout-alpha timeout-negative; do
+  reset_state
+  mkdir -p "$(dirname "$oc_link")"
+  ln -s "$old_target" "$oc_link"
+  case "$case_name" in
+    timeout-zero) run_deploy_bad_timeout 0 ;;
+    timeout-alpha) run_deploy_bad_timeout abc ;;
+    timeout-negative) run_deploy_bad_timeout -5 ;;
+  esac
+  check "$case_name exits non-zero" test "$rc" -ne 0
+  check "$case_name names the offending variable" grep -q "DEPLOY_SYSTEMCTL_TIMEOUT" "$out"
+  check "$case_name leaves the link alone" link_is "$oc_link" "$old_target"
+  check "$case_name does not restart" test "$(restart_count)" -eq 0
+done
+
 # --- verdict -----------------------------------------------------------------
 
 if [ "$failures" -gt 0 ]; then

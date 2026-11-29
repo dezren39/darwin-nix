@@ -761,7 +761,12 @@ case "$ERR" in
   *) fail "discovery failure did not surface discover stderr (got: $ERR)" ;;
 esac
 FIXTURE_REPO="$TMP_ROOT/disc/repo1"
-mkdir -p "$FIXTURE_REPO/.git"
+mkdir -p "$FIXTURE_REPO"
+# A real repo, not a bare .git directory: since #2250 a .git that git
+# cannot read fails the idleness probe closed and exits the run
+# non-zero, which is the point of that fix -- this control needs the
+# happy path, so give it a repo git can actually status.
+git -C "$FIXTURE_REPO" init -q
 run --dry-run --path "$FIXTURE_REPO" --no-recursive
 [ "$STATUS" -eq 0 ] || fail "--no-recursive control exited $STATUS (stderr: $ERR)"
 case "$OUT" in

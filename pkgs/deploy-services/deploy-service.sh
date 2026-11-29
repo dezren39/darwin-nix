@@ -78,6 +78,22 @@ fail() {
 [[ "$health_delay" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
   fail "invalid DEPLOY_HEALTH_DELAY: '$health_delay' (must be a non-negative number)"
 
+# Validate the timeout knobs the same way (#2339): both feed GNU
+# timeout(1), which treats 0 as "no deadline" — a stray
+# DEPLOY_SYSTEMCTL_TIMEOUT=0 silently restores the wedged-systemctl
+# hang #2268 fixed — and exits 125 on a non-numeric value, which
+# run_systemctl does not name (only 124/137 are), so every call reads
+# as an unexplained failure. Positive number (fractions allowed, as
+# for DELAY) or fail fast, naming the variable, before anything is
+# touched. DEPLOY_HEALTH_TIMEOUT's consumer — the mcpx health probe
+# deadline — lands with PR #2314; validate the ambient knob here, at
+# startup, so it is already guarded the moment that code merges (the
+# threat model is the same stray export as #2274).
+[[ "$systemctl_bound" =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*|\.[0-9]*[1-9][0-9]*)$ ]] ||
+  fail "invalid DEPLOY_SYSTEMCTL_TIMEOUT: '$systemctl_bound' (must be a positive number)"
+[[ "${DEPLOY_HEALTH_TIMEOUT:-5}" =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*|\.[0-9]*[1-9][0-9]*)$ ]] ||
+  fail "invalid DEPLOY_HEALTH_TIMEOUT: '${DEPLOY_HEALTH_TIMEOUT:-5}' (must be a positive number)"
+
 # run_systemctl <args...>: every host systemctl call goes through
 # here so each one carries a deadline (#2268). A wedged user manager
 # must not hang the deploy forever: wait_healthy's retry budget only

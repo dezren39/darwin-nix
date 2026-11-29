@@ -20,6 +20,10 @@
 #   - every systemctl call carries a deadline (#2268): a stubbed
 #     systemctl that never answers must fail the probe / the restart
 #     in bounded time, never hang the deploy;
+#   - the timeout knobs themselves are validated at startup (#2339):
+#     a 0 or non-numeric DEPLOY_SYSTEMCTL_TIMEOUT /
+#     DEPLOY_HEALTH_TIMEOUT fails fast naming the variable, because
+#     GNU timeout treats 0 as "no deadline";
 #   - a mcpx config path containing spaces arrives quoted in
 #     ExecStart and must be parsed whole, not truncated at the
 #     first space;
@@ -448,6 +452,47 @@ check "wedged mcpx health attempt is bounded (<25s, not the 30s sleep)" test "$e
 check "wedged mcpx rolls the link back" link_is "$mcpx_link" "$old_target"
 check "wedged mcpx rollback restarts a second time" test "$(restart_count)" -eq 2
 check "wedged mcpx rollback is reported" grep -q 'rolled back' "$out"
+
+# --- scenarios 20-23: invalid timeout env fails fast (#2339) ----------------
+#
+# DEPLOY_SYSTEMCTL_TIMEOUT / DEPLOY_HEALTH_TIMEOUT feed GNU timeout(1),
+# which treats 0 as "no deadline" and exits 125 on a non-numeric value;
+# both come purely from the ambient environment, so an invalid value
+# must fail before step 1, naming the variable, with no repoint and no
+# restart — parallel to scenarios 14-16.
+
+run_deploy_bad_timeout() {
+  # run_deploy_bad_timeout <systemctl-timeout> <health-timeout>; sets rc, out.
+  out="$tmp/last-out"
+  DEPLOY_NAME="deploy-test" \
+    DEPLOY_UNIT="openchamber.service" \
+    DEPLOY_LINK_REL="openchamber/start" \
+    DEPLOY_TARGET="$new_target" \
+    DEPLOY_HEALTH="openchamber" \
+    DEPLOY_HEALTH_TRIES=3 \
+    DEPLOY_HEALTH_DELAY=0.1 \
+    DEPLOY_SYSTEMCTL_TIMEOUT="$1" \
+    DEPLOY_HEALTH_TIMEOUT="$2" \
+    HOME="$tmp/home" \
+    PATH="$tmp/bin:$PATH" \
+    bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
+}
+
+for case_name in systemctl-zero systemctl-alpha health-zero health-alpha; do
+  reset_state
+  mkdir -p "$(dirname "$oc_link")"
+  ln -s "$old_target" "$oc_link"
+  case "$case_name" in
+    systemctl-zero) run_deploy_bad_timeout 0 5; var=DEPLOY_SYSTEMCTL_TIMEOUT ;;
+    systemctl-alpha) run_deploy_bad_timeout abc 5; var=DEPLOY_SYSTEMCTL_TIMEOUT ;;
+    health-zero) run_deploy_bad_timeout 5 0; var=DEPLOY_HEALTH_TIMEOUT ;;
+    health-alpha) run_deploy_bad_timeout 5 abc; var=DEPLOY_HEALTH_TIMEOUT ;;
+  esac
+  check "$case_name exits non-zero" test "$rc" -ne 0
+  check "$case_name names the offending variable" grep -q "$var" "$out"
+  check "$case_name leaves the link alone" link_is "$oc_link" "$old_target"
+  check "$case_name does not restart" test "$(restart_count)" -eq 0
+done
 
 # --- verdict -----------------------------------------------------------------
 

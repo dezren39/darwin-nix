@@ -637,7 +637,7 @@ out_s2="$(run_r "$SRC_S2" "$S_TGT2")"; rc_s2=$?
 [[ $rc_s2 -eq 0 ]] || fail "S: writable-source control expected exit 0, got $rc_s2; output: $out_s2"
 [[ -d "$SRC_S2/plans" ]] || fail "S: writable-source control did not create plans/"
 grep -q "Shared .opencode mounted at $S_TGT2/.opencode" <<<"$out_s2" || fail "S: writable-source control did not complete the mount"
-[[ $failures -eq $start ]] && ok "S: failed in-source plans/ mkdir names $SOURCE/plans, exits non-zero, counted, no overlay attempt; writable control unchanged"
+[[ $failures -eq $start ]] && ok "S: failed in-source plans/ mkdir names $SRC_S/plans, exits non-zero, counted, no overlay attempt; writable control unchanged"
 
 if [[ $failures -gt 0 ]]; then
   echo "$failures failure(s)" >&2

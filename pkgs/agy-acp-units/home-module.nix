@@ -8,23 +8,13 @@
 let
   cfg = config.services.agy-acp-units;
 
-  # The tracked agy-auth-verify.sh appends exactly one verdict line
-  # ("<ts> OK ..." / "<ts> FAIL ...") to its log per run and itself
-  # exits 1 on a FAIL verdict. This wrapper judges the unit by the
-  # verdict line the run actually left, so a failed login fails the
-  # unit — visible in `systemctl --user status` — instead of passing
-  # silently while lanes launch against a dead login (darwin-nix#2356).
-  # The script path arrives as $1 so systemd expands %h in scriptDir
-  # before exec.
-  verifyWrapper = pkgs.writeShellScript "agy-auth-verify-unit" ''
-    log="$HOME/.local/state/fleet/agy-auth-verify.log"
-    "$1" || true
-    last="$(tail -n 1 "$log" 2>/dev/null || true)"
-    case "$last" in
-      *" OK "*) exit 0 ;;
-      *) echo "agy-auth-verify: last verdict is not OK: $last" >&2; exit 1 ;;
-    esac
-  '';
+  # The wrapper script lives in agy-auth-verify-unit.sh beside this
+  # module so its scenario suite (agy-auth-verify-unit.test.sh) can
+  # execute the real script: it judges the unit by the verdict line
+  # the run that just executed appended to the log — requiring the
+  # log to have grown, so a run that never appends cannot pass on a
+  # previous run's stale OK verdict (darwin-nix#2356, darwin-nix#2365).
+  verifyWrapper = pkgs.writeShellScript "agy-auth-verify-unit" (builtins.readFile ./agy-auth-verify-unit.sh);
 in
 {
   options.services.agy-acp-units = {

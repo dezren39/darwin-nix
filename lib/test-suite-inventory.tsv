@@ -33,6 +33,7 @@ opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 patch-vscode-insiders.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+pkgs/agy-acp-units/agy-auth-verify-unit.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 pkgs/adopt/adopt.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 pkgs/brew-repair/brew-repair.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

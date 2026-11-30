@@ -11,6 +11,8 @@
 #   ... assertions ...
 #   harness_ps_double_end              # ... and only inside this block
 #   harness_skip "reason"              # recorded; fatal in check mode
+#   harness_environment_waiver CAP CASE REASON
+#                                      # records an approved environment absence
 #   harness_summary                    # prints counts, exits nonzero on failure
 #
 # Why a harness at all: the flake checks repeated `HOME=$TMPDIR/home` by
@@ -61,13 +63,16 @@ _harness_ensure_bin_dir() {
 
 # harness_stub NAME BODY [ARGS...]
 #   Write an executable stub NAME into the suite's stub bin dir. BODY is
-#   the script text after the shebang; ARGS are passed to printf as
-#   format arguments when BODY contains %s. The shebang is the resolved
-#   bash path (never /usr/bin/env).
+#   the script text after the shebang. With no ARGS the body is written
+#   literally: a % in it (a date(1) format, a percentage, an inner
+#   printf) is data, not a format directive (#2078). When ARGS are
+#   supplied, BODY is a printf format and ARGS are its format arguments;
+#   a failed expansion fails the stub instead of writing the mangled
+#   body. The shebang is the resolved bash path (never /usr/bin/env).
 harness_stub() {
   local name="$1" body="$2"
   shift 2
-  local dir bash_path
+  local dir bash_path rendered
   _harness_ensure_bin_dir || return 1
   dir="$HARNESS_STUB_BIN"
   bash_path="$(command -v bash)" || { echo "harness: bash not found" >&2; return 1; }
@@ -75,8 +80,16 @@ harness_stub() {
     echo "harness: refusing a bash path with a newline" >&2
     return 1
   fi
-  # shellcheck disable=SC2059 # deliberate: caller passes printf args
-  printf '#!%s\n%s\n' "$bash_path" "$(printf "$body" "$@")" >"$dir/$name"
+  if [ "$#" -gt 0 ]; then
+    # shellcheck disable=SC2059 # deliberate: caller passes printf args
+    rendered="$(printf "$body" "$@")" || {
+      echo "harness: stub body for $name failed printf expansion" >&2
+      return 1
+    }
+  else
+    rendered="$body"
+  fi
+  printf '#!%s\n%s\n' "$bash_path" "$rendered" >"$dir/$name" || return 1
   chmod +x "$dir/$name"
 }
 
@@ -174,11 +187,34 @@ harness_skip() {
   echo "skip: $1"
 }
 
+# harness_environment_waiver CAPABILITY CASE REASON — record the one
+# environment absence accepted by a check. This is narrower than a skip:
+# only the second-filesystem capability is accepted, and its case and reason
+# are printed into the harness output.
+harness_environment_waiver() {
+  [ "$#" -eq 3 ] || { echo "harness: environment waiver requires capability, case, and reason" >&2; return 1; }
+  local capability="$1" case_name="$2" reason="$3"
+  [ "$capability" = "second-filesystem" ] || {
+    echo "harness: unsupported environment waiver capability: $capability" >&2
+    return 1
+  }
+  [ -n "$case_name" ] && [ -n "$reason" ] || {
+    echo "harness: environment waiver requires a case and reason" >&2
+    return 1
+  }
+  HARNESS_ENVIRONMENT_WAIVERS=$((${HARNESS_ENVIRONMENT_WAIVERS:-0} + 1))
+  printf 'waiver: environment capability %s absent; case=%s; reason=%s\n' "$capability" "$case_name" "$reason"
+}
+
 # harness_summary — print the counts and exit accordingly.
 #   Failures always fail. Skips fail only in check mode (HARNESS_CHECK=1).
 harness_summary() {
-  local failures="${HARNESS_FAILURES:-0}" skips="${HARNESS_SKIPS:-0}"
-  echo "harness: $failures failure(s), $skips skip(s)"
+  local failures="${HARNESS_FAILURES:-0}" skips="${HARNESS_SKIPS:-0}" waivers="${HARNESS_ENVIRONMENT_WAIVERS:-0}"
+  if [ "$waivers" -gt 0 ]; then
+    echo "harness: $failures failure(s), $skips skip(s), $waivers environment waiver(s)"
+  else
+    echo "harness: $failures failure(s), $skips skip(s)"
+  fi
   [ "$failures" -eq 0 ] || exit 1
   if [ "$skips" -gt 0 ] && [ "${HARNESS_CHECK:-0}" = "1" ]; then
     echo "harness: check mode forbids skips" >&2

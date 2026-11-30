@@ -3,7 +3,54 @@
 
 set -euo pipefail
 
+# One implementation serves both entry points (#2321): symlink-plugins is
+# a thin wrapper that execs this script with SYMLINK_DIR_KIND=plugins.
+# The two names differ only in data -- source/destination directory name,
+# the file glob, and the wording -- so all of the symlink logic below
+# exists exactly once, parameterized by kind.
+kind=${SYMLINK_DIR_KIND:-commands}
+case "$kind" in
+  commands)
+    noun=command
+    done_message='Command symlinks are up to date.'
+    ;;
+  plugins)
+    noun=plugin
+    done_message='Plugin symlinks are up to date.'
+    ;;
+  *)
+    printf 'Error: unknown SYMLINK_DIR_KIND: %s\n' "$kind" >&2
+    exit 2
+    ;;
+esac
+dir_name=${noun}s
+
 usage() {
+  if [[ "$kind" == plugins ]]; then
+    cat <<'EOF'
+Usage: symlink-plugins [--dry-run|-n] [--help|-h]
+
+Symlink plugin files from this repository's plugins/ directory into
+${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins.
+
+opencode auto-discovers "{plugin,plugins}/*.{ts,js}" in its config directories
+and follows symlinks, so linked files load without any opencode.jsonc change.
+
+Existing identical regular files are replaced with symlinks. Conflicting regular
+files and symlinks that resolve elsewhere are preserved and reported as warnings,
+so unrelated plugins in the destination are never clobbered.
+
+Note: replacing a plugin file does not affect an already-running opencode.
+A long-running opencode keeps the plugin it loaded at startup -- including a
+failed load -- until it is restarted, so restart opencode after relinking if
+a hot-swapped plugin looks stale or failed.
+
+Options:
+  -n, --dry-run  Show changes without modifying the filesystem
+  -h, --help     Show this help
+EOF
+    return
+  fi
   cat <<'EOF'
 Usage: symlink-commands [--dry-run|-n] [--help|-h]
 
@@ -46,12 +93,12 @@ fi
 
 script_path=$(realpath "$0")
 script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd -P)
-source_dir="$script_dir/commands"
+source_dir="$script_dir/$dir_name"
 config_home=${XDG_CONFIG_HOME:-"${HOME:?HOME is not set}/.config"}
-destination_dir="$config_home/opencode/commands"
+destination_dir="$config_home/opencode/$dir_name"
 
 if [[ ! -d "$source_dir" ]]; then
-  printf 'Error: command source directory does not exist: %s\n' "$source_dir" >&2
+  printf 'Error: %s source directory does not exist: %s\n' "$noun" "$source_dir" >&2
   exit 1
 fi
 
@@ -73,7 +120,15 @@ warnings=0
 processed=0
 
 shopt -s nullglob
-for source in "$source_dir"/*; do
+# The glob divergence is deliberate (#967): commands links every regular
+# file; plugins links only *.{js,ts} (the brace expansion's js-then-ts
+# order is preserved by listing the two patterns in that order).
+if [[ "$kind" == plugins ]]; then
+  sources=("$source_dir"/*.js "$source_dir"/*.ts)
+else
+  sources=("$source_dir"/*)
+fi
+for source in "${sources[@]}"; do
   [[ -f "$source" ]] || continue
   processed=$((processed + 1))
   name=${source##*/}
@@ -112,7 +167,7 @@ for source in "$source_dir"/*; do
 done
 
 if ((processed == 0)); then
-  printf 'warning: no command files found in %s\n' "$source_dir" >&2
+  printf 'warning: no %s files found in %s\n' "$noun" "$source_dir" >&2
   warnings=$((warnings + 1))
 fi
 
@@ -124,5 +179,5 @@ fi
 if [[ "$dry_run" == true ]]; then
   printf 'Dry run complete; no changes made.\n'
 else
-  printf 'Command symlinks are up to date.\n'
+  printf '%s\n' "$done_message"
 fi

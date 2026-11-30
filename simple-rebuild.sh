@@ -14,19 +14,11 @@ path=("$HOME/.nix-profile/bin" "/nix/var/nix/profiles/default/bin" "/run/current
 PS4='+%x:%I> '
 set -exuo pipefail
 
-# error: opening Git repository "/Users/drewry.pope/.config/nix": repository path '/Users/drewry.pope/.config/nix' is not owned by current user
-# # if not root rerun as root
-# if [[ $EUID -ne 0 ]]; then
-#     echo "Rerunning as root..."
-#     sudo "$0"
-#     exit $?
-# else
-#     echo "Running as root..."
-# fi
-#ulimit -n $(ulimit -Hn)
-#sudo prlimit --pid $$ --nofile=1000000:1000000
-#nix-shell -p nixVersions.nix_2_18 git cachix jq
-#cat /mnt/c/wsl/cachix.key | cachix authtoken --stdin
+# This script intentionally does NOT re-exec as root: it runs as the
+# user and uses sudo only for the specific steps that need it
+# (reclaim_root_owned below). (#2322: the commented-out root re-exec /
+# ulimit / prlimit / nix-shell / Cachix scaffolding from the WSL era
+# was removed, not kept "just in case".)
 # Get the directory of the script.
 #
 # This was `$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)`, which is bash. The
@@ -186,12 +178,37 @@ fi
 # nix as root against this flake, so it is not proven that nothing can slip
 # through. The difference is that it now costs a password only when it finds
 # something, and says what it found.
+#
+# Detector and action cover ONE set (#2281): every path in the tree -- .git
+# included -- that is not owned by the invoking user. The old detector
+# excluded ./.git/* while the action chowned the whole tree, so .git-internal
+# strays (the ones that break every later git command) read as clean, and a
+# single outside stray rewrote the entire object store. Now find enumerates
+# the strays and chown touches exactly those paths (find lists every stray
+# individually, so no -R is needed), and a failed find is an error, never a
+# "clean" verdict.
 reclaim_root_owned() {
-  local owner="${USER:-$(id -un)}" strays
-  strays=$(find . -not -user "$owner" -not -path './.git/*' -print -quit 2>/dev/null)
-  if [[ -n "$strays" ]]; then
-    echo "reclaiming root-owned files (first: $strays)"
-    sudo chown -R "$owner" .
+  local owner="${USER:-$(id -un)}"
+  local errlog found
+  local find_status=0
+  local -a strays
+  errlog="$(mktemp "${TMPDIR:-/tmp}/simple-rebuild-reclaim.XXXXXX")" || {
+    echo "simple-rebuild.sh: reclaim: could not create a temp file; refusing to call the tree clean" >&2
+    return 1
+  }
+  found="$(find . -not -user "$owner" -print 2>"$errlog")" || find_status=$?
+  if [[ $find_status -ne 0 ]]; then
+    echo "simple-rebuild.sh: reclaim: find failed (status $find_status); not treating the tree as clean:" >&2
+    cat "$errlog" >&2
+    rm -f "$errlog"
+    return 1
+  fi
+  rm -f "$errlog"
+  strays=()
+  [[ -n "$found" ]] && strays=("${(@f)found}")
+  if (( ${#strays[@]} > 0 )); then
+    echo "reclaiming root-owned files (first: ${strays[1]})"
+    sudo chown -- "$owner" "${strays[@]}"
   else
     echo "no root-owned files; skipping chown"
   fi
@@ -223,7 +240,8 @@ flake_registered=()
 stage_flake_inputs() {
   local f dir cand
   local -a cands
-  flake_registered=()
+  # Keep registrations from earlier passes: intent-to-add entries disappear
+  # from `git ls-files --others`, but still need cleanup before commit and exit.
   while IFS= read -r f; do
     [[ -n "$f" ]] || continue
     cands=("$f")
@@ -308,16 +326,42 @@ fi
 # worse than the anonymous 60/hour it replaces). If gh is missing or logged
 # out, the old file is left alone.
 refresh_nix_access_token() {
-  local dir="$HOME/.local/share/nix" tok
+  local dir="$HOME/.local/share/nix" tok tmp
   tok=$(command -v gh >/dev/null && gh auth token 2>/dev/null) || tok=""
   if [[ -z "$tok" ]]; then
     echo "gh token unavailable; leaving Nix access token as is" >&2
     return 0
   fi
-  mkdir -p "$dir" && chmod 700 "$dir"
-  ( umask 077
-    print -r -- "access-tokens = github.com=$tok" >"$dir/access-tokens.conf.tmp" &&
-      mv "$dir/access-tokens.conf.tmp" "$dir/access-tokens.conf" )
+  # Fail-soft (#2232): the token is only an optimization for
+  # authenticated fetches, so no local filesystem failure here may
+  # abort the rebuild. Every failure below warns, leaves any
+  # previously installed access-tokens.conf intact, removes the
+  # temp file when there is one, and returns 0 -- this function is
+  # called bare under set -e, so a nonzero return would stop
+  # simple-rebuild before phase_build.
+  if ! mkdir -p "$dir" || ! chmod 700 "$dir"; then
+    echo "warning: could not prepare $dir; leaving Nix access token as is" >&2
+    return 0
+  fi
+  # Per-invocation temp name (#2052): concurrent refreshes must never
+  # share one temp path -- a peer's rename made our mv fail and, under
+  # set -e, aborted the rebuild before building. mktemp owns mode 600,
+  # so the umask 077 effect below is unchanged.
+  tmp="$(mktemp "$dir/.access-tokens.conf.XXXXXX")" || {
+    echo "warning: could not create a temp file in $dir; leaving Nix access token as is" >&2
+    return 0
+  }
+  if ! ( umask 077
+    print -r -- "access-tokens = github.com=$tok" >"$tmp" ); then
+    rm -f "$tmp"
+    echo "warning: could not write the Nix access token temp file; leaving Nix access token as is" >&2
+    return 0
+  fi
+  if ! mv "$tmp" "$dir/access-tokens.conf"; then
+    rm -f "$tmp"
+    echo "warning: could not replace $dir/access-tokens.conf; leaving Nix access token as is" >&2
+    return 0
+  fi
   echo "refreshed Nix GitHub access token"
 }
 # Not traced: the token must not reach the `set -x` log.
@@ -372,6 +416,13 @@ phase_build() {
   # script on a nonzero one before the stale-./result message below can
   # tell it apart from this case), then require the same executable
   # phase_activate checks for, before anything is read from ./result.
+  # Clear any ./result from an earlier build first. A zero-exit build that
+  # leaves an old out-link in place (nothing rebuilt, or the link not written)
+  # would otherwise pass the shape check below as a fresh build of that prior
+  # system, and phase_activate could then activate it (#2030). With the link
+  # removed, whatever ./result exists after a zero-exit build was created by
+  # this invocation.
+  rm -f ./result
   local build_status=0
   nix --extra-experimental-features 'nix-command flakes' \
     build ".#darwinConfigurations.$(hostname -s).system" --keep-going --out-link ./result \
@@ -435,7 +486,11 @@ ensure_macfuse() {
 # updated again. A failed upgrade is reported but does not undo the switch.
 brew_upgrade() {
   local brewfile
-  brewfile=$(grep -o '/nix/store/[a-z0-9]*-Brewfile' ./result/activate | head -1)
+  # A missing match is the normal no-Brewfile case, not a failure: under
+  # `set -e` + pipefail the grep pipeline's exit 1 aborted ./s here, before
+  # the skip guard below could return, so a finished switch went unrecorded
+  # (#2031). An unreadable activate file also lands in the skip branch.
+  brewfile=$(grep -o '/nix/store/[a-z0-9]*-Brewfile' ./result/activate | head -1) || true
   if [[ -z "$brewfile" || ! -x /opt/homebrew/bin/brew ]]; then
     echo "skipping brew upgrade: no Brewfile in ./result/activate or no brew" >&2
     return 0
@@ -562,7 +617,40 @@ agent_pid() {
 agent_answers() {
   case "$1" in
     -) return 0 ;;
-    cmd:*) (eval "${1#cmd:}") >/dev/null 2>&1 ;;
+    cmd:*)
+      # Bound the command check the way the HTTP branch is bounded by
+      # curl -m 5 (#2101): this branch used to run a bare (eval ...) with
+      # no timeout, and check_services only tests its HEALTH_TIMEOUT
+      # deadline after agent_answers returns, so one hung command (a
+      # wedged mcpx ls is the production case) pinned the whole health
+      # gate forever, after the switch had already been recorded. Run
+      # the command in the background and poll for it; the bound is the
+      # smaller of 5 s and HEALTH_TIMEOUT, so a single check can never
+      # overrun the gate's own deadline either. A timeout is a failed
+      # answer, named on stderr; the exit-status contract (0 = healthy)
+      # is unchanged. No GNU timeout: stock macOS does not ship one.
+      local cmd="${1#cmd:}" pid bound=5 limit
+      if (( ${HEALTH_TIMEOUT:-60} < bound )); then
+        bound=${HEALTH_TIMEOUT:-60}
+      fi
+      limit=$(( SECONDS + bound ))
+      # Give the probe its own process group so a timeout can stop children
+      # too, rather than only killing the shell that eval started.
+      perl -e 'setpgrp(0, 0) or die "setpgrp: $!"; exec "zsh", "-c", $ARGV[0] or die "exec: $!"' "$cmd" >/dev/null 2>&1 &
+      pid=$!
+      while kill -0 "$pid" 2>/dev/null; do
+        if (( SECONDS >= limit )); then
+          kill -TERM -- "-$pid" 2>/dev/null
+          sleep 1
+          kill -KILL -- "-$pid" 2>/dev/null
+          wait "$pid" 2>/dev/null
+          echo "health check timed out after ${bound}s: $cmd" >&2
+          return 1
+        fi
+        sleep 1
+      done
+      wait "$pid"
+      ;;
     *) [[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$1" || true)" != "000" ]] ;;
   esac
 }
@@ -601,7 +689,14 @@ check_services() {
       pid=$(agent_pid "$label")
       if [[ -n "$pid" ]]; then
         sleep 3
-        if [[ "$(agent_pid "$label")" == "$pid" ]] && agent_answers "$url"; then
+        # The deadline gates acceptance, not just the wait (#2020):
+        # the success test used to run before the deadline check
+        # below, so a service first seen healthy in the settle sleep,
+        # already past HEALTH_TIMEOUT, was still reported up. Once
+        # the deadline has expired the success test no longer runs;
+        # the deadline check below reports the agent as not up.
+        if (( SECONDS < deadline )) \
+          && [[ "$(agent_pid "$label")" == "$pid" ]] && agent_answers "$url"; then
           echo "up: $label (pid $pid)"
           break
         fi
@@ -709,7 +804,17 @@ phase_activate() {
     local macfuse_ready=0
     ensure_macfuse && macfuse_ready=1
     local log_dir="$HOME/Library/Logs/nix-services" log
-    mkdir -p "$log_dir"
+    # The system profile already names the new generation at this point,
+    # so a bare `mkdir -p` failing under `set -e` would exit with neither
+    # a switch.begin nor a switch.fail event -- the
+    # registered-but-never-current state from #656/#670, with nothing in
+    # the event log saying where the switch stopped (#2302). Record the
+    # failure as an event before exiting instead.
+    if ! mkdir -p "$log_dir"; then
+      service_event switch.fail system="$system_config" exit=2 log=""
+      echo "activation logging unavailable: could not create $log_dir; the system profile already names $system_config but nothing was activated" >&2
+      return 1
+    fi
     log="$log_dir/switch-$(date +%Y%m%dT%H%M%S).log"
     service_event switch.begin system="$system_config" \
       previous="$(readlink -f /run/current-system)" log="$log"

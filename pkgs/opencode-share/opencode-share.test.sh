@@ -479,6 +479,210 @@ out_q3="$(bash "$SCRIPT" --dry-run --help 2>&1)"; rc_q3=$?
 grep -q "must be the sole argument" <<<"$out_q3" || fail "Q: --dry-run --help did not explain the sole-argument rule"
 [[ $failures -eq $start ]] && ok "Q: help/version succeed alone, fail as usage errors with unaccounted arguments (#1894)"
 
+# ─── Scenario R (#2244): a mount from a different --source is not kept ────
+# do_mount never compared the requested $SOURCE with the live base
+# mount's source: fully mounted from A + --source B printed "Already
+# fully mounted" and exited 0 (bindfs never invoked, target kept serving
+# A), and partially mounted from A + --source B overlaid plans on A's
+# mount and created $SOURCE/plans (B) based on a probe through A.
+# Documented behavior: error naming both sources, exit non-zero, counted
+# in the dispatch summary, before any overlay or $SOURCE mutation.
+# This drives the REAL (non-dry-run) mount path with a stateful stub
+# mount table whose lines are "<source> <mountpoint>", reusing scenario
+# K's macFUSE-marker mode.
+start=$failures
+STUB_BIN_R="$TMP_ROOT/stub-bin-r"; mkdir -p "$STUB_BIN_R"
+export MOUNT_STATE_R="$TMP_ROOT/mount-state-r"
+export BINDFS_LOG="$TMP_ROOT/bindfs-calls.log"
+write_bash_stub "$STUB_BIN_R/mount" <<'STUB'
+while read -r src mp; do
+  [[ -n "$mp" ]] && printf '%s on %s (fuse, local)\n' "$src" "$mp"
+done < "$MOUNT_STATE_R"
+STUB
+write_bash_stub "$STUB_BIN_R/bindfs" <<'STUB'
+echo "bindfs $*" >> "$BINDFS_LOG"
+printf '%s %s\n' "$1" "$2" >> "$MOUNT_STATE_R"
+exit 0
+STUB
+write_bash_stub "$STUB_BIN_R/umount" <<'STUB'
+exit 0
+STUB
+chmod +x "$STUB_BIN_R/mount" "$STUB_BIN_R/bindfs" "$STUB_BIN_R/umount"
+SRC_A_R="$TMP_ROOT/src-a-r"; mkdir -p "$SRC_A_R/plans"
+SRC_B_FULL_R="$TMP_ROOT/src-b-full-r"; mkdir -p "$SRC_B_FULL_R"
+SRC_B_PART_R="$TMP_ROOT/src-b-part-r"; mkdir -p "$SRC_B_PART_R"
+SRC_C_R="$TMP_ROOT/src-c-r"; mkdir -p "$SRC_C_R"
+SRC_D_R="$TMP_ROOT/src-d-r"; mkdir -p "$SRC_D_R"
+R_TGT_FULL="$TMP_ROOT/r-tgt-full"; mkdir -p "$R_TGT_FULL/.opencode"
+R_TGT_PART="$TMP_ROOT/r-tgt-part"; mkdir -p "$R_TGT_PART/.opencode"
+R_TGT_OK_FULL="$TMP_ROOT/r-tgt-ok-full"; mkdir -p "$R_TGT_OK_FULL/.opencode"
+R_TGT_OK_PART="$TMP_ROOT/r-tgt-ok-part"; mkdir -p "$R_TGT_OK_PART/.opencode"
+run_r() {
+  local src="$1" target="$2"
+  : > "$BINDFS_LOG"
+  if [[ "$k_mode" == "direct" ]]; then
+    env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$target" 2>&1
+  elif [[ "$k_mode" == "namespace" ]]; then
+    local up="$TMP_ROOT/ov-up-r-$RANDOM" work="$TMP_ROOT/ov-work-r-$RANDOM"
+    mkdir -p "$up" "$work"
+    unshare -rm bash "$TMP_ROOT/fake-macfuse.sh" "$up" "$work" \
+      env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$target" 2>&1
+  else
+    OPENCODE_SHARE_TEST_MACFUSE_MARKER="$FAKE_MACFUSE_MARKER" \
+      PATH="$STUB_BIN_R:$PATH" bash "$SCRIPT" --source "$src" "$target" 2>&1
+  fi
+}
+# R1: fully mounted from A, requested B -> error naming both, no bindfs.
+printf '%s %s\n%s %s\n' "$SRC_A_R" "$R_TGT_FULL/.opencode" "$R_TGT_FULL/plans" "$R_TGT_FULL/.opencode/plans" > "$MOUNT_STATE_R"
+out_r1="$(run_r "$SRC_B_FULL_R" "$R_TGT_FULL")"; rc_r1=$?
+[[ $rc_r1 -ne 0 ]] || fail "R: fully-mounted-from-A + --source B expected non-zero exit, got $rc_r1"
+grep -q "serves a different source" <<<"$out_r1" || fail "R: fully-mounted mismatch not named; output: $out_r1"
+grep -qF "mounted source is $SRC_A_R" <<<"$out_r1" || fail "R: fully-mounted error did not name the mounted source A"
+grep -qF "requested source is $SRC_B_FULL_R" <<<"$out_r1" || fail "R: fully-mounted error did not name the requested source B"
+grep -q "1 target(s) had errors" <<<"$out_r1" || fail "R: fully-mounted mismatch not counted in the summary"
+if grep -q "Already fully mounted" <<<"$out_r1"; then
+  fail "R: fully-mounted-from-A still claimed as Already fully mounted for B (regression)"
+fi
+[[ ! -s "$BINDFS_LOG" ]] || fail "R: bindfs invoked on the fully-mounted mismatch path"
+[[ ! -d "$SRC_B_FULL_R/plans" ]] || fail "R: fully-mounted mismatch created requested source B's plans/"
+# R2: partially mounted from A (base only), requested B -> same error,
+# and B must not be mutated based on observations through A.
+printf '%s %s\n' "$SRC_A_R" "$R_TGT_PART/.opencode" > "$MOUNT_STATE_R"
+out_r2="$(run_r "$SRC_B_PART_R" "$R_TGT_PART")"; rc_r2=$?
+[[ $rc_r2 -ne 0 ]] || fail "R: partially-mounted-from-A + --source B expected non-zero exit, got $rc_r2"
+grep -q "serves a different source" <<<"$out_r2" || fail "R: partially-mounted mismatch not named; output: $out_r2"
+grep -qF "mounted source is $SRC_A_R" <<<"$out_r2" || fail "R: partially-mounted error did not name the mounted source A"
+grep -qF "requested source is $SRC_B_PART_R" <<<"$out_r2" || fail "R: partially-mounted error did not name the requested source B"
+[[ ! -s "$BINDFS_LOG" ]] || fail "R: bindfs invoked on the partially-mounted mismatch path (plans overlaid on foreign mount)"
+[[ ! -d "$SRC_B_PART_R/plans" ]] || fail "R: partially-mounted mismatch mutated source B (created plans/) based on observations through A (regression)"
+[[ ! -d "$R_TGT_PART/plans" ]] || fail "R: partially-mounted mismatch created the target's project-local plans/"
+# R3 control: fully mounted from the REQUESTED source is still a
+# successful skip.
+printf '%s %s\n%s %s\n' "$SRC_C_R" "$R_TGT_OK_FULL/.opencode" "$R_TGT_OK_FULL/plans" "$R_TGT_OK_FULL/.opencode/plans" > "$MOUNT_STATE_R"
+out_r3="$(run_r "$SRC_C_R" "$R_TGT_OK_FULL")"; rc_r3=$?
+[[ $rc_r3 -eq 0 ]] || fail "R: same-source fully-mounted control expected exit 0, got $rc_r3; output: $out_r3"
+grep -q "Already fully mounted" <<<"$out_r3" || fail "R: same-source control lost the Already fully mounted skip"
+# R4 control: partially mounted from the REQUESTED source still
+# completes the plans overlay (and may create that source's plans/).
+printf '%s %s\n' "$SRC_D_R" "$R_TGT_OK_PART/.opencode" > "$MOUNT_STATE_R"
+out_r4="$(run_r "$SRC_D_R" "$R_TGT_OK_PART")"; rc_r4=$?
+[[ $rc_r4 -eq 0 ]] || fail "R: same-source partially-mounted control expected exit 0, got $rc_r4; output: $out_r4"
+grep -q "Shared .opencode mounted at $R_TGT_OK_PART/.opencode" <<<"$out_r4" || fail "R: same-source partial control did not complete the mount"
+grep -q "bindfs $R_TGT_OK_PART/plans $R_TGT_OK_PART/.opencode/plans" "$BINDFS_LOG" || fail "R: same-source partial control never overlaid plans via bindfs"
+[[ $failures -eq $start ]] && ok "R: fully/partially mounted from A + --source B errors naming both sources, counted, no bindfs, no B mutation; same-source full/partial controls unchanged"
+
+# ─── Scenario S (#2249): a source path containing spaces is not truncated ──
+# mount_source extracted the live mount's source with awk '{print $1}',
+# so a valid source named e.g. "source with spaces" read back as only
+# its first word and do_mount refused the idempotent mount as serving
+# a different source. This drives the REAL --dry-run path from the
+# issue's repro (plus --status, which shares the extraction) with a
+# stub mount table listing the spaced source as already mounted.
+start=$failures
+STUB_BIN_S="$TMP_ROOT/stub-bin-s"; mkdir -p "$STUB_BIN_S"
+SPACED_SRC="$TMP_ROOT/source with spaces"; mkdir -p "$SPACED_SRC/plans"
+S_TGT="$TMP_ROOT/s-tgt"; mkdir -p "$S_TGT/.opencode"
+write_bash_stub "$STUB_BIN_S/mount" <<'STUB'
+printf '%s on %s (fuse, local)\n' "$SPACED_SRC_ENV" "$S_TGT_ENV/.opencode"
+printf '%s on %s (fuse, local)\n' "$S_TGT_ENV/plans" "$S_TGT_ENV/.opencode/plans"
+STUB
+chmod +x "$STUB_BIN_S/mount"
+out_s1="$(SPACED_SRC_ENV="$SPACED_SRC" S_TGT_ENV="$S_TGT" PATH="$STUB_BIN_S:$PATH" \
+  bash "$SCRIPT" --dry-run --source "$SPACED_SRC" "$S_TGT" 2>&1)"; rc_s1=$?
+[[ $rc_s1 -eq 0 ]] || fail "S: same-source (spaced path) fully-mounted dry-run expected exit 0, got $rc_s1; output: $out_s1"
+grep -q "Already fully mounted" <<<"$out_s1" || fail "S: spaced same-source mount not recognised as already mounted; output: $out_s1"
+if grep -q "serves a different source" <<<"$out_s1"; then
+  fail "S: spaced same-source mount refused as a different source (regression)"
+fi
+out_s2="$(SPACED_SRC_ENV="$SPACED_SRC" S_TGT_ENV="$S_TGT" PATH="$STUB_BIN_S:$PATH" \
+  bash "$SCRIPT" --status --source "$SPACED_SRC" "$S_TGT" 2>&1)"; rc_s2=$?
+[[ $rc_s2 -eq 0 ]] || fail "S: --status expected exit 0, got $rc_s2; output: $out_s2"
+grep -qF ".opencode: mounted (source: $SPACED_SRC)" <<<"$out_s2" || fail "S: --status did not report the full spaced source; output: $out_s2"
+[[ $failures -eq $start ]] && ok "S: source path containing spaces parses in full; same-source mount recognised (dry-run + status)"
+
+# ─── Scenario T (#2296): a failed source plans/ mkdir must name itself ────
+# Consolidation of PRs #2298 + #2299 (shepherd issue #2346): both fixed
+# the same bare unchecked mkdir in do_mount with the identical checked
+# line; this scenario keeps #2299's privileged-runner failure mechanism
+# and no-overlay-bindfs assertion (T1) and #2298's multi-target case
+# (T2) and writable control (T3).
+# The bug: do_mount created $SOURCE/plans with a bare unchecked mkdir:
+# on a read-only source the raw mkdir error scrolled by, the run blamed
+# the downstream plans overlay instead (or rode through to success),
+# and the mkdir step never contributed its own error. The mkdir result
+# is now checked: the run names $SOURCE/plans in an [er] line, returns
+# non-zero, and the target is counted in the dispatch summary. Drives
+# the REAL (non-dry-run) mount path reusing scenario R's stub mode: the
+# base mount is present from the requested source, the plans overlay
+# is not.
+start=$failures
+run_t() {
+  local src="$1"; shift
+  : > "$BINDFS_LOG"
+  if [[ "$k_mode" == "direct" ]]; then
+    env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$@" 2>&1
+  elif [[ "$k_mode" == "namespace" ]]; then
+    local up="$TMP_ROOT/ov-up-t-$RANDOM" work="$TMP_ROOT/ov-work-t-$RANDOM"
+    mkdir -p "$up" "$work"
+    unshare -rm bash "$TMP_ROOT/fake-macfuse.sh" "$up" "$work" \
+      env -u OPENCODE_SHARE_TEST_MACFUSE_MARKER PATH="$STUB_BIN_R:$PATH" \
+      bash "$SCRIPT" --source "$src" "$@" 2>&1
+  else
+    OPENCODE_SHARE_TEST_MACFUSE_MARKER="$FAKE_MACFUSE_MARKER" \
+      PATH="$STUB_BIN_R:$PATH" bash "$SCRIPT" --source "$src" "$@" 2>&1
+  fi
+}
+# T1 (#2299): read-only source with a regular file at $SOURCE/plans, so
+# mkdir -p fails even for a privileged runner -> the mkdir itself is
+# named in an [er] line, the target counts, the plans overlay is never
+# blamed, and no overlay bindfs is attempted.
+SRC_T1="$TMP_ROOT/src-t1"; mkdir -p "$SRC_T1"
+touch "$SRC_T1/plans"
+chmod a-w "$SRC_T1"
+TGT_T1="$TMP_ROOT/t-tgt1"; mkdir -p "$TGT_T1/.opencode"
+printf '%s %s\n' "$SRC_T1" "$TGT_T1/.opencode" > "$MOUNT_STATE_R"
+out_t1="$(run_t "$SRC_T1" "$TGT_T1")"; rc_t1=$?
+chmod u+w "$SRC_T1"
+[[ $rc_t1 -ne 0 ]] || fail "T: read-only source expected non-zero exit, got $rc_t1"
+grep -qF "Cannot create plans/ in source .opencode: $SRC_T1/plans" <<<"$out_t1" || fail "T: failed mkdir not named with the source plans dir; output: $out_t1"
+grep -q "1 target(s) had errors" <<<"$out_t1" || fail "T: read-only target not counted in the summary"
+if grep -q "Failed to mount plans overlay" <<<"$out_t1"; then
+  fail "T: downstream plans overlay still blamed for the mkdir failure (regression)"
+fi
+if grep -q "bindfs $TGT_T1/plans $TGT_T1/.opencode/plans" "$BINDFS_LOG"; then
+  fail "T: plans overlay bindfs attempted after the failed mkdir (regression)"
+fi
+# T2 (#2298): multi-target -- the read-only target fails with its own
+# diagnosis while the other target (its plans/ already visible) still
+# mounts. Same privileged-runner guard as T1: a regular file sits at
+# $SOURCE/plans so the mkdir fails even when permission bits do not
+# bind (the fleet-command executor runs as root); the good target
+# skips the mkdir entirely because its target-side plans/ exists.
+SRC_T_RO="$TMP_ROOT/src-t-ro"; mkdir -p "$SRC_T_RO"
+touch "$SRC_T_RO/plans"
+chmod a-w "$SRC_T_RO"
+TGT_T_RO="$TMP_ROOT/t-tgt-ro"; mkdir -p "$TGT_T_RO/.opencode"
+TGT_T_GOOD="$TMP_ROOT/t-tgt-good"; mkdir -p "$TGT_T_GOOD/.opencode/plans"
+printf '%s %s\n%s %s\n' "$SRC_T_RO" "$TGT_T_RO/.opencode" "$SRC_T_RO" "$TGT_T_GOOD/.opencode" > "$MOUNT_STATE_R"
+out_t2="$(run_t "$SRC_T_RO" "$TGT_T_RO" "$TGT_T_GOOD")"; rc_t2=$?
+chmod u+w "$SRC_T_RO"
+[[ $rc_t2 -eq 1 ]] || fail "T: multi-target expected exit 1, got $rc_t2"
+grep -qF "Cannot create plans/ in source .opencode: $SRC_T_RO/plans" <<<"$out_t2" || fail "T: multi-target read-only diagnosis missing; output: $out_t2"
+grep -q "Shared .opencode mounted at $TGT_T_GOOD/.opencode" <<<"$out_t2" || fail "T: multi-target good target never mounted"
+grep -q "1 target(s) had errors" <<<"$out_t2" || fail "T: multi-target summary did not count exactly the read-only target"
+# T3 (#2298): writable control -- plans/ is created and the mount proceeds.
+SRC_T_W="$TMP_ROOT/src-t-w"; mkdir -p "$SRC_T_W"
+TGT_T_W="$TMP_ROOT/t-tgt-w"; mkdir -p "$TGT_T_W/.opencode"
+printf '%s %s\n' "$SRC_T_W" "$TGT_T_W/.opencode" > "$MOUNT_STATE_R"
+out_t3="$(run_t "$SRC_T_W" "$TGT_T_W")"; rc_t3=$?
+[[ $rc_t3 -eq 0 ]] || fail "T: writable control expected exit 0, got $rc_t3; output: $out_t3"
+[[ -d "$SRC_T_W/plans" ]] || fail "T: writable control did not create the source plans/"
+grep -q "Done (mount 1 target(s))" <<<"$out_t3" || fail "T: writable control missing the Done line"
+[[ $failures -eq $start ]] && ok "T: failed source plans/ mkdir names the source plans dir, counts the target, no overlay blame or attempt (privileged-proof); multi-target peer still mounts; writable control unchanged"
+
 if [[ $failures -gt 0 ]]; then
   echo "$failures failure(s)" >&2
   exit 1

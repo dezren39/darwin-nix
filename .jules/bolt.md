@@ -54,8 +54,16 @@
 
 **Action:** Ensure all pure URL and reference canonicalization helper functions used by graph and grouping keys are decorated with `@functools.lru_cache`.
 
+## 2026-11-24 - Reuse the tick snapshot for pruning in watcher loops
+**Learning:** `rd-picker-autogrant.py` main() called `clients()` (hyprctl spawn + JSON parse, ~19ms measured on the laptop) twice per 1.2s tick: once to find pickers, once more to prune the handled-pid set. Pruning from the tick's own pre-grant snapshot drops a vanished pid one tick later at most, and the 300s re-grant cooldown covers that window — the second fetch was pure overhead (~1.5% of a core for the whole session). A counting test pins it: 3 driven ticks cost 6 queries before, 3 after.
+**Action:** In fetch-act-prune watcher loops, prune from the fetch that drove the tick instead of re-fetching afterwards; only re-fetch when the act phase can invalidate the prune decision beyond what the cooldown already covers.
+
 ## 2026-11-04 - Hint Pre-filter and C Split for Per-Tick Process Classification
 
 **Learning:** `service-events`' monitor samples `ps -axo` every INTERVAL (5s) for the life of the launchd agent, and `classify()` ran four regex searches plus a regex line match on every process line, almost all unrelated. A single compiled hint alternation (every matchable pattern contains one of its substrings) rejects unrelated lines in one scan, and `str.split(None, 2)` parses the pid/ppid/command fields in C with identical results (verified on 38k fuzz cases and real `ps` output) — classification throughput rose ~6x (0.53M -> 3.15M lines/s, laptop bench).
 
 **Action:** In always-on samplers, pre-filter per-line regex classifiers with a compiled substring-hint scan whose hints provably cover every pattern, and prefer C-level string splitting over per-line regex matches for fixed-field process output.
+
+## 2026-11-24 - Sweep the Whole Module for Inline Line-Loop Regexes, Not Just the Hottest Function
+**Learning:** After several rounds of precompiling flake-tidy's hottest paths, a whole-file grep for `re.(match|search|findall)(r` still found ~35 inline static patterns in the less-profiled scanners (`_add_deep_follows_overrides`, `_parse_deep_follows`, `check_url_follows_conflicts`, insertion helpers). Hoisting all of them (including token-interpolated f-string patterns, which pay interpolation + cache lookup per line) to module level cut those scanners 17-45% with zero behavior change (differential-verified on the real flake.nix/lock).
+**Action:** After optimizing the profiled hottest function, grep the entire module for remaining inline regex calls inside line loops and hoist them in one pass — the long tail across many scanners outweighs further micro-work on the top function.

@@ -387,11 +387,40 @@ counts_ok "$db" || fail "row counts after swap-in mv rollback are not 500/500/50
 [ ! -e "${db}.staging" ] || fail "swap-in mv rollback left the staging file behind"
 ok_if_clean "$before" "injected swap-in mv failure rolls back: original restored byte-identical at the active path, no .old or .staging left"
 
-# A second filesystem for the cross-filesystem cases below: /dev/shm is
-# the usual one on Linux, and the device numbers must actually differ
-# or a case would silently be same-filesystem.
+# A second filesystem for the cross-filesystem cases below. Nix's Darwin
+# builder has no /dev/shm, so its check injects a second-volume path and a
+# stat double that gives it a distinct device identity. The files remain
+# inside the fixture HOME; this drives the same cross-filesystem code path
+# deterministically without requiring a mounted volume.
 xdir=""
-if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+statshim=""
+statshim_prefix=""
+if [ -n "${VACUUM_TEST_SECOND_FS_DIR:-}" ]; then
+  xdir="$VACUUM_TEST_SECOND_FS_DIR"
+  mkdir -p "$xdir"
+  real_stat="$(command -v stat)"
+  statshim="$HOME/second-fs-stat-shim"
+  mkdir -p "$statshim"
+  cat >"$statshim/stat" <<EOF
+#!/bin/sh
+path=""
+follow=0
+for arg in "\$@"; do
+  path="\$arg"
+  [ "\$arg" = "-L" ] && follow=1
+done
+case "\$path" in
+  "$xdir"|"$xdir"/*|"$fx"/xlink-parent/*) echo second-device; exit 0 ;;
+  "$fx"/xlink-parent)
+    if [ "\$follow" -eq 1 ]; then echo second-device; else echo database-device; fi
+    exit 0 ;;
+  "$fx"|"$fx"/*) echo database-device; exit 0 ;;
+esac
+exec "$real_stat" "\$@"
+EOF
+  chmod +x "$statshim/stat"
+  statshim_prefix="$statshim:"
+elif [ -d /dev/shm ] && [ -w /dev/shm ]; then
   dev_of() { stat -c %d "$1" 2>/dev/null || df -P "$1" | awk 'NR==2 {print $1}'; }
   if [ "$(dev_of "$fx")" != "$(dev_of /dev/shm)" ]; then xdir="/dev/shm"; fi
 fi
@@ -405,7 +434,7 @@ db="$fx/stagefail.db"; mk_fixture "$db"
 cp "$db" "$fx/stagefail.before"
 shimdir="$HOME/stagefail-shim"
 mk_stage_cp_fail_shim "$shimdir"
-out="$(PATH="$shimdir:$PATH" bash "$VACUUM" --db "$db" --into "$xdir/stagefail-$$.compact" -y 2>&1)"; rc=$?
+out="$(PATH="$shimdir:$statshim_prefix$PATH" bash "$VACUUM" --db "$db" --into "$xdir/stagefail-$$.compact" -y 2>&1)"; rc=$?
 [ "$rc" -ne 0 ] || fail "staging cp failure exited 0, expected failure before any rename: $out"
 case "$out" in
   *"could not stage the compacted copy"*) ;;
@@ -417,7 +446,7 @@ cmp -s "$db" "$fx/stagefail.before" || fail "staging cp failure changed the DB (
 rm -f "$xdir/stagefail-$$.compact"
 ok_if_clean "$before" "injected staging cp failure (cross-filesystem --into) aborts before any rename, original untouched, no partial staging file"
 else
-  harness_skip "staging cp failure case (no second filesystem available)"
+  harness_environment_waiver "second-filesystem" "staging copy failure" "no second filesystem available on this runner"
 fi
 
 # --- Same-filesystem swap never copies (Codex review on #1781).
@@ -465,7 +494,7 @@ if [ -n "$xdir" ]; then
   mkdir -p "$xdir/vacuum-xlink-$$"
   ln -s "$xdir/vacuum-xlink-$$" "$fx/xlink-parent"
   into="$fx/xlink-parent/xlink.compact"
-  out="$(bash "$VACUUM" --db "$db" --into "$into" --force -y 2>&1)"; rc=$?
+  out="$(PATH="$statshim_prefix$PATH" bash "$VACUUM" --db "$db" --into "$into" --force -y 2>&1)"; rc=$?
   [ "$rc" -eq 0 ] || fail "symlinked cross-filesystem --into exited $rc: $out"
   case "$out" in
     *"staging the verified copy beside the database"*) ;;
@@ -481,6 +510,8 @@ if [ -n "$xdir" ]; then
   [ ! -e "${db}.staging" ] || fail "symlinked cross-filesystem swap left a staging file behind"
   rm -rf "$xdir/vacuum-xlink-$$"
   ok_if_clean "$before" "symlinked --into parent on another filesystem is treated as cross-filesystem: staged swap, DB shrunk, counts intact, no leftovers"
+else
+  harness_environment_waiver "second-filesystem" "symlinked cross-filesystem --into" "no second filesystem available on this runner"
 fi
 
 # --- Cross-filesystem --into succeeds through the staging swap (#1780).
@@ -494,7 +525,7 @@ if [ -n "$xdir" ]; then
   db="$fx/xfs.db"; mk_fixture "$db"
   orig_size="$(size_of "$db")"
   into="$xdir/vacuum-xfs-$$.compact"
-  out="$(bash "$VACUUM" --db "$db" --into "$into" --force -y 2>&1)"; rc=$?
+  out="$(PATH="$statshim_prefix$PATH" bash "$VACUUM" --db "$db" --into "$into" --force -y 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ]; then
     fail "cross-filesystem --into run exited $rc: $out"
   else
@@ -507,7 +538,7 @@ if [ -n "$xdir" ]; then
   rm -f "$into"
   ok_if_clean "$before" "cross-filesystem --into (DB on one volume, copy on /dev/shm) swaps in via staging, backup kept, no leftovers"
 else
-  harness_skip "cross-filesystem --into case (no second filesystem available)"
+  harness_environment_waiver "second-filesystem" "cross-filesystem --into" "no second filesystem available on this runner"
 fi
 
 # --- Failing ps snapshot: real run refuses, DB byte-identical (#1816). -
@@ -598,6 +629,66 @@ out="$(PATH="$shimdir:$processbin:$PATH" bash "$VACUUM" --db "$db" -y 2>&1)"; rc
 cmp -s "$db" "$fx/lsofholder.before" || fail "positive-holder lsof: real run mutated fixture DB"
 [ ! -e "${db}.old" ] || fail "positive-holder lsof: real run created .old"
 ok_if_clean "$before" "successful positive lsof result preserves behavior: real vacuum refuses and DB is unchanged"
+
+# --- Writer appearing after the first guard aborts before swap (#2251).
+# The preflight guard ran once, minutes before the swap; a writer that
+# starts after it (during VACUUM INTO, verification, or the prompt) had
+# its writes silently discarded by the renames. A ps double that reports
+# no processes on its first snapshot and an opencode process on every
+# later snapshot, plus an lsof double reporting that process as holding
+# the DB, pins the pre-swap re-check: the run must refuse, naming the
+# late writer, with the original byte-identical and no .old created.
+before=$failures
+db="$fx/latewriter.db"; mk_fixture "$db"; cp "$db" "$fx/latewriter.before"
+latebin="$HOME/latewriterbin"; mkdir -p "$latebin"
+cat >"$latebin/ps" <<EOF
+#!$(command -v bash)
+case "\$*" in
+  *"-eo pid=,ppid=,args="*)
+    if [ -e "$latebin/seen" ]; then printf '424243 1 opencode\n'; else : >"$latebin/seen"; fi ;;
+  *"-o pid=,args="*) printf '424243 opencode\n' ;;
+esac
+exit 0
+EOF
+chmod +x "$latebin/ps"
+printf '#!/bin/sh\nprintf "424243\\n"\nexit 0\n' >"$latebin/lsof"; chmod +x "$latebin/lsof"
+out="$(PATH="$latebin:$PATH" bash "$VACUUM" --db "$db" -y 2>&1)"; rc=$?
+[ "$rc" -ne 0 ] || fail "late writer: real run exited 0, expected pre-swap refusal: $out"
+case "$out" in *"started after the first check"*) ;; *) fail "late writer: refusal does not name the late writer: $out" ;; esac
+cmp -s "$db" "$fx/latewriter.before" || fail "late writer: real run mutated the fixture DB (swap happened?)"
+[ ! -e "${db}.old" ] || fail "late writer: real run created ${db}.old (swap happened?)"
+ok_if_clean "$before" "writer appearing after the first guard: pre-swap re-check refuses, original byte-identical, no .old"
+
+# --- Row drift after verification aborts before the swap (#2251). -----
+# Same window, caught by the count axis instead of the process axis: a
+# sqlite3 double that lets the first verification pass (8 COUNT queries:
+# original + compacted for 4 tables) through, then inserts a row into
+# the original just before the 9th COUNT, pins the pre-swap row-count
+# re-verification. The run must die on the mismatch with no swap: the
+# active DB keeps the late row and no .old is created.
+before=$failures
+db="$fx/latedrift.db"; mk_fixture "$db"
+driftbin="$HOME/latedriftbin"; mkdir -p "$driftbin"
+cat >"$driftbin/sqlite3" <<EOF
+#!$(command -v bash)
+for a in "\$@"; do
+  case "\$a" in
+    *"SELECT COUNT(*) FROM"*)
+      n=0; [ -f "$driftbin/count" ] && n="\$(cat "$driftbin/count")"
+      n=\$((n + 1)); printf '%s' "\$n" >"$driftbin/count"
+      if [ "\$n" -eq 9 ]; then $real_sqlite3 "$db" "INSERT INTO session VALUES('late_write');" || exit 1; fi
+      ;;
+  esac
+done
+exec $real_sqlite3 "\$@"
+EOF
+chmod +x "$driftbin/sqlite3"
+out="$(PATH="$driftbin:$PATH" bash "$VACUUM" --db "$db" -y 2>&1)"; rc=$?
+[ "$rc" -ne 0 ] || fail "late row drift: real run exited 0, expected pre-swap refusal: $out"
+case "$out" in *"row count mismatch in session"*) ;; *) fail "late row drift: refusal does not name the drifted table: $out" ;; esac
+[ "$(count_of "$db" session)" = "501" ] || fail "late row drift: active DB does not hold the late row (swap discarded it?)"
+[ ! -e "${db}.old" ] || fail "late row drift: real run created ${db}.old (swap happened?)"
+ok_if_clean "$before" "row drift after verification: pre-swap re-verification refuses on the mismatch, late row preserved, no .old"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-db-vacuum core checks passed"

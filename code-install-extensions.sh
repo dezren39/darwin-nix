@@ -9,13 +9,18 @@
 #
 # The `code --install-extension <id> --force` lines below are the list
 # itself and are intentionally left bare: the `code` function defined
-# here shadows the `code` binary for those lines, records every
-# failure, and lets every remaining line run, so one failed install
-# never aborts the rest and never hides behind a later line's success
-# (#1287: previously the script's exit status was the last line's
-# alone, so a failed install exited 0 unless it happened to be last).
-# The summary after the list names and counts any failures and exits
-# non-zero when there were any.
+# here shadows the `code` binary for those lines and only collects the
+# ids, in list order. The install pass after the list then installs
+# them in batched `code` invocations (one process per chunk of
+# extensions, repeated --install-extension flags) instead of one
+# sequential process per extension (#2324). A chunk whose batched
+# invocation fails is retried per extension, so a failed install is
+# still recorded by name, never aborts the rest, and never hides
+# behind a later line's success (#1287: previously the script's exit
+# status was the last line's alone, so a failed install exited 0
+# unless it happened to be last). The summary after the install pass
+# names and counts any failures and exits non-zero when there were
+# any.
 
 usage() {
     echo "Usage: code-install-extensions.sh"
@@ -36,14 +41,13 @@ fi
 
 attempted_extensions=0
 failed_extensions=()
+extension_ids=()
 
 code() {
-  attempted_extensions=$((attempted_extensions + 1))
-  if ! command code "$@"; then
-    # Calls in this script are `code --install-extension <id> --force`,
-    # so $2 is the extension id.
-    failed_extensions+=("${2:-unknown}")
-  fi
+  # Calls in this script are `code --install-extension <id> --force`,
+  # so $2 is the extension id. Collect only; the batched install pass
+  # after the list does the installing (#2324).
+  extension_ids+=("${2:-unknown}")
 }
 
 code --install-extension vscode.bat --force
@@ -737,6 +741,29 @@ code --install-extension zhangyue.rust-mod-generator --force
 code --install-extension zignd.html-css-class-completion --force
 code --install-extension ziyasal.vscode-open-in-github --force
 code --install-extension zxh404.vscode-proto3 --force
+
+# ─── Batched install pass (#2324) ────────────────────────────────
+# One `code` process per chunk of extensions (the CLI accepts repeated
+# --install-extension flags in a single invocation), not one process
+# per extension. If a chunk's batched invocation fails, retry that
+# chunk per extension so the failure is attributed to the extension
+# that caused it and recorded in failed_extensions (#1287 semantics).
+attempted_extensions=${#extension_ids[@]}
+batch_size=50
+for ((batch_start = 0; batch_start < attempted_extensions; batch_start += batch_size)); do
+  batch_ids=("${extension_ids[@]:batch_start:batch_size}")
+  batch_args=()
+  for batch_id in "${batch_ids[@]}"; do
+    batch_args+=(--install-extension "$batch_id")
+  done
+  if ! command code "${batch_args[@]}" --force; then
+    for batch_id in "${batch_ids[@]}"; do
+      if ! command code --install-extension "$batch_id" --force; then
+        failed_extensions+=("$batch_id")
+      fi
+    done
+  fi
+done
 
 # ─── Summary ─────────────────────────────────────────────────────────
 if [ "${#failed_extensions[@]}" -gt 0 ]; then

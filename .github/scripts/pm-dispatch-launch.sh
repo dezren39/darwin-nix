@@ -9,7 +9,9 @@
 # (INPUT_REPO / INPUT_TASK / INPUT_PROMPT_URL) and call this script.
 #
 # Interface (env, identical to the former inline steps):
-#   INPUT_REPO, INPUT_TASK, INPUT_PROMPT_URL
+#   INPUT_REPO, INPUT_TASK, INPUT_PROMPT_URL, INPUT_PROMPT_SHA256
+#     (INPUT_PROMPT_SHA256 is new with #2038: the expected SHA-256 of
+#     the prompt file at the pinned commit INPUT_PROMPT_URL names)
 #   ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN
 #     (provided by the runner when the job grants id-token: write)
 #   GITHUB_OUTPUT -- receives task_id, session_id, issue_number,
@@ -18,22 +20,48 @@
 set -euo pipefail
 # Inlined pm-dispatch-start (#1367): launch a tracked
 # OpenCode session via pm-dispatch (POST /v1/sessions).
-if ! resolved_prompt="$(curl -fsS "$INPUT_PROMPT_URL")"; then
+# Every request has a connect and total deadline shorter than the caller's
+# 10-minute job timeout (agents.yml), so a stalled dependency fails this
+# script with a stage diagnostic instead of consuming the whole job.
+# Prompt trust (#2038): the fetched prompt becomes the dispatched
+# agent's instructions, so it is verified before anything is minted or
+# sent. agents.yml pins INPUT_PROMPT_URL to an immutable commit SHA of
+# developing-today/code and sets INPUT_PROMPT_SHA256 to that prompt
+# file's SHA-256 at the pin; a mismatch — or a missing digest — aborts
+# here, before the OIDC mint below. The fetch goes to a file so the
+# digest covers the exact bytes served, not a shell-trimmed copy.
+prompt_file="$(mktemp)"
+trap 'rm -f "$prompt_file"' EXIT
+if ! curl -fsS --connect-timeout 10 --max-time 60 -o "$prompt_file" "$INPUT_PROMPT_URL"; then
   echo "::error::agents dispatch: failed to fetch prompt for task '$INPUT_TASK': $INPUT_PROMPT_URL" >&2
   exit 1
 fi
-if [ -z "$resolved_prompt" ]; then
+if [ ! -s "$prompt_file" ]; then
   echo "::error::agents dispatch: prompt for task '$INPUT_TASK' is empty: $INPUT_PROMPT_URL" >&2
   exit 1
 fi
+if [ -z "${INPUT_PROMPT_SHA256:-}" ]; then
+  echo "::error::agents dispatch: INPUT_PROMPT_SHA256 is not set for task '$INPUT_TASK'; refusing to dispatch an unverified prompt (#2038)." >&2
+  exit 1
+fi
+actual_prompt_sha256="$(sha256sum "$prompt_file" | awk '{print $1}')"
+if [ "$actual_prompt_sha256" != "$INPUT_PROMPT_SHA256" ]; then
+  echo "::error::agents dispatch: prompt for task '$INPUT_TASK' failed SHA-256 verification: got $actual_prompt_sha256, expected $INPUT_PROMPT_SHA256 ($INPUT_PROMPT_URL). Refusing to dispatch." >&2
+  exit 1
+fi
+resolved_prompt="$(cat "$prompt_file")"
 if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
   echo "::error::agents dispatch: ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN are not set. The calling job must grant 'permissions: id-token: write' so an OIDC token can be minted." >&2
   exit 1
 fi
 task_capitalized="${INPUT_TASK^}"
 title="Scheduled ${task_capitalized} — ${INPUT_REPO}"
-oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-  "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch" | jq -r '.value // empty')"
+if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch")"; then
+  echo "::error::agents dispatch: OIDC token request failed or timed out (audience pm-dispatch)." >&2
+  exit 1
+fi
+oidc_token="$(printf '%s' "$oidc_response" | jq -r '.value // empty')"
 if [ -z "$oidc_token" ]; then
   echo "::error::agents dispatch: failed to mint a GitHub Actions OIDC token (audience pm-dispatch)." >&2
   exit 1
@@ -44,10 +72,13 @@ payload="$(jq -n \
   --arg prompt "$resolved_prompt" \
   --argjson wait true \
   '{repo: $repo, title: $title, prompt: $prompt, wait: $wait}')"
-response="$(curl -sS -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
+if ! response="$(curl -sS --connect-timeout 10 --max-time 300 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
   -H "Authorization: Bearer $oidc_token" \
   -H "Content-Type: application/json" \
-  -d "$payload")"
+  -d "$payload")"; then
+  echo "::error::agents dispatch: pm-dispatch POST /v1/sessions failed or timed out (no HTTP response)." >&2
+  exit 1
+fi
 http_code="${response##*$'\n'}"
 body="${response%$'\n'*}"
 if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then

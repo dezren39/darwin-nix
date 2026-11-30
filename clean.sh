@@ -50,6 +50,9 @@ CLEAN_TMPDIR="${CLEAN_TMPDIR:-0}"   # opt-in: wipe /private/var/folders
 VAR_FOLDERS_ROOT="${VAR_FOLDERS_ROOT:-/private/var/folders}" # var-folders root for the --tmpdir sweep AND the opencode scratch tidy/discovery roots below (env seam so tests can point it at a fixture, #1346)
 TIDY_MOVE_FAILURES=0   # incremented by tidy_file_to_bucket/tidy_dir_to_bucket when an archive move fails (#1337)
 BREW_DRIFT_FAILURES=0  # incremented by brew_cask_drift_check when `brew list --cask` fails (#1918)
+MAS_DRIFT_FAILURES=0   # incremented by mas_app_drift_check when `mas list` fails (#2018)
+EVAL_CACHE_FAILURES=0  # incremented by sweep_eval_caches when the Tier-3 freshness `find` fails (#2167)
+IDLE_PROBE_FAILURES=0  # incremented by fresh_probe when a freshness `find` fails (#2253, #2286)
 EXPIRE_REFLOG="${EXPIRE_REFLOG:-0}" # opt-in: force reflog expiry during maintenance
 DOCKER_AGE_DAYS="${DOCKER_AGE_DAYS:-}"  # set = age-scoped docker prune, VM preserved
 PRUNE_UNKNOWN_SCRATCH="${PRUNE_UNKNOWN_SCRATCH:-0}" # opt-in: delete, not just flag, the name-blind catch-all
@@ -472,7 +475,24 @@ git_checkout_keep_reason() {
     echo "git status failed, so its state cannot be verified"; return 0
   fi
   if [ -n "$porcelain" ]; then echo "it has uncommitted changes"; return 0; fi
-  if [ -n "$(git -C "$dir" stash list 2>/dev/null)" ]; then echo "it has stash entries"; return 0; fi
+  local stash_entries
+  if ! stash_entries="$(git -C "$dir" stash list 2>/dev/null)"; then
+    echo "git stash list failed, so its stash state cannot be verified"; return 0
+  fi
+  if [ -n "$stash_entries" ]; then echo "it has stash entries"; return 0; fi
+  # The rev-list probe below can never see stash commits (it starts from
+  # branches/HEAD, and refs/stash is neither), so this probe is the only
+  # protection stashed work has. A surviving stash ref with an empty list,
+  # or a damaged ref whose reflog remains (#2110), still means stashed
+  # work may exist nowhere else -- keep on either trace.
+  if git -C "$dir" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
+    echo "it has a stash ref"; return 0
+  fi
+  local git_dir=""
+  if git_dir="$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)" \
+    && [ -s "$git_dir/logs/refs/stash" ]; then
+    echo "it has a stash reflog"; return 0
+  fi
   if git -C "$dir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
     local unpushed
     if ! unpushed="$(git -C "$dir" rev-list --branches HEAD --not --remotes 2>/dev/null)"; then
@@ -494,11 +514,21 @@ have() { command -v "$1" >/dev/null 2>&1; }
 #       five deletion sites, silently disabling the in-use guard.
 # lsof exits 1 when nothing matches, so nonzero alone is NOT unknown:
 # unknown is decided by the command -v check plus exits other than 0/1.
+# Exit 1 is a clean no-match ONLY when stderr is empty (#2236): lsof can
+# also exit 1 after printing an operational diagnostic (e.g. a permission
+# warning while walking the directory), which means the scan was
+# incomplete -- that is unknown, not "not held".
 dir_has_open_handles() {
-  local path="$1" out rc
+  local path="$1" out rc err err_file
   command -v lsof >/dev/null 2>&1 || return 2
-  out="$(lsof +D "$path" 2>/dev/null)"; rc=$?
+  # Explicit /tmp template, never bare mktemp: this helper is extracted
+  # into harnesses whose TMPDIR can point at an already-removed scratch
+  # dir, and a bare mktemp failure there would misread idle as unknown.
+  err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)" || return 2
+  out="$(lsof +D "$path" 2>"$err_file")"; rc=$?
+  err="$(cat "$err_file" 2>/dev/null)"; rm -f "$err_file"
   [ -n "$out" ] && return 0
+  if [ "$rc" -eq 1 ] && [ -n "$err" ]; then return 2; fi
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then return 1; fi
   return 2
 }
@@ -623,6 +653,44 @@ short_scratch_is_kept() {
   esac
 }
 
+# Fail-closed freshness probe (#2253, #2286): run `find` with the caller's args
+# and leave the first match in FRESH_PROBE_RESULT, exactly like the inline
+# probes this replaces -- but capture find's exit status (temp-file
+# stderr, not a pipe, so the status survives; same shape as #2167). A
+# failed scan (I/O error, permission denied mid-traversal, bad path) also
+# yields empty output, and the idleness callers read empty as "nothing
+# fresh" = idle = deletable. On failure: warn naming the probed path,
+# surface find's stderr, count the failure in IDLE_PROBE_FAILURES so the
+# run exits non-zero at the end, and return 1 -- callers treat that as
+# "active" (keep). The result travels in a variable, not stdout, because
+# a command substitution would run the probe in a subshell and lose the
+# counter increment.
+FRESH_PROBE_RESULT=""
+fresh_probe() {
+  local _label="$1" _path="$2"; shift 2
+  local _err
+  # Explicit /tmp template, never bare mktemp -- same lesson as
+  # dir_has_open_handles: extraction harnesses can carry a TMPDIR that
+  # points at an already-removed scratch dir, and a bare-mktemp failure
+  # there would misread every probe as failed (keeping everything and
+  # failing the run) in exactly the harnesses that test the keeping.
+  _err=$(mktemp /tmp/clean-fresh-probe-err.XXXXXX)
+  FRESH_PROBE_RESULT="$(find "$@" 2>"$_err")"
+  if [ $? -ne 0 ]; then
+    warn "$_label freshness probe failed for $_path -- idleness unverifiable; treating as active (keeping)"
+    [ -s "$_err" ] && sed 's/^/     /' "$_err" >&2
+    rm -f "$_err"
+    IDLE_PROBE_FAILURES=$((IDLE_PROBE_FAILURES + 1))
+    return 1
+  fi
+  rm -f "$_err"
+  return 0
+}
+
+# Defined before the sweeps that call it: the unknown-scratch,
+# ad-hoc postgres, in-repo postgres, and home-artifact sweeps (#2286)
+# run earlier in this file than the idleness callers below.
+
 # Name-blind catch-all: generic mktemp output (tmp.XXXXXXXX), random
 # throwaway dirs (oc-XXXXXX), anything SHORT_SCRATCH_GLOBS above doesn't
 # recognize. FLAGGED ONLY by default -- a known tool's own naming convention
@@ -656,7 +724,8 @@ sweep_unknown_large_scratch() {
     size_kb=$(du -sk "$entry" 2>/dev/null | cut -f1); size_kb=${size_kb:-0}
     size_mb=$((size_kb / 1024))
     [ "$size_mb" -ge "$UNKNOWN_SCRATCH_MIN_MB" ] || continue
-    [ -n "$(find "$entry" -maxdepth 0 -mmin "-${age_cutoff_min}" -print 2>/dev/null)" ] && continue  # too fresh
+    fresh_probe unknown-scratch "$entry" "$entry" -maxdepth 0 -mmin "-${age_cutoff_min}" -print || continue  # freshness unverifiable (#2286): keep
+    [ -n "$FRESH_PROBE_RESULT" ] && continue  # too fresh
     dir_has_open_handles "$entry"; handles_rc=$?
     [ "$handles_rc" -eq 0 ] && continue  # something has it open
     if [ "$handles_rc" -eq 2 ]; then echo "  keeping (cannot verify open handles; lsof unavailable): ${entry/#$CALLER_USER_HOME/\~}"; continue; fi
@@ -1027,7 +1096,7 @@ for _d in "${VSCODE_EXT_DIRS[@]}"; do prune_vscode_extensions "$_d"; done
 # out that was never uninstalled because homebrew.onActivation.cleanup="none".
 # Reported, never auto-removed: deleting an app is not a cache operation.
 brew_cask_drift_check() {
-  local _b _brew_err _cask_list _orphans _dead _c _app
+  local _b _brew_err _cask_list _orphans _dead _c _app _brew_info_err _brew_info_out
   _b="$(real_brew)"
   [ -n "$_b" ] || return 0
   [ -f "$SELF_DIR/casks.nix" ] || return 0
@@ -1074,21 +1143,62 @@ brew_cask_drift_check() {
   # default. The extraction must span spaces -- the old [^ ]* class could not
   # match a multi-word bundle name (Visual Studio Code.app), so those casks
   # extracted empty and were silently skipped by the MISSING check (#1902).
+  # The grep is greedy -- .* extends to the LAST .app on the line -- so the
+  # sed below truncates the match at the FIRST .app: a brew info line naming
+  # a second bundle after the path (source and target artifacts) otherwise
+  # extracts a non-path and falsely flags a present cask MISSING (#2190).
   _apps_dir="${CLEAN_APPS_DIR:-/Applications}"
   for _c in $_cask_list; do
-    _app=$(as_user "$_b" info --cask "$_c" 2>/dev/null | grep -oE "$_apps_dir/.*\.app" | head -1 || true)
+    # Per-cask enumeration fails closed (#2066): a failing `brew info
+    # --cask` used to produce an empty app path through a 2>/dev/null
+    # pipeline (whose status is head's, not brew's), so the [ -n "$_app" ]
+    # guard skipped the cask and the run claimed "no dead casks" at exit
+    # 0. Name the cask and the step, surface brew's stderr, and record
+    # the failure in BREW_DRIFT_FAILURES like the list-level check (#1918).
+    _brew_info_err=$(mktemp)
+    if ! _brew_info_out=$(as_user "$_b" info --cask "$_c" 2>"$_brew_info_err"); then
+      warn "brew info --cask $_c failed -- dead-cask check cannot verify $_c; a broken brew query is not 'no dead casks'"
+      [ -s "$_brew_info_err" ] && sed 's/^/     /' "$_brew_info_err" >&2
+      rm -f "$_brew_info_err"
+      BREW_DRIFT_FAILURES=$((BREW_DRIFT_FAILURES + 1))
+      continue
+    fi
+    rm -f "$_brew_info_err"
+    _app=$(printf '%s\n' "$_brew_info_out" | grep -oE "$_apps_dir/.*\.app" | head -1 | sed 's/\(\.app\).*/\1/' || true)
     [ -n "$_app" ] && [ ! -d "$_app" ] && _dead="$_dead $_c"
   done
   [ -n "$_dead" ] && { warn "casks installed but the app is MISSING from disk:"; printf '     %s\n' $_dead; }
   return 0
 }
 brew_cask_drift_check
-if have mas && [ -f "$SELF_DIR/masApps.nix" ]; then
+mas_app_drift_check() {
+  local _mas_err _mas_list _masorph
+  have mas || return 0
+  [ -f "$SELF_DIR/masApps.nix" ] || return 0
+  # Enumerate the installed App Store apps ONCE, with the exit status and
+  # stderr preserved (#2018): this check used to run `as_user mas list`
+  # inside a process substitution with 2>/dev/null, so a present-but-
+  # failing mas (signed out, StoreKit/network failure) silently produced
+  # an empty stream indistinguishable from a successful empty listing and
+  # the run claimed "no orphans". Fail closed like brew_cask_drift_check
+  # (#1918): name the step, surface mas's own stderr, and record the
+  # failure in MAS_DRIFT_FAILURES so the run exits non-zero at the end.
+  _mas_err=$(mktemp)
+  if ! _mas_list=$(as_user mas list 2>"$_mas_err"); then
+    warn "mas list failed -- App Store drift check cannot run; a broken mas is not 'no orphans'"
+    [ -s "$_mas_err" ] && sed 's/^/     /' "$_mas_err" >&2
+    rm -f "$_mas_err"
+    MAS_DRIFT_FAILURES=$((MAS_DRIFT_FAILURES + 1))
+    return 0
+  fi
+  rm -f "$_mas_err"
   _masorph=$(comm -23 \
-    <(as_user mas list 2>/dev/null | awk '{$1=""; sub(/ *\([^)]*\)$/,""); sub(/^ /,""); print}' | sort) \
+    <(printf '%s\n' "$_mas_list" | awk '{$1=""; sub(/ *\([^)]*\)$/,""); sub(/^ /,""); print}' | sort) \
     <(grep -oE '"[^"]+" = [0-9]+' "$SELF_DIR/masApps.nix" | sed -E 's/" = .*//; s/^"//' | sort) 2>/dev/null)
-  [ -n "$_masorph" ] && { warn "App Store apps not in masApps.nix:"; printf '     %s\n' $_masorph; }
-fi
+  [ -n "$_masorph" ] && { warn "App Store apps not in masApps.nix:"; printf '%s\n' "$_masorph" | sed 's/^/     /'; }
+  return 0
+}
+mas_app_drift_check
 
 # --- Other language/tool caches, user + system ------------------------------
 # Present-but-unlisted tools get cleaned; absent ones are informational only.
@@ -1111,12 +1221,35 @@ done
 # nix-collect-garbage manages /nix/store only; it never touches ~/.cache/nix,
 # so this grows without bound.
 echo "🧽 Tier 3 caches (older than ${CACHE_STALE_DAYS}d)"
-for _c in "$CALLER_USER_HOME"/.cache/nix/eval-cache-*; do
-  [ -d "$_c" ] || continue
-  if [ -z "$(find "$_c" -type f -mtime "-${CACHE_STALE_DAYS}" -print -quit 2>/dev/null)" ]; then
-    del "$_c"
-  fi
-done
+sweep_eval_caches() {
+  local home_dir="${1:-$CALLER_USER_HOME}"
+  local _c _fresh _fresh_status _find_err
+  for _c in "$home_dir"/.cache/nix/eval-cache-*; do
+    [ -d "$_c" ] || continue
+    # Check the find status separately from its output (#2167): a failed
+    # probe (permission denied, I/O error, missing helper) also yields
+    # empty output, and treating that as staleness would delete a cache
+    # on no evidence -- the fail-open shape fixed for the brew checks in
+    # #1918/#2066. Fail closed instead: name the entry and the step,
+    # surface find's stderr, record the failure in EVAL_CACHE_FAILURES
+    # so the run exits non-zero at the end, and keep the entry. A
+    # genuinely stale cache (find succeeds, no recent files) is still
+    # deleted; a fresh one is still kept.
+    _find_err=$(mktemp)
+    _fresh="$(find "$_c" -type f -mtime "-${CACHE_STALE_DAYS}" -print -quit 2>"$_find_err")"
+    _fresh_status=$?
+    if [ "$_fresh_status" -ne 0 ]; then
+      warn "eval-cache freshness probe failed for $_c -- staleness unverifiable; keeping the cache"
+      [ -s "$_find_err" ] && sed 's/^/     /' "$_find_err" >&2
+      rm -f "$_find_err"
+      EVAL_CACHE_FAILURES=$((EVAL_CACHE_FAILURES + 1))
+      continue
+    fi
+    rm -f "$_find_err"
+    [ -z "$_fresh" ] && del "$_c"
+  done
+}
+sweep_eval_caches
 
 # tarball-cache is a BARE GIT REPO of fetched flake inputs. `gc --prune` alone
 # reclaims almost nothing, because nix writes a ref per input and refs keep
@@ -1286,7 +1419,7 @@ echo "🧻 logs"
 # is additionally always kept, so `pytest-current` never dangles.
 PYTEST_KEEP_HOURS="${PYTEST_KEEP_HOURS:-4}"
 _pt_removed=0
-for _ptbase in "$CALLER_USER_HOME/.local/share/opencode/tmp" "${TMPDIR:-/tmp}" /tmp /private/var/folders/*/*/T; do
+for _ptbase in "$CALLER_USER_HOME/.local/share/opencode/tmp" "${TMPDIR:-/tmp}" /tmp "$VAR_FOLDERS_ROOT"/*/*/T; do
   [ -d "$_ptbase" ] || continue
   for _ptdir in "$_ptbase"/pytest-of-*; do
     [ -d "$_ptdir" ] || continue
@@ -1376,12 +1509,16 @@ SHORT_SCRATCH_STALE_HOURS="${SHORT_SCRATCH_STALE_HOURS:-8}"
 # adding/removing/renaming entries inside it) is sufficient evidence here.
 # The postgres-cluster sweep below needs the stronger contents-aware check
 # instead, because postgres rewrites existing files without renaming them.
+#
+# Staleness only nominates an entry: before any del, the #1803 open-handle
+# guard must clear it -- a held entry, or one whose handles cannot be
+# verified, is kept (#2035), exactly as in the sibling sweeps.
 _ss_total_removed=0
 sweep_short_lived_scratch() {
-  local base="$1" removed=0
+  local base="$1" removed=0 handles_rc
   [ -d "$base" ] || return 0
-  local -A fresh=()
-  local f entry name g match fresh_list
+  local -a fresh_names=()
+  local f entry name g match fresh_list fresh_name is_fresh
   if ! fresh_list=$(mktemp "${TMPDIR:-/tmp}/clean-short-scratch.XXXXXX"); then
     warn "short-lived scratch ($base): cannot create freshness-scan file; skipping this base"
     return 0
@@ -1392,33 +1529,45 @@ sweep_short_lived_scratch() {
     return 0
   fi
   while IFS= read -r -d '' f; do
-    fresh["${f##*/}"]=1
+    fresh_names+=("${f##*/}")
   done < "$fresh_list"
   rm -f "$fresh_list"
   for entry in "$base"/*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="${entry##*/}"
     short_scratch_is_kept "$name" && continue
-    [ -n "${fresh[$name]:-}" ] && continue   # touched inside the window: keep
+    is_fresh=0
+    for fresh_name in "${fresh_names[@]}"; do
+      [ "$fresh_name" = "$name" ] && { is_fresh=1; break; }
+    done
+    [ "$is_fresh" = 1 ] && continue   # touched inside the window: keep
     match=0
     for g in "${SHORT_SCRATCH_GLOBS[@]}"; do
       # shellcheck disable=SC2053
       [[ "$name" == $g ]] && { match=1; break; }
     done
     [ "$match" = 1 ] || continue
+    dir_has_open_handles "$entry"; handles_rc=$?
+    [ "$handles_rc" -eq 0 ] && continue  # something has it open
+    if [ "$handles_rc" -eq 2 ]; then echo "  keeping (cannot verify open handles; lsof unavailable): ${entry/#$CALLER_USER_HOME/\~}"; continue; fi
     del "$entry"; removed=$((removed + 1))
   done
   # Stale uv cache locks: a crashed `uv` leaves one of these behind, which is
   # exactly what makes the `uv cache prune` tier above wait out its own
-  # UV_LOCK_TIMEOUT instead of running.
+  # UV_LOCK_TIMEOUT instead of running. Same open-handle guard as the entries
+  # above (#2035): a lock whose handles are held or cannot be verified is
+  # kept -- deleting a live lock file would let a second uv run concurrently.
   while IFS= read -r lock; do
+    dir_has_open_handles "$lock"; handles_rc=$?
+    [ "$handles_rc" -eq 0 ] && continue  # something has it open
+    if [ "$handles_rc" -eq 2 ]; then echo "  keeping (cannot verify open handles; lsof unavailable): ${lock/#$CALLER_USER_HOME/\~}"; continue; fi
     del "$lock"; removed=$((removed + 1))
   done < <(find "$base" -maxdepth 1 -name 'uv-*.lock' -mmin "+$((SHORT_SCRATCH_STALE_HOURS * 60))" 2>/dev/null)
   _ss_total_removed=$((_ss_total_removed + removed))
   [ "$removed" -gt 0 ] && info "short-lived scratch (${base/#$CALLER_USER_HOME/\~}): removed $removed entries older than ${SHORT_SCRATCH_STALE_HOURS}h"
 }
 sweep_short_lived_scratch "$CALLER_USER_HOME/.local/share/opencode/tmp"
-for _vf_t in /private/var/folders/*/*/T; do
+for _vf_t in "$VAR_FOLDERS_ROOT"/*/*/T; do
   [ -d "$_vf_t" ] || continue
   sweep_short_lived_scratch "$_vf_t"
 done
@@ -1455,7 +1604,8 @@ sweep_ad_hoc_postgres_dirs() {
   while IFS= read -r marker; do
     pgdir="$(dirname "$marker")"
     case "$pgdir" in "$base/opencode"/*) continue ;; esac # owned by the tidy pass, not here
-    if [ -z "$(find "$pgdir" -type f -not -name "$SPOTLIGHT_MARKER" -mmin "-$((PG_SCRATCH_STALE_HOURS * 60))" -print -quit 2>/dev/null)" ]; then
+    fresh_probe ad-hoc-postgres "$pgdir" "$pgdir" -type f -not -name "$SPOTLIGHT_MARKER" -mmin "-$((PG_SCRATCH_STALE_HOURS * 60))" -print -quit || continue  # freshness unverifiable (#2286): keep
+    if [ -z "$FRESH_PROBE_RESULT" ]; then
       dir_has_open_handles "$pgdir"; handles_rc=$?
       if [ "$handles_rc" -eq 2 ]; then
         echo "  keeping (cannot verify open handles; lsof unavailable): ${pgdir/#$CALLER_USER_HOME/\~}"
@@ -1467,7 +1617,7 @@ sweep_ad_hoc_postgres_dirs() {
   done < <(find "$base" -maxdepth 2 -name PG_VERSION -type f 2>/dev/null)
 }
 sweep_ad_hoc_postgres_dirs "$CALLER_USER_HOME/.local/share/opencode/tmp"
-for _vf_t in /private/var/folders/*/*/T; do
+for _vf_t in "$VAR_FOLDERS_ROOT"/*/*/T; do
   [ -d "$_vf_t" ] || continue
   sweep_ad_hoc_postgres_dirs "$_vf_t"
 done
@@ -1585,13 +1735,41 @@ echo "   $n_repos repos, $n_wt worktrees, $n_found artifact dirs"
 # not. Irrelevant to artifact deletion in any case, per the note above.
 git_tree_is_clean() {
   [ -e "$1/.git" ] || return 0     # not a repo/worktree: nothing git can say
-  [ -z "$(git -C "$1" status --porcelain 2>/dev/null | head -1)" ]
+  # Fail closed on a failed status scan (#2250): a corrupt index, an
+  # unreadable object store, a broken worktree .git pointer or a
+  # transient git failure makes `git status` exit non-zero with empty
+  # output, which the old piped one-liner read as "clean" -- and this
+  # gate guards deletion paths. Same fail-closed shape as #1861:
+  # capture the output without a pipe (a pipe would mask git's exit
+  # status), warn, and read "could not check" as not clean. (Plain
+  # assignment, not local: local would mask the substitution's exit
+  # status.)
+  local status_out
+  status_out="$(git -C "$1" status --porcelain 2>/dev/null)"
+  if [ $? -ne 0 ]; then
+    echo "  warning: git status failed for $1; treating tree as not clean (fail closed)" >&2
+    return 1
+  fi
+  [ -z "$status_out" ]
 }
+
 repo_is_idle() {
   git_tree_is_clean "$1" || return 1
-  [ -z "$(find "$1" \
+  fresh_probe repo-idle "$1" "$1" \
       \( "${CACHE_EXPR[@]}" -o "${RISK_EXPR[@]}" -o -name .git -o -name .worktrees \) -prune -o \
-      -type f -mtime "-${ARTIFACT_STALE_DAYS}" -print -quit 2>/dev/null)" ]
+      -type f -mtime "-${ARTIFACT_STALE_DAYS}" -print -quit || return 1
+  [ -z "$FRESH_PROBE_RESULT" ]
+}
+
+# Non-git analogue of repo_is_idle for the artifact loop's parent probe:
+# same freshness expression, same fail-closed probe (#2253). Mtime is the
+# only evidence for a plain directory tree, so a failed scan must read as
+# active, never as idle.
+parent_is_idle() {
+  fresh_probe artifact-parent "$1" "$1" \
+      \( "${CACHE_EXPR[@]}" -o "${RISK_EXPR[@]}" -o -name .git -o -name .worktrees \) -prune -o \
+      -type f -mtime "-${ARTIFACT_STALE_DAYS}" -print -quit || return 1
+  [ -z "$FRESH_PROBE_RESULT" ]
 }
 
 # A dirty/active OWNING repo still protects its SOURCE from repo_is_idle, but
@@ -1761,9 +1939,7 @@ while IFS=$'\t' read -r tag reason status path; do
         # Judged against its own parent, using the same staleness window.
         parent="$(dirname "$path")"
         if ! idle_cache_get "$parent"; then
-          if [ -z "$(find "$parent" \
-               \( "${CACHE_EXPR[@]}" -o "${RISK_EXPR[@]}" -o -name .git -o -name .worktrees \) -prune -o \
-               -type f -mtime "-${ARTIFACT_STALE_DAYS}" -print -quit 2>/dev/null)" ]; then
+          if parent_is_idle "$parent"; then
             idle_cache_set "$parent" idle
           else idle_cache_set "$parent" active; fi
           idle_cache_get "$parent"
@@ -1816,30 +1992,35 @@ echo "   $TRASHED .trash removed, $PRUNED artifact dirs pruned ($NONGIT outside 
 # a marker whose cluster was already removed as part of an enclosing
 # cluster earlier in this same pass.
 _repo_pg_removed=0
-while IFS= read -r _owner; do
-  [ -d "$_owner" ] || continue
-  while IFS= read -r _marker; do
-    _pgdir="$(dirname "$_marker")"
-    [ -d "$_pgdir" ] || continue
-    if [ -z "$(find "$_pgdir" -type f -not -name "$SPOTLIGHT_MARKER" -mmin "-$((PG_SCRATCH_STALE_HOURS * 60))" -print -quit 2>/dev/null)" ]; then
-      dir_has_open_handles "$_pgdir"; _handles_rc=$?
-      if [ "$_handles_rc" -eq 2 ]; then
-        echo "  keeping (cannot verify open handles; lsof unavailable): ${_pgdir/#$CALLER_USER_HOME/\~}"
-      elif [ "$_handles_rc" -eq 1 ]; then
-        if [ "$DRY_RUN" = "1" ]; then echo "  would remove (postgres data dir in repo, idle >${PG_SCRATCH_STALE_HOURS}h): ${_pgdir/#$CALLER_USER_HOME/\~}"
-        else echo "  removing (postgres data dir in repo, idle >${PG_SCRATCH_STALE_HOURS}h): ${_pgdir/#$CALLER_USER_HOME/\~}"; del "$_pgdir"; fi
-        _repo_pg_removed=$((_repo_pg_removed + 1))
+sweep_repo_postgres_dirs() {
+  local _owner _marker _pgdir _handles_rc
+  while IFS= read -r _owner; do
+    [ -d "$_owner" ] || continue
+    while IFS= read -r _marker; do
+      _pgdir="$(dirname "$_marker")"
+      [ -d "$_pgdir" ] || continue
+      fresh_probe repo-postgres "$_pgdir" "$_pgdir" -type f -not -name "$SPOTLIGHT_MARKER" -mmin "-$((PG_SCRATCH_STALE_HOURS * 60))" -print -quit || continue  # freshness unverifiable (#2286): keep
+      if [ -z "$FRESH_PROBE_RESULT" ]; then
+        dir_has_open_handles "$_pgdir"; _handles_rc=$?
+        if [ "$_handles_rc" -eq 2 ]; then
+          echo "  keeping (cannot verify open handles; lsof unavailable): ${_pgdir/#$CALLER_USER_HOME/\~}"
+        elif [ "$_handles_rc" -eq 1 ]; then
+          if [ "$DRY_RUN" = "1" ]; then echo "  would remove (postgres data dir in repo, idle >${PG_SCRATCH_STALE_HOURS}h): ${_pgdir/#$CALLER_USER_HOME/\~}"
+          else echo "  removing (postgres data dir in repo, idle >${PG_SCRATCH_STALE_HOURS}h): ${_pgdir/#$CALLER_USER_HOME/\~}"; del "$_pgdir"; fi
+          _repo_pg_removed=$((_repo_pg_removed + 1))
+        fi
       fi
-    fi
-  done < <(find "$_owner" \( -type d \( -name .git -o -name node_modules -o -name .worktrees \) -prune \) -o -name PG_VERSION -type f -print 2>/dev/null)
-done < "$OWNERS_FILE"
+    done < <(find "$_owner" \( -type d \( -name .git -o -name node_modules -o -name .worktrees \) -prune \) -o -name PG_VERSION -type f -print 2>/dev/null)
+  done < "$OWNERS_FILE"
+}
+sweep_repo_postgres_dirs
 [ "$_repo_pg_removed" -gt 0 ] && info "postgres data dirs inside repos/worktrees: removed $_repo_pg_removed"
 
 # --- Artifact dirs directly in ~, outside any repo --------------------------
 # ~/.cache is deliberately skipped: it is the shared XDG cache (uv, nix, gh,
 # huggingface, opencode) with its own policy above, not a build artifact.
-if [ -z "$TARGET_PATH" ]; then
-  echo "🏠 artifact dirs directly in ~"
+sweep_home_artifact_dirs() {
+  local _n _d _skip _s
   HOME_ARTIFACT_SKIP=(.cache)
   for _n in "${CACHE_NAMES[@]}"; do
     _d="$CALLER_USER_HOME/$_n"
@@ -1847,12 +2028,18 @@ if [ -z "$TARGET_PATH" ]; then
     _skip=0
     for _s in "${HOME_ARTIFACT_SKIP[@]}"; do [ "$_n" = "$_s" ] && _skip=1; done
     [ "$_skip" = "1" ] && { info "~/$_n skipped by policy"; continue; }
-    if [ -z "$(find "$_d" -type f -mtime "-${HOME_ARTIFACT_STALE_DAYS}" -print -quit 2>/dev/null)" ]; then
+    if ! fresh_probe home-artifact "$_d" "$_d" -type f -mtime "-${HOME_ARTIFACT_STALE_DAYS}" -print -quit; then
+      continue  # freshness unverifiable (#2286): keep, do not even mark
+    elif [ -z "$FRESH_PROBE_RESULT" ]; then
       del_and_stub "$_d"
     else
       mark_dir "$_d"
     fi
   done
+}
+if [ -z "$TARGET_PATH" ]; then
+  echo "🏠 artifact dirs directly in ~"
+  sweep_home_artifact_dirs
 fi
 
 # --- opencode scratch dirs: tmp/opencode entries & worktree/ ---------------
@@ -1876,20 +2063,30 @@ OPENCODE_TMP_STALE_DAYS="${OPENCODE_TMP_STALE_DAYS:-7}"
 OPENCODE_WORKTREE_STALE_DAYS="${OPENCODE_WORKTREE_STALE_DAYS:-7}"
 
 opencode_entry_is_idle() {
-  local path="$1" days="$2" up
+  local path="$1" days="$2" up unpushed
   if [ -e "$path/.git" ]; then
     git_tree_is_clean "$path" || return 1
     up="$(as_user git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
     if [ -n "$up" ]; then
-      [ -z "$(as_user git -C "$path" log '@{u}..HEAD' --oneline 2>/dev/null)" ] || return 1
+      # Fail closed on a failed unpushed scan (#2250): empty output
+      # used to read as "nothing unpushed" even when git log itself
+      # failed. (Plain assignment, not local: local would mask the
+      # substitution's exit status.)
+      unpushed="$(as_user git -C "$path" log '@{u}..HEAD' --oneline 2>/dev/null)"
+      if [ $? -ne 0 ]; then
+        echo "  warning: git log @{u}..HEAD failed for $path; treating entry as not idle (fail closed)" >&2
+        return 1
+      fi
+      [ -z "$unpushed" ] || return 1
     fi
   fi
   if [ -d "$path" ]; then
-    [ -z "$(find "$path" -mindepth 1 \( "${CACHE_EXPR[@]}" -o "${RISK_EXPR[@]}" -o -name .git \) -prune -o \
-        -type f -mtime "-${days}" -print -quit 2>/dev/null)" ]
+    fresh_probe opencode-idle "$path" "$path" -mindepth 1 \( "${CACHE_EXPR[@]}" -o "${RISK_EXPR[@]}" -o -name .git \) -prune -o \
+        -type f -mtime "-${days}" -print -quit || return 1
   else
-    [ -z "$(find "$path" -maxdepth 0 -mtime "-${days}" -print -quit 2>/dev/null)" ]
+    fresh_probe opencode-idle "$path" "$path" -maxdepth 0 -mtime "-${days}" -print -quit || return 1
   fi
+  [ -z "$FRESH_PROBE_RESULT" ]
 }
 
 # A caller-new worktree or tmp entry is never at risk: `git worktree add` /
@@ -2211,13 +2408,36 @@ git_metadata_needs_repair() {
 repair_git_ownership() {
   local kind path git_dir pointer caller_uid repaired=0
   caller_uid="$(id -u "$CALLER_USER")"
+  # Scoped cross-user override (dezren39/darwin-nix#2012): the old star
+  # wildcard trusted every path on the machine. The trusted-roots twin
+  # (lib/git-trusted-roots.sh, mirroring gitSettings.nix) covers exactly
+  # the development roots; anything outside them warns and is skipped,
+  # never repaired.
+  GIT_TRUSTED_C_ARGS=()
+  if [ -f "$SELF_DIR/lib/git-trusted-roots.sh" ]; then
+    # shellcheck source=lib/git-trusted-roots.sh
+    . "$SELF_DIR/lib/git-trusted-roots.sh"
+    git_trusted_c_args
+  else
+    warn "trusted-root policy unavailable; skipping Git ownership repair"
+    return 0
+  fi
   while IFS=$'\t' read -r kind path; do
+    pointer=""
     [ -d "$path" ] || continue
+    if ! git_trusted_path "$path"; then
+      warn "outside trusted roots; skipping Git ownership repair: $path"
+      continue
+    fi
     if [ -f "$path/HEAD" ] && [ -d "$path/objects" ] && [ -d "$path/refs" ]; then
       git_dir="$path"
     elif [ -f "$path/.git" ]; then
       pointer="$path/.git"
-      git_dir="$(git -c safe.directory='*' -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
+      if [ "${#GIT_TRUSTED_C_ARGS[@]}" -gt 0 ]; then
+        git_dir="$(git "${GIT_TRUSTED_C_ARGS[@]}" -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
+      else
+        git_dir="$(git -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
+      fi
       [ -n "$git_dir" ] || { warn "could not resolve gitdir for $path"; continue; }
     elif [ -d "$path/.git" ]; then
       git_dir="$path/.git"
@@ -2225,6 +2445,10 @@ repair_git_ownership() {
       continue
     fi
     [ -d "$git_dir" ] || continue
+    if ! git_trusted_path "$git_dir"; then
+      warn "Git metadata outside trusted roots; skipping ownership repair: $git_dir"
+      continue
+    fi
     if { [ -n "${pointer:-}" ] && [ "$(stat -f '%u' "$pointer" 2>/dev/null)" != "$caller_uid" ]; } || git_metadata_needs_repair "$git_dir"; then
       if [ "$DRY_RUN" = "1" ]; then
         echo "  would repair Git ownership: ${git_dir/#$CALLER_USER_HOME/\~}"
@@ -2257,14 +2481,24 @@ repair_git_ownership() {
 # a live worktree. --quick rewrites no packs at all, so the 24 repos downgraded
 # on the last run reclaimed nothing; --safe reclaims almost all of it.
 repo_tree_group_is_idle() {
-  local repo="$1" wt
+  local repo="$1" wt wt_list
   repo_is_idle "$repo" || return 1
+  # Fail closed on a failed worktree list (#2250): the process-
+  # substitution feed used to drop git's exit status, so a failed
+  # list read as "no worktrees" and the group read as idle even when
+  # a registered worktree held unprotected work. (Plain assignment,
+  # not local: local would mask the substitution's exit status.)
+  wt_list="$(as_user git -C "$repo" worktree list --porcelain 2>/dev/null)"
+  if [ $? -ne 0 ]; then
+    echo "  warning: git worktree list failed for $repo; treating group as not idle (fail closed)" >&2
+    return 1
+  fi
   while IFS= read -r wt; do
     [ -d "$wt" ] || continue          # registered but swept: nothing to check
     [ "$wt" = "$repo" ] && continue
     repo_is_idle "$wt" || return 1
-  done < <(as_user git -C "$repo" worktree list --porcelain 2>/dev/null |
-             awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""}')
+  done < <(printf '%s\n' "$wt_list" |
+             awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""} END{if(p!="")print p}')
   return 0
 }
 
@@ -2361,6 +2595,29 @@ fi
 # brew no longer ends at exit 0 looking exactly like "no drift".
 if [ "$BREW_DRIFT_FAILURES" -gt 0 ]; then
   warn "brew cask drift checks: $BREW_DRIFT_FAILURES enumeration failure(s) -- clean.sh exiting non-zero"
+  exit 1
+fi
+
+# A failed App Store enumeration fails the run (#2018), same convention.
+if [ "$MAS_DRIFT_FAILURES" -gt 0 ]; then
+  warn "App Store drift check: $MAS_DRIFT_FAILURES enumeration failure(s) -- clean.sh exiting non-zero"
+  exit 1
+fi
+
+# A failed eval-cache freshness probe fails the run (#2167), same
+# convention: the sweep kept the unverifiable cache and recorded the
+# failure in EVAL_CACHE_FAILURES at the probe site above.
+if [ "$EVAL_CACHE_FAILURES" -gt 0 ]; then
+  warn "Tier 3 eval-cache sweep: $EVAL_CACHE_FAILURES freshness probe failure(s) -- clean.sh exiting non-zero"
+  exit 1
+fi
+
+# A failed freshness probe fails the run (#2253, #2286), same
+# convention: fresh_probe kept the unverifiable entries (read them as
+# active) and recorded the failures in IDLE_PROBE_FAILURES at the probe
+# sites above.
+if [ "$IDLE_PROBE_FAILURES" -gt 0 ]; then
+  warn "freshness probes: $IDLE_PROBE_FAILURES freshness probe failure(s) -- clean.sh exiting non-zero"
   exit 1
 fi
 outcome_finish

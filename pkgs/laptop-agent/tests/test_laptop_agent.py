@@ -5,6 +5,9 @@ Run with: python3 -m unittest discover -s pkgs/laptop-agent/tests
 Wired as the flake check `laptop-agent-tests` (Linux).
 """
 import contextlib
+import base64
+import errno
+import hashlib
 import http.client
 import io
 import json
@@ -29,6 +32,110 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
+    """Spawn laptop_agent.py on a fresh port, healing port theft (#2325).
+
+    free_port() closes its probe socket before the agent binds, so a
+    concurrent process can claim the port in between (TOCTOU); the
+    agent then dies at bind time in main() and the caller only learns
+    about it as a health-check timeout. spawn_agent owns the spawn:
+    it (re)allocates the port on every attempt, and watches the child
+    until it answers a /health probe over a fresh connection
+    (a bare stolen listener accepts but never speaks HTTP) or exits. An early exit means the race was lost, so it retries on a
+    fresh port. If every attempt dies early, the last (proc, port) is
+    returned so the caller's own assertions report the real failure.
+    env's LAPTOP_AGENT_PORT entry is overwritten per attempt; the
+    returned port is the one the live agent actually bound.
+    """
+    proc = port = None
+    for _ in range(attempts):
+        port = free_port()
+        env = dict(env, LAPTOP_AGENT_PORT=str(port))
+        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
+                                **popen_kwargs)
+        deadline = time.time() + grace_s
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port),
+                                              timeout=0.3) as probe:
+                    probe.sendall(b"GET /health HTTP/1.1\r\n"
+                                  b"Host: 127.0.0.1\r\n"
+                                  b"Connection: close\r\n\r\n")
+                    probe.settimeout(0.3)
+                    heard = probe.recv(64)
+                # A bare stolen listener accepts but never speaks
+                # HTTP; only the agent answers. Re-check the child is
+                # still alive so a thief agent's reply cannot pass.
+                if heard.startswith(b"HTTP/") and proc.poll() is None:
+                    return proc, port
+            except OSError:
+                pass
+            time.sleep(0.02)
+        if proc.poll() is None:
+            return proc, port
+    return proc, port
+
+
+class SpawnAgentPortRaceTest(unittest.TestCase):
+    """#2325 regression: a port stolen between free_port() and the
+    agent's bind must not flake the spawn -- spawn_agent re-allocates
+    and re-spawns. Oracle: the returned agent answers /health on the
+    returned port, which is never the stolen one."""
+
+    def _env(self):
+        f = tempfile.NamedTemporaryFile("w", delete=False)
+        f.write("race-test-token\n")
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return dict(os.environ,
+                    LAPTOP_AGENT_TOKEN_FILE=f.name,
+                    LAPTOP_AGENT_HOST="127.0.0.1",
+                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
+
+    def _health_ok(self, port):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={"X-Agent-Token": "race-test-token"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status == 200 and json.loads(r.read())["ok"]
+
+    def _spawn_with_stolen_first_port(self):
+        thief = socket.socket()
+        thief.bind(("127.0.0.1", 0))
+        thief.listen(1)
+        self.addCleanup(thief.close)
+        stolen = thief.getsockname()[1]
+        real_free_port = free_port
+        offers = [stolen]
+
+        def fake_free_port():
+            return offers.pop(0) if offers else real_free_port()
+
+        with patch(f"{__name__}.free_port", side_effect=fake_free_port):
+            proc, port = spawn_agent(
+                self._env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE)
+        self.addCleanup(proc.kill)
+        return proc, port, stolen
+
+    def test_spawn_agent_recovers_when_first_port_is_stolen(self):
+        proc, port, stolen = self._spawn_with_stolen_first_port()
+        self.assertNotEqual(port, stolen)
+        self.assertIsNone(proc.poll())
+        self.assertTrue(self._health_ok(port))
+
+    def test_spawn_agent_survives_repeated_theft_50_iterations(self):
+        for _ in range(50):
+            proc, port, stolen = self._spawn_with_stolen_first_port()
+            self.assertNotEqual(port, stolen)
+            self.assertTrue(self._health_ok(port))
+            proc.terminate()
+            proc.wait(timeout=10)
+
 
 
 class EmptyTokenTest(unittest.TestCase):
@@ -108,6 +215,17 @@ class StartupEnvValidationTest(unittest.TestCase):
                 self.assertIn(repr(value), p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
 
+    def test_invalid_header_timeout_refuses_to_start(self):
+        for value in ("abc", "0", "-1"):
+            with self.subTest(LAPTOP_AGENT_HEADER_TIMEOUT_S=value):
+                p = self._run_with_env(
+                    {"LAPTOP_AGENT_HEADER_TIMEOUT_S": value})
+                self.assertEqual(p.returncode, 3, p.stderr)
+                self.assertIn(
+                    "invalid LAPTOP_AGENT_HEADER_TIMEOUT_S=", p.stderr)
+                self.assertIn(repr(value), p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+
 
 class AuthHeaderTest(unittest.TestCase):
     """A request without the header must be rejected, not treated as ""."""
@@ -123,8 +241,8 @@ class AuthHeaderTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         try:
             deadline = time.time() + 10
             while time.time() < deadline:
@@ -172,9 +290,8 @@ class AuthNonAsciiTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         self.addCleanup(os.unlink, f.name)
         self.addCleanup(proc.kill)
         deadline = time.time() + 10
@@ -252,9 +369,8 @@ class AuthFailureConnectionTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -336,9 +452,8 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -363,7 +478,8 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
     def _call(self, conn, method, path, body=None):
         headers = {"X-Agent-Token": self.token,
                    "Content-Type": "application/json"}
-        data = json.dumps(body).encode() if body is not None else None
+        data = (body if isinstance(body, bytes) else json.dumps(body).encode()
+                if body is not None else None)
         conn.request(method, path, body=data, headers=headers)
         r = conn.getresponse()
         payload = r.read()
@@ -377,6 +493,154 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
         status, _, parsed = self._call(conn, "GET", "/health")
         self.assertEqual(status, 200, parsed)
         self.assertTrue(parsed.get("ok"), parsed)
+
+    def _raw_response(self, request):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as sock:
+            sock.settimeout(2)
+            sock.sendall(request)
+            response = bytearray()
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    self.fail("server left an ambiguous request connection open")
+                if not chunk:
+                    break
+                response.extend(chunk)
+        head, _, body = response.partition(b"\r\n\r\n")
+        return head, body
+
+    def _framing_request(self, method, path, headers, body=b""):
+        wire = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
+                f"X-Agent-Token: {self.token}\r\n").encode()
+        wire += b"".join(f"{name}: {value}\r\n".encode()
+                         for name, value in headers)
+        return wire + b"\r\n" + body
+
+    def test_chunked_exec_is_rejected_and_connection_closed(self):
+        chunk = b'{"cmds":[]}'
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/exec", [("Transfer-Encoding", "chunked")],
+            (f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"unsupported Transfer-Encoding", body)
+
+    def test_chunked_jobs_is_rejected_and_connection_closed(self):
+        chunk = b'{"argv":["/bin/true"]}'
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/jobs", [("Transfer-Encoding", "chunked")],
+            (f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"unsupported Transfer-Encoding", body)
+
+    def test_duplicate_transfer_encoding_fields_are_rejected(self):
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/exec", [("Transfer-Encoding", "identity"),
+                               ("Transfer-Encoding", "chunked")]))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"unsupported Transfer-Encoding", body)
+
+    def test_content_length_and_transfer_encoding_are_rejected(self):
+        smuggled = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/exec", [("Content-Length", "2"),
+                               ("Transfer-Encoding", "chunked")],
+            b"{}" + smuggled))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"Content-Length and Transfer-Encoding", body)
+        self.assertEqual(body.count(b"ok"), 0)
+
+    def test_chunked_unread_post_paths_are_rejected(self):
+        chunk = b"junk"
+        framed = f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n"
+        for path in ("/jobs/deadbeef/kill", "/no-such-route"):
+            with self.subTest(path=path):
+                head, body = self._raw_response(self._framing_request(
+                    "POST", path, [("Transfer-Encoding", "chunked")], framed))
+                self.assertIn(b" 400 ", head)
+                self.assertIn(b"Connection: close", head)
+                self.assertIn(b"unsupported Transfer-Encoding", body)
+
+    def test_duplicate_content_length_exec_is_rejected(self):
+        # Issue #2174: two differing Content-Length fields used to pass
+        # the guard; the reader took the first value and the trailing
+        # bytes were parsed as a second request on the same connection.
+        smuggled = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/exec", [("Content-Length", "2"),
+                              ("Content-Length", "100")],
+            b"{}" + smuggled))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"duplicate Content-Length", body)
+        self.assertEqual(body.count(b"ok"), 0)
+
+    def test_duplicate_content_length_jobs_is_rejected(self):
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/jobs", [("Content-Length", "2"),
+                              ("Content-Length", "22")],
+            b"{}"))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"duplicate Content-Length", body)
+
+    def test_identical_duplicate_content_length_is_rejected(self):
+        # Pinned fail-closed (#2174): identical duplicates are rejected
+        # too, never silently coalesced to the first value -- no
+        # intermediary normalizes requests for this daemon.
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/exec", [("Content-Length", "2"),
+                              ("Content-Length", "2")],
+            b"{}"))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"duplicate Content-Length", body)
+
+    def test_duplicate_content_length_unread_post_paths_are_rejected(self):
+        for path in ("/jobs/deadbeef/kill", "/no-such-route"):
+            with self.subTest(path=path):
+                head, body = self._raw_response(self._framing_request(
+                    "POST", path, [("Content-Length", "2"),
+                                   ("Content-Length", "100")],
+                    b"{}"))
+                self.assertIn(b" 400 ", head)
+                self.assertIn(b"Connection: close", head)
+                self.assertIn(b"duplicate Content-Length", body)
+
+    def test_identity_transfer_encoding_exec_is_rejected(self):
+        # Issue #2170: Transfer-Encoding: identity with no
+        # Content-Length declares no body length; the reader consumed
+        # zero bytes and the real body was parsed as the next request.
+        smuggled = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/exec", [("Transfer-Encoding", "identity")],
+            b"{}" + smuggled))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"identity Transfer-Encoding", body)
+        self.assertEqual(body.count(b"ok"), 0)
+
+    def test_identity_transfer_encoding_jobs_is_rejected(self):
+        head, body = self._raw_response(self._framing_request(
+            "POST", "/jobs", [("Transfer-Encoding", "identity")],
+            b"{}"))
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"identity Transfer-Encoding", body)
+
+    def test_identity_transfer_encoding_unread_post_paths_are_rejected(self):
+        for path in ("/jobs/deadbeef/kill", "/no-such-route"):
+            with self.subTest(path=path):
+                head, body = self._raw_response(self._framing_request(
+                    "POST", path, [("Transfer-Encoding", "identity")],
+                    b"{}"))
+                self.assertIn(b" 400 ", head)
+                self.assertIn(b"Connection: close", head)
+                self.assertIn(b"identity Transfer-Encoding", body)
 
     def test_kill_unknown_job_with_body_then_health_same_connection(self):
         conn = self._conn()
@@ -421,6 +685,57 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
         self.assertEqual(parsed, {"error": "no such job"})
         self._assert_health_ok(conn)
         conn.close()
+
+    def test_get_health_with_body_then_health_same_connection(self):
+        conn = self._conn()
+        status, connection, parsed = self._call(
+            conn, "GET", "/health", b"junk")
+        self.assertEqual(status, 200, parsed)
+        self.assertTrue(parsed["ok"])
+        self.assertNotEqual(connection, "close")
+        self._assert_health_ok(conn)
+        conn.close()
+
+    def test_get_unknown_route_with_body_then_health_same_connection(self):
+        conn = self._conn()
+        status, connection, parsed = self._call(
+            conn, "GET", "/no-such-route", b"junk")
+        self.assertEqual(status, 404, parsed)
+        self.assertEqual(parsed, {"error": "no such route"})
+        self.assertNotEqual(connection, "close")
+        self._assert_health_ok(conn)
+        conn.close()
+
+    def test_get_oversized_body_returns_closing_400(self):
+        conn = self._conn()
+        conn.putrequest("GET", "/health")
+        conn.putheader("X-Agent-Token", self.token)
+        conn.putheader("Content-Length", str((1 << 20) + 1))
+        conn.endheaders()
+        response = conn.getresponse()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.getheader("Connection"), "close")
+        self.assertIn("too large", json.loads(response.read())["error"])
+        conn.close()
+
+    def test_get_truncated_body_returns_closing_400(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\n"
+                + f"X-Agent-Token: {self.token}\r\n".encode()
+                + b"Content-Length: 4\r\n\r\n"
+            )
+            sock.shutdown(socket.SHUT_WR)
+            response = bytearray()
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                response.extend(chunk)
+        head, _, body = response.partition(b"\r\n\r\n")
+        self.assertIn(b" 400 ", head)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b"truncated", body)
 
 class TailFileTest(unittest.TestCase):
     def test_job_public_samples_state_before_reading_spools(self):
@@ -537,9 +852,8 @@ class JobsListShapeTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -614,9 +928,8 @@ class JobSlotsTest(unittest.TestCase):
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_SLOTS="1",
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -692,9 +1005,8 @@ class JobSlotsTest(unittest.TestCase):
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_SLOTS="1",
                    LAPTOP_AGENT_STATE=state_dir)
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -812,9 +1124,8 @@ class ExecSpoolFailureTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(port),
                    LAPTOP_AGENT_STATE=state_dir)
-        proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         headers = {"X-Agent-Token": token,
                    "Content-Type": "application/json"}
 
@@ -898,9 +1209,8 @@ class MalformedRequestTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=tempfile.mkdtemp())
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -1075,6 +1385,318 @@ class MalformedRequestTest(unittest.TestCase):
             "GET", f"/jobs/{job_id}?err_off=-1")
 
 
+class StalledHeaderTest(unittest.TestCase):
+    """Issue #2067: a client that sends a partial request line or
+    partial headers and then goes silent must not pin a handler thread.
+
+    Oracle: with LAPTOP_AGENT_HEADER_TIMEOUT_S=1, a raw socket that
+    sends an incomplete request line (and one that sends a complete
+    request line but unterminated headers) is closed by the server
+    well within the client-side 10s wait; afterwards an authenticated
+    GET /health on a fresh connection still returns 200 -- the stall
+    released its thread and the daemon itself is unaffected.
+    """
+
+    def setUp(self):
+        self.token = "<MASKED_SECRET_003>"
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(self.token + "\n")
+            self.token_path = f.name
+        self.port = free_port()
+        env = dict(os.environ,
+                   LAPTOP_AGENT_TOKEN_FILE=self.token_path,
+                   LAPTOP_AGENT_HOST="127.0.0.1",
+                   LAPTOP_AGENT_PORT=str(self.port),
+                   LAPTOP_AGENT_STATE=tempfile.mkdtemp(),
+                   LAPTOP_AGENT_HEADER_TIMEOUT_S="1")
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                status, body = self._call("GET", "/health")
+                if status == 200 and body.get("ok"):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        self.tearDown()
+        self.fail("agent did not start")
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        os.unlink(self.token_path)
+
+    def _call(self, method, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path,
+                     headers={"X-Agent-Token": self.token})
+        r = conn.getresponse()
+        payload = r.read()
+        conn.close()
+        try:
+            parsed = json.loads(payload) if payload else {}
+        except ValueError:
+            parsed = {}
+        return r.status, parsed
+
+    def _assert_stalled_client_closed(self, payload):
+        with socket.create_connection(("127.0.0.1", self.port),
+                                      timeout=10) as s:
+            s.sendall(payload)
+            s.settimeout(10)
+            started = time.monotonic()
+            try:
+                data = s.recv(4096)
+            except (ConnectionResetError, BrokenPipeError):
+                data = b""
+            elapsed = time.monotonic() - started
+        # Closed by the server with no response; had the server kept
+        # the connection open, recv would have raised socket.timeout
+        # at the 10s client deadline instead of returning.
+        self.assertEqual(data, b"")
+        self.assertLess(elapsed, 10)
+
+    def test_partial_request_line_is_closed(self):
+        self._assert_stalled_client_closed(b"GET /hea")
+
+    def test_partial_headers_are_closed(self):
+        self._assert_stalled_client_closed(
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Agent-Token:")
+
+    def test_health_still_works_after_stalled_clients(self):
+        self._assert_stalled_client_closed(b"GET /hea")
+        self._assert_stalled_client_closed(
+            b"GET /health HTTP/1.1\r\nHost:")
+        status, body = self._call("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+
+class StalledResponseReaderTest(unittest.TestCase):
+    """Issue #2309: a client that sends a valid request and then
+    stops reading the response must not pin a handler thread.
+
+    Oracle: with LAPTOP_AGENT_WRITE_TIMEOUT_S=1, a raw socket with a
+    tiny receive buffer that POSTs /exec for a ~3 MiB response, reads
+    only the headers, then stalls is cut off by the server at the
+    write deadline -- when the client finally drains, it reaches EOF
+    with strictly fewer body bytes than the Content-Length promised
+    (the server aborted mid-body instead of delivering it all once
+    reading resumed). A normal full-speed client is unaffected.
+    """
+
+    def setUp(self):
+        self.token = "<MASKED_SECRET_004>"
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(self.token + "\n")
+            self.token_path = f.name
+        self.port = free_port()
+        env = dict(os.environ,
+                   LAPTOP_AGENT_TOKEN_FILE=self.token_path,
+                   LAPTOP_AGENT_HOST="127.0.0.1",
+                   LAPTOP_AGENT_PORT=str(self.port),
+                   LAPTOP_AGENT_STATE=tempfile.mkdtemp(),
+                   LAPTOP_AGENT_WRITE_TIMEOUT_S="1")
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                status, body = self._call("GET", "/health")
+                if status == 200 and body.get("ok"):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        self.tearDown()
+        self.fail("agent did not start")
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        os.unlink(self.token_path)
+
+    def _call(self, method, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path,
+                     body=json.dumps(body) if body is not None else None,
+                     headers={"X-Agent-Token": self.token})
+        r = conn.getresponse()
+        payload = r.read()
+        conn.close()
+        try:
+            parsed = json.loads(payload) if payload else {}
+        except ValueError:
+            parsed = {}
+        return r.status, parsed
+
+    def test_stalled_reader_is_cut_off_at_write_deadline(self):
+        cmd = {"argv": [sys.executable, "-c",
+                        "import sys; sys.stdout.write('x' * 1000000)"]}
+        payload = json.dumps(
+            {"cmds": [cmd, cmd, cmd]}).encode()
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.settimeout(15)
+        s.connect(("127.0.0.1", self.port))
+        try:
+            s.sendall(b"POST /exec HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      b"X-Agent-Token: " + self.token.encode() + b"\r\n"
+                      b"Content-Type: application/json\r\n"
+                      b"Content-Length: " + str(len(payload)).encode()
+                      + b"\r\n\r\n" + payload)
+            # Read only the response headers, then stall past the
+            # 1s write deadline without reading any body bytes.
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = s.recv(4096)
+                self.assertTrue(chunk, "server closed before headers")
+                buf += chunk
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            self.assertIn(b" 200 ", head.split(b"\r\n", 1)[0])
+            content_length = None
+            for line in head.split(b"\r\n")[1:]:
+                if line.lower().startswith(b"content-length:"):
+                    content_length = int(line.split(b":", 1)[1])
+            self.assertIsNotNone(content_length)
+            self.assertGreater(content_length, 2000000)
+            time.sleep(3)
+            # Now drain: the server must already have aborted, so we
+            # reach EOF with only a fraction of the promised body.
+            received = len(rest)
+            started = time.monotonic()
+            while time.monotonic() - started < 10:
+                try:
+                    chunk = s.recv(65536)
+                except (ConnectionResetError, BrokenPipeError):
+                    break
+                if not chunk:
+                    break
+                received += len(chunk)
+            self.assertLess(received, content_length)
+        finally:
+            s.close()
+        # The daemon itself is unaffected for normal clients.
+        status, body = self._call(
+            "POST", "/exec",
+            body={"cmds": [{"argv": [sys.executable, "-c",
+                                     "print('ok')"]}]})
+        self.assertEqual(status, 200, body)
+        self.assertIn("ok", body["results"][0].get("stdout", ""))
+
+
+class StalledBodyTest(unittest.TestCase):
+    """Issue #2291: a client that sends complete headers fast and
+    then trickles the body must not pin a handler thread -- the
+    #2067 header deadline stops at the headers.
+
+    Oracle: with LAPTOP_AGENT_BODY_TIMEOUT_S=1, a raw socket that
+    sends full authenticated headers (Content-Length: 100) plus a
+    single body byte gets a 400 naming the timed-out body read,
+    with the connection closed by the server well within the
+    client-side 10s wait -- on both the parsed-body path
+    (POST /exec) and the drain path (GET /health). Afterwards a
+    complete fast POST /exec still returns 200: the stall released
+    its thread and complete bodies are unaffected.
+    """
+
+    def setUp(self):
+        self.token = "<MASKED_SECRET_004>"
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(self.token + "\n")
+            self.token_path = f.name
+        self.port = free_port()
+        env = dict(os.environ,
+                   LAPTOP_AGENT_TOKEN_FILE=self.token_path,
+                   LAPTOP_AGENT_HOST="127.0.0.1",
+                   LAPTOP_AGENT_PORT=str(self.port),
+                   LAPTOP_AGENT_STATE=tempfile.mkdtemp(),
+                   LAPTOP_AGENT_BODY_TIMEOUT_S="1")
+        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                status, body = self._call("GET", "/health")
+                if status == 200 and body.get("ok"):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        self.tearDown()
+        self.fail("agent did not start")
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        os.unlink(self.token_path)
+
+    def _call(self, method, path, payload=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        body = json.dumps(payload) if payload is not None else None
+        conn.request(method, path, body=body,
+                     headers={"X-Agent-Token": self.token})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        try:
+            parsed = json.loads(data) if data else {}
+        except ValueError:
+            parsed = {}
+        return r.status, parsed
+
+    def _assert_stalled_body_400(self, head):
+        with socket.create_connection(("127.0.0.1", self.port),
+                                      timeout=10) as s:
+            s.sendall(head)
+            s.sendall(b"{")
+            s.settimeout(10)
+            started = time.monotonic()
+            data = b""
+            try:
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            elapsed = time.monotonic() - started
+        # Answered 400 and closed by the server; had the server kept
+        # the connection open, recv would have raised socket.timeout
+        # at the 10s client deadline instead of returning b"".
+        self.assertLess(elapsed, 10)
+        self.assertTrue(data.startswith(b"HTTP/1.1 400"), data)
+        self.assertIn(b"request body read timed out", data)
+
+    def test_stalled_exec_body_gets_400_and_close(self):
+        head = (b"POST /exec HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-Agent-Token: " + self.token.encode() + b"\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 100\r\n\r\n")
+        self._assert_stalled_body_400(head)
+
+    def test_stalled_drained_body_gets_400_and_close(self):
+        head = (b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-Agent-Token: " + self.token.encode() + b"\r\n"
+                b"Content-Length: 100\r\n\r\n")
+        self._assert_stalled_body_400(head)
+
+    def test_fast_bodies_unaffected_after_stalled_clients(self):
+        head = (b"POST /exec HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-Agent-Token: " + self.token.encode() + b"\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 100\r\n\r\n")
+        self._assert_stalled_body_400(head)
+        status, body = self._call(
+            "POST", "/exec",
+            {"cmds": [{"argv": [sys.executable, "-c", "pass"]}]})
+        self.assertEqual(status, 200, body)
+        status, body = self._call("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+
 class PersistedJobTimestampTest(unittest.TestCase):
     """Issue #1513: non-numeric persisted timestamps must not crash
     startup or poison /jobs reads.
@@ -1122,6 +1744,18 @@ class PersistedJobTimestampTest(unittest.TestCase):
         la_mod = sys.modules.get("laptop_agent")
         if la_mod is not None:
             la_mod.JOBS.clear()
+
+    def test_spool_root_scan_failure_restores_none_and_names_dir(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "_jobs_root",
+                              side_effect=ValueError("escapes state")):
+                stderr = self._load(la, state_dir)
+            self.assertEqual(la.JOBS, {})
+            lines = [ln for ln in stderr.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, stderr)
+            self.assertIn(str(Path(state_dir) / "jobs"), lines[0])
+            self.assertIn("escapes state", lines[0])
 
     def test_started_at_string_skipped_healthy_kept_stderr_names_dir(self):
         la = self._import_agent()
@@ -2141,6 +2775,72 @@ class PersistedJobExitCwdCmdTest(unittest.TestCase):
             self.assertEqual(publics[0]["exit"], 0)
 
 
+class PersistedJobOversizedMetaTest(unittest.TestCase):
+    """Issue #2094: load_persisted_jobs read each spool meta.json
+    with an uncapped read_text() before parsing, so one oversized
+    meta.json spiked daemon memory at startup.
+
+    Oracle: a meta.json larger than MAX_META is rejected with one
+    logged line naming its dir and the cap, without being restored;
+    a normal meta.json in a sibling spool still restores (control).
+    """
+
+    def _import_agent(self):
+        with tempfile.NamedTemporaryFile("w", suffix="-token",
+                                         delete=False) as f:
+            f.write("persisted-oversized-meta-test-token\n")
+            token_path = f.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        return la
+
+    def _base_meta(self, job_id):
+        return {"id": job_id, "cwd": "/", "cmd": "test",
+                "started_at": 100.0, "ended_at": 150.0, "exit": 0,
+                "state": "done", "interrupted": False}
+
+    def _write_spool(self, state_dir, job_id, raw):
+        spool = Path(state_dir) / "jobs" / job_id
+        spool.mkdir(parents=True)
+        (spool / "meta.json").write_bytes(raw)
+        (spool / "stdout").write_bytes(b"")
+        (spool / "stderr").write_bytes(b"")
+        return spool
+
+    def _load(self, la, state_dir):
+        la.JOBS.clear()
+        err = io.StringIO()
+        with patch.object(la, "STATE_DIR", Path(state_dir)):
+            with contextlib.redirect_stderr(err):
+                la.load_persisted_jobs()
+        return err.getvalue()
+
+    def tearDown(self):
+        la_mod = sys.modules.get("laptop_agent")
+        if la_mod is not None:
+            la_mod.JOBS.clear()
+
+    def test_oversized_meta_skipped_normal_meta_restores(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            big = dict(self._base_meta("big-job"))
+            big["cmd"] = "x" * (la.MAX_META + 1)
+            big_spool = self._write_spool(
+                state_dir, "big-job", json.dumps(big).encode())
+            self.assertGreater(
+                (big_spool / "meta.json").stat().st_size, la.MAX_META)
+            self._write_spool(state_dir, "healthy",
+                              json.dumps(self._base_meta("healthy")).encode())
+            stderr = self._load(la, state_dir)
+            self.assertNotIn("big-job", la.JOBS)
+            self.assertIn("healthy", la.JOBS)
+            lines = [ln for ln in stderr.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, stderr)
+            self.assertIn(str(big_spool), lines[0])
+            self.assertIn("meta.json exceeds", lines[0])
+
+
 class ReaperStartupTest(unittest.TestCase):
     """#1504: past-TTL finished jobs are reaped at startup, with no
     new POST /jobs — the daemon is only ever health-polled here.
@@ -2185,9 +2885,8 @@ class ReaperStartupTest(unittest.TestCase):
                        LAPTOP_AGENT_HOST="127.0.0.1",
                        LAPTOP_AGENT_PORT=str(port),
                        LAPTOP_AGENT_STATE=state_dir)
-            proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE)
+            proc, port = spawn_agent(env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
             try:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/jobs",
@@ -2241,9 +2940,8 @@ class ReaperStartupTest(unittest.TestCase):
                        LAPTOP_AGENT_HOST="127.0.0.1",
                        LAPTOP_AGENT_PORT=str(port),
                        LAPTOP_AGENT_STATE=state_dir)
-            proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
+            proc, port = spawn_agent(env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
             try:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/jobs",
@@ -2304,9 +3002,8 @@ class ExecBatchBoundsTest(unittest.TestCase):
                    LAPTOP_AGENT_HOST="127.0.0.1",
                    LAPTOP_AGENT_PORT=str(self.port),
                    LAPTOP_AGENT_STATE=self.state)
-        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+        self.proc, self.port = spawn_agent(env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
@@ -2384,3 +3081,363 @@ class ExecBatchBoundsTest(unittest.TestCase):
         self.assertTrue(second.get("timeout"), second)
         self.assertFalse(os.path.exists(marker))
 
+
+class WriteMetaFailureTest(unittest.TestCase):
+    """Issue #2037: _write_meta swallowed every OSError from the
+    meta.json write, so a failed final (done) write left the last
+    successful state -- "running" -- on disk, and the job restored
+    after restart as interrupted with exit null, with no stderr line.
+
+    Oracle: a transiently failing final write is retried and lands,
+    so the restored job keeps its real exit instead of a fabricated
+    interrupted/exit-null; a persistently failing write reports
+    exactly one stderr line naming the job id (matching the job_dir
+    branch) and leaves the on-disk meta untouched. The restore
+    contract (#1578) is unchanged: an entry that is still "running"
+    on disk restores as interrupted, which is now a visible failure
+    rather than a silent one.
+    """
+
+    def _import_agent(self):
+        with tempfile.NamedTemporaryFile("w", suffix="-token",
+                                         delete=False) as f:
+            f.write("write-meta-test-token\n")
+            token_path = f.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        return la
+
+    def _write_job(self, state_dir, job_id, **meta):
+        spool = Path(state_dir) / "jobs" / job_id
+        spool.mkdir(parents=True)
+        meta.setdefault("id", job_id)
+        meta.setdefault("cwd", "/")
+        meta.setdefault("cmd", "test")
+        meta.setdefault("exit", 0)
+        meta.setdefault("state", "done")
+        (spool / "meta.json").write_text(json.dumps(meta))
+        (spool / "stdout").write_bytes(b"")
+        (spool / "stderr").write_bytes(b"")
+        return spool
+
+    def _done_job(self, job_id, now):
+        return {"id": job_id, "proc": None, "cwd": "/", "cmd_repr": "test",
+                "started_at": now - 10.0, "ended_at": now, "exit": 0,
+                "state": "done", "interrupted": False, "_files": ()}
+
+    def tearDown(self):
+        la_mod = sys.modules.get("laptop_agent")
+        if la_mod is not None:
+            la_mod.JOBS.clear()
+
+    def test_transient_write_failure_retried_real_exit_restored(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            job_id = "write-retry-job"
+            now = time.time()
+            # The last successful write left the job "running" on disk.
+            self._write_job(state_dir, job_id, state="running",
+                            exit=None, started_at=now - 10.0,
+                            ended_at=None)
+            orig_write_text = Path.write_text
+            calls = {"n": 0}
+
+            def flaky_write_text(self, data, *args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError(errno.ENOSPC,
+                                  "No space left on device")
+                return orig_write_text(self, data, *args, **kwargs)
+
+            err = io.StringIO()
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                with contextlib.redirect_stderr(err):
+                    with patch.object(Path, "write_text",
+                                      flaky_write_text):
+                        la._write_meta(self._done_job(job_id, now))
+            # The retry landed: no failure line, and the on-disk meta
+            # is the finished job, not the stale running one.
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(calls["n"], 2)
+            on_disk = json.loads(
+                (Path(state_dir) / "jobs" / job_id
+                 / "meta.json").read_text())
+            self.assertEqual(on_disk["state"], "done")
+            self.assertEqual(on_disk["exit"], 0)
+            # After a restart the job restores with its real exit --
+            # not the fabricated interrupted/exit-null of #2037.
+            la.JOBS.clear()
+            err = io.StringIO()
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                with contextlib.redirect_stderr(err):
+                    la.load_persisted_jobs()
+            self.assertEqual(err.getvalue(), "")
+            job = la.JOBS[job_id]
+            self.assertEqual(job["state"], "done")
+            self.assertEqual(job["exit"], 0)
+            self.assertFalse(job["interrupted"])
+            self.assertEqual(la.job_public(job)["exit"], 0)
+
+    def test_persistent_write_failure_logs_one_line_naming_job(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            job_id = "write-fail-job"
+            now = time.time()
+            spool = self._write_job(state_dir, job_id, state="running",
+                                    exit=None, started_at=now - 10.0,
+                                    ended_at=None)
+            before = (spool / "meta.json").read_text()
+
+            def failing_write_text(self, data, *args, **kwargs):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            err = io.StringIO()
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                with contextlib.redirect_stderr(err):
+                    with patch.object(Path, "write_text",
+                                      failing_write_text):
+                        la._write_meta(self._done_job(job_id, now))
+            lines = [ln for ln in err.getvalue().splitlines()
+                     if ln.strip()]
+            self.assertEqual(len(lines), 1, err.getvalue())
+            self.assertIn(job_id, lines[0])
+            self.assertIn("cannot write meta", lines[0])
+            # The failed write changed nothing on disk.
+            self.assertEqual((spool / "meta.json").read_text(), before)
+            # The #1578 restore contract is unchanged for an entry
+            # that is still "running" on disk: it restores as
+            # interrupted -- now with the failure visible on stderr
+            # instead of silent.
+            la.JOBS.clear()
+            err = io.StringIO()
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                with contextlib.redirect_stderr(err):
+                    la.load_persisted_jobs()
+            self.assertEqual(err.getvalue(), "")
+            job = la.JOBS[job_id]
+            self.assertTrue(job["interrupted"])
+            self.assertIsNone(job["exit"])
+
+
+class FileRoutesTest(unittest.TestCase):
+    """The /files RPC matches fleet-proxy::files semantics.
+
+    Oracle: route replies and on-disk bytes must implement deterministic
+    resumable temps, offset-idempotent writes, hash-checked atomic commit,
+    abort, and bounded reads; a full 2 MiB client chunk must fit the HTTP
+    request cap.
+    """
+
+    def setUp(self):
+        self.token = "file-routes-test-token"
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        token_path = self.root / "token"
+        token_path.write_text(self.token + "\n")
+        self.port = free_port()
+        env = dict(os.environ,
+                   LAPTOP_AGENT_TOKEN_FILE=str(token_path),
+                   LAPTOP_AGENT_HOST="127.0.0.1",
+                   LAPTOP_AGENT_PORT=str(self.port),
+                   LAPTOP_AGENT_STATE=str(self.root / "state"))
+        self.proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                status, body = self._call("/health")
+                if status == 200 and body.get("ok"):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        self.tearDown()
+        self.fail("agent did not start")
+
+    def tearDown(self):
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            proc.terminate()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        tempdir = getattr(self, "tempdir", None)
+        if tempdir is not None:
+            tempdir.cleanup()
+
+    def _call(self, route, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{route}", data=data,
+            headers={"X-Agent-Token": self.token,
+                     "Content-Type": "application/json"},
+            method="POST" if body is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read())
+
+    def test_full_transfer_resume_hash_abort_and_read(self):
+        target = self.root / "payload.bin"
+        missing = self._call("/files/stat", {"path": str(target)})
+        self.assertEqual(missing, (200, {"exists": False,
+                                         "type": "missing", "size": 0}))
+
+        data = b"hello world"
+        digest = hashlib.sha256(data).hexdigest()
+        temp = target.with_name(f".{target.name}.fleet-part-{digest[:12]}")
+        status, body = self._call("/files/begin", {
+            "path": str(target), "size": len(data), "sha256": digest,
+            "mode": 0o640})
+        self.assertEqual((status, body), (200, {"ok": True}))
+        self.assertTrue(temp.exists())
+
+        write = {"path": str(target), "sha256": digest, "offset": 0,
+                 "data_b64": base64.b64encode(data[:5]).decode("ascii")}
+        self.assertEqual(self._call("/files/write", write),
+                         (200, {"size": 5}))
+        # Retries at the same offset are safe; begin preserves the prefix.
+        self.assertEqual(self._call("/files/write", write),
+                         (200, {"size": 5}))
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(target), "size": len(data), "sha256": digest}),
+            (200, {"ok": True}))
+        conflict = dict(write, data_b64=base64.b64encode(b"HELLO").decode())
+        status, body = self._call("/files/write", conflict)
+        self.assertEqual(status, 400, body)
+        self.assertIn("conflicting rewrite", body["error"])
+
+        tail = {"path": str(target), "sha256": digest, "offset": 5,
+                "data_b64": base64.b64encode(data[5:]).decode("ascii")}
+        self.assertEqual(self._call("/files/write", tail),
+                         (200, {"size": len(data)}))
+        bad_digest = "0" * 64
+        # A separate transfer proves mismatch retains its temp and never
+        # replaces the destination.
+        mismatch_temp = target.with_name(
+            f".{target.name}.fleet-part-{bad_digest[:12]}")
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(target), "size": len(data), "sha256": bad_digest}),
+            (200, {"ok": True}))
+        self.assertEqual(self._call("/files/write", {
+            "path": str(target), "sha256": bad_digest, "offset": 0,
+            "data_b64": base64.b64encode(data).decode("ascii")}),
+            (200, {"size": len(data)}))
+        status, body = self._call("/files/commit", {
+            "path": str(target), "sha256": bad_digest})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"error": "sha256 mismatch",
+                                "actual": digest})
+        self.assertFalse(target.exists())
+        self.assertTrue(mismatch_temp.exists())
+
+        status, body = self._call("/files/commit", {
+            "path": str(target), "sha256": digest})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"size": len(data), "sha256": digest})
+        self.assertEqual(target.read_bytes(), data)
+        self.assertFalse(temp.exists())
+        stat = self._call("/files/stat", {
+            "path": str(target), "sha256": True})
+        self.assertEqual(stat, (200, {"exists": True, "type": "file",
+                                     "size": len(data),
+                                     "mtime": int(target.stat().st_mtime),
+                                     "sha256": digest}))
+
+        first = self._call("/files/read", {
+            "path": str(target), "offset": 0, "length": 5})
+        self.assertEqual(first, (200, {
+            "data_b64": base64.b64encode(data[:5]).decode("ascii"),
+            "eof": False, "size": len(data),
+            "mtime": int(target.stat().st_mtime)}))
+        last = self._call("/files/read", {
+            "path": str(target), "offset": 5, "length": 100})
+        self.assertEqual(last[0], 200)
+        self.assertEqual(base64.b64decode(last[1]["data_b64"]), data[5:])
+        self.assertTrue(last[1]["eof"])
+
+        aborted = self.root / "aborted"
+        abort_sha = hashlib.sha256(b"partial").hexdigest()
+        abort_temp = aborted.with_name(
+            f".{aborted.name}.fleet-part-{abort_sha[:12]}")
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(aborted), "size": 7, "sha256": abort_sha}),
+            (200, {"ok": True}))
+        self.assertEqual(self._call("/files/abort", {
+            "path": str(aborted), "sha256": abort_sha}), (200, {"ok": True}))
+        self.assertFalse(abort_temp.exists())
+
+    def test_restrictive_mode_is_deferred_until_commit(self):
+        # A read-only destination mode must not break the transfer: the
+        # temp stays writable during write and readable for the commit
+        # hash check, and the mode lands on the destination at commit.
+        for mode in (0o444, 0o000):
+            target = self.root / f"restricted-{mode:o}"
+            data = b"secret payload"
+            digest = hashlib.sha256(data).hexdigest()
+            self.assertEqual(self._call("/files/begin", {
+                "path": str(target), "size": len(data), "sha256": digest,
+                "mode": mode}), (200, {"ok": True}))
+            self.assertEqual(self._call("/files/write", {
+                "path": str(target), "sha256": digest, "offset": 0,
+                "data_b64": base64.b64encode(data).decode("ascii")}),
+                (200, {"size": len(data)}))
+            status, body = self._call("/files/commit", {
+                "path": str(target), "sha256": digest})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body, {"size": len(data), "sha256": digest})
+            self.assertEqual(target.stat().st_mode & 0o7777, mode)
+            target.chmod(0o644)
+            self.assertEqual(target.read_bytes(), data)
+
+    def test_commit_mode_overrides_begin_mode(self):
+        target = self.root / "commit-mode"
+        data = b"mode at commit"
+        digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(target), "size": len(data), "sha256": digest,
+            "mode": 0o644}), (200, {"ok": True}))
+        self.assertEqual(self._call("/files/write", {
+            "path": str(target), "sha256": digest, "offset": 0,
+            "data_b64": base64.b64encode(data).decode("ascii")}),
+            (200, {"size": len(data)}))
+        status, body = self._call("/files/commit", {
+            "path": str(target), "sha256": digest, "mode": 0o400})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(target.stat().st_mode & 0o7777, 0o400)
+        target.chmod(0o644)
+
+    def test_full_two_mib_chunk_fits_request_limit(self):
+        target = self.root / "large.bin"
+        data = b"x" * (2 * 1024 * 1024)
+        digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(target), "size": len(data), "sha256": digest}),
+            (200, {"ok": True}))
+        status, body = self._call("/files/write", {
+            "path": str(target), "sha256": digest, "offset": 0,
+            "data_b64": base64.b64encode(data).decode("ascii")})
+        self.assertEqual((status, body), (200, {"size": len(data)}))
+        status, body = self._call("/files/commit", {
+            "path": str(target), "sha256": digest})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["sha256"], digest)
+        self.assertEqual(target.stat().st_size, len(data))
+
+    def test_file_routes_reject_bad_fields_without_killing_daemon(self):
+        path = str(self.root / "bad-fields")
+        Path(path).write_bytes(b"")
+        for body in ({"path": path, "offset": True, "length": 0},
+                     {"path": path, "offset": 0,
+                      "length": 2 * 1024 * 1024 + 1}):
+            status, result = self._call("/files/read", body)
+            self.assertEqual(status, 400, result)
+            self.assertIn("error", result)
+        status, result = self._call("/files/read", {
+            "path": path, "offset": 0, "length": 0})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["data_b64"], "")
+        self.assertEqual(self._call("/health")[0], 200)

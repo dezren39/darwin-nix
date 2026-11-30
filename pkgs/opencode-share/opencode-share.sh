@@ -45,6 +45,11 @@ HOW IT WORKS:
   own plans), while everything else in .opencode is shared from the source.
   No absolute paths are baked into symlinks — bindfs mounts resolve correctly.
 
+  If a target is already mounted from a DIFFERENT source than the one
+  requested, the mount fails with an error naming both sources (exit
+  non-zero) instead of silently keeping the old mount: unmount the
+  target first, or re-run with --source naming the mounted source.
+
 OPTIONS:
   --source DIR      Source .opencode directory
                     (default: \$OPENCODE_SHARE_SOURCE or ~/.config/nix/.opencode)
@@ -131,6 +136,20 @@ is_mounted() {
   mount | grep -F " on $1 (" >/dev/null 2>&1
 }
 
+mount_source() {
+  # The source of the live mount at $1 (#2244). A mount line is
+  # "<source> on <target> (<options>)"; the source is everything before
+  # the fixed " on $1 (" delimiter, NOT the first whitespace field —
+  # a source path containing spaces was truncated at its first space
+  # and a valid same-source mount then read as a different source
+  # (#2249). awk without exit reads the whole stream (the #1455
+  # SIGPIPE reason a grep -q / head form would reintroduce) and only
+  # the first matching line is printed.
+  mount | awk -v delim=" on $1 (" '
+    !found && index($0, delim) { print substr($0, 1, index($0, delim) - 1); found = 1 }
+  '
+}
+
 check_deps() {
   local missing=()
 
@@ -189,6 +208,25 @@ do_mount() {
     run unlink "$target_opencode"
   fi
 
+  # NOTE (#2244): a live base mount serving a DIFFERENT source than the
+  # requested $SOURCE must not be silently kept. Both paths below used
+  # to proceed on any base mount: the fully-mounted path logged
+  # "Already fully mounted" and returned 0, and the partially-mounted
+  # path overlaid plans on the foreign mount and created $SOURCE/plans
+  # based on probes through the foreign source's tree -- the run
+  # reported success for a source the filesystem was not serving.
+  # Documented behavior: error naming both sources, return non-zero so
+  # the target counts in the dispatch summary; the operator unmounts
+  # and remounts, or re-runs with the mounted source.
+  if is_mounted "$target_opencode"; then
+    local live_source
+    live_source="$(mount_source "$target_opencode")"
+    if [[ -n "$live_source" && "$live_source" != "$SOURCE" ]]; then
+      err "Base mount at $target_opencode serves a different source: mounted source is $live_source, requested source is $SOURCE (unmount it first with: $PROG --unmount $target, or re-run with --source $live_source)"
+      return 1
+    fi
+  fi
+
   # If already fully mounted, skip
   if is_mounted "$target_opencode" && is_mounted "$target_opencode/plans"; then
     log "Already fully mounted: $target_opencode (skipping)"
@@ -216,9 +254,13 @@ do_mount() {
   fi
 
   # Ensure plans/ exists in source (needed as mount point inside bindfs)
+  # NOTE (#2296): this mkdir used to be the only unchecked setup step in
+  # do_mount. On a read-only source it failed silently and the run went
+  # on to blame the plans overlay (or even report success); name the
+  # source plans dir and return non-zero, per the #1323 rule.
   if ! $DRY_RUN && [[ ! -d "$target_opencode/plans" ]]; then
     info "Creating plans/ in source .opencode"
-    mkdir -p "$SOURCE/plans"
+    mkdir -p "$SOURCE/plans" || { err "Cannot create plans/ in source .opencode: $SOURCE/plans"; return 1; }
   fi
 
   # Create project-local plans directory
@@ -344,11 +386,11 @@ do_status() {
     warn ".opencode is a symlink -> $link_target (not a bindfs mount)"
   elif is_mounted "$target_opencode"; then
     local mount_src
-    mount_src=$(mount | grep -F " on $target_opencode (" | awk 'NR==1 {print $1}')
+    mount_src=$(mount_source "$target_opencode")
     log ".opencode: mounted (source: $mount_src)"
 
     if is_mounted "$target_opencode/plans"; then
-      mount_src=$(mount | grep -F " on $target_opencode/plans (" | awk 'NR==1 {print $1}')
+      mount_src=$(mount_source "$target_opencode/plans")
       log "plans/:   mounted (source: $mount_src)"
     else
       warn "plans/:   NOT mounted (using shared plans from source)"

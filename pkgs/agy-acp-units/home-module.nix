@@ -14,7 +14,9 @@ let
   # the run that just executed appended to the log — requiring the
   # log to have grown, so a run that never appends cannot pass on a
   # previous run's stale OK verdict (darwin-nix#2356, darwin-nix#2365).
-  verifyWrapper = pkgs.writeShellScript "agy-auth-verify-unit" (builtins.readFile ./agy-auth-verify-unit.sh);
+  verifyWrapper = pkgs.writeShellScript "agy-auth-verify-unit" (
+    builtins.readFile ./agy-auth-verify-unit.sh
+  );
 in
 {
   options.services.agy-acp-units = {

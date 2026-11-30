@@ -44,7 +44,7 @@ run_wrapper() {
 stub_appending() {
   local path=$1 line=$2 code=$3
   cat >"$path" <<STUB
-#!/usr/bin/env bash
+#!/bin/sh
 log="\$HOME/.local/state/fleet/agy-auth-verify.log"
 mkdir -p "\$(dirname "\$log")"
 STUB

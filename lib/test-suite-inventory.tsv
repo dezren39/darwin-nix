@@ -1,5 +1,6 @@
 # Generated from the current main tree for issue #1475 phase 2.
 # path<TAB>disposition<TAB>reason
+.agents/skills/delegate/scripts/pools.test.mjs	interpreter-named	suite is run through node
 .github/scripts/pm-dispatch-launch.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 brew-adopt-unmanaged.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 browser-remote-debug-activation.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
@@ -62,6 +63,7 @@ plugins/warp-import.test.mjs	interpreter-named	suite is run through node
 rebuild-backup-zed.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python
+scripts/skill-trigger-eval.test.mjs	interpreter-named	suite is run through node
 search.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild-phase-build.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

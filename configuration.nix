@@ -982,6 +982,21 @@ lib.recursiveUpdate {
     $as_user $helper_env /run/current-system/sw/bin/bash "$system_activation_helper" \
       spotlight-exclude-artifacts user "$service_event" -- \
       /run/current-system/sw/bin/bash "$spotlight_exclude" --system
+    # Spotlight Search Privacy exclusions for OpenCode's agent trees (worktree
+    # and tmp). Subdirectory `.metadata_never_index` markers do not stop mds on
+    # modern macOS; although `~/.local` is dot-prefixed, explicit Search Privacy
+    # entries via CoreServices `_MDCopyExclusionList` / `_MDSetExclusion`
+    # provide defense in depth non-root and preserve unrelated entries. Also
+    # re-asserted at login and every 6 hours by opencode-tmp-guard.
+    spotlight_privacy_exclude=${pkgs.writeShellScript "spotlight-privacy-exclude" ''
+      exec ${pkgs.python3}/bin/python3 -I ${./spotlight-privacy-exclude.py} "$@"
+    ''}
+    # shellcheck disable=SC2086
+    $as_user $helper_env /run/current-system/sw/bin/bash "$system_activation_helper" \
+      spotlight-privacy-exclude user "$service_event" -- \
+      /run/current-system/sw/bin/bash -c \
+      'mkdir -p "$HOME/.local/share/opencode/worktree" 2>/dev/null || true; mkdir -p "$HOME/.local/share/opencode/tmp" 2>/dev/null || true; exec "$1" "$HOME/.local/share/opencode/worktree" "$HOME/.local/share/opencode/tmp"' \
+      _ "$spotlight_privacy_exclude"
     # shellcheck disable=SC2086
     # --system only. No scheduler is installed for root: macOS offers only
     # launchd, and `git maintenance start` writes launchd *agents*, which

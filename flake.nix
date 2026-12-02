@@ -1539,6 +1539,21 @@ rec {
               bash ./spotlight-exclude-artifacts.test.sh
               touch $out
             '';
+        # Spotlight Search Privacy helper tests (CoreServices _MDCopyExclusionList /
+        # _MDSetExclusion wrapper for OpenCode agent trees: worktree and tmp).
+        spotlight-privacy-exclude-tests =
+          pkgs.runCommandLocal "spotlight-privacy-exclude-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+              ];
+              src = inputs.self;
+            }
+            ''
+              cp $src/spotlight-privacy-exclude.py $src/spotlight-privacy-exclude.test.py ./
+              python3 -I ./spotlight-privacy-exclude.test.py
+              touch $out
+            '';
         # #453: opencode-tmp-guard.test.sh extracts the real guard script
         # from opencode-tmp-guard.nix and drives it against a fixture temp
         # tree -- the depth-4 scan used to miss worktree .git pointer files

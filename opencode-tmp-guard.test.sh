@@ -42,6 +42,11 @@
 #                  fails (#2288)                            -> WARN naming
 #                  the repo, the repo is not counted as changed, and the
 #                  run reports protection is incomplete
+#   spotlight:     Search Privacy helper invoked with worktree + tmp ->
+#                  directories ensured, added output logged, idempotent
+#                  re-run quiet; exit 1 (API/readback error) and exit 3
+#                  (unsupported native symbols) log WARN + incomplete
+#                  protection while dirhelper protection still completes
 #
 # Run: bash opencode-tmp-guard.test.sh (exit 0 = all passed)
 set -u
@@ -75,6 +80,7 @@ body = m.group(1).replace("''${", "${")
 lines = body.split("\n")
 indent = min(len(l) - len(l.lstrip(" ")) for l in lines if l.strip())
 body = "\n".join(l[indent:] if l.startswith(" " * indent) else l for l in lines)
+body = body.replace("${spotlightExclude}", "/nonexistent-spotlight-privacy-exclude")
 body = body.replace("/usr/bin/", "").replace("/bin/", "")
 open(sys.argv[1], "w").write(body + "\n")
 PYEOF
@@ -89,6 +95,15 @@ if [ "$1" = "DARWIN_USER_TEMP_DIR" ]; then printf '%s\n' "$GUARD_TEST_T"; exit 0
 exit 1
 EOF
 chmod +x "$work/bin/getconf"
+
+# Default no-op Spotlight stub for dirhelper/atime scenarios 1-9 so tests
+# never touch host Search Privacy; scenarios 10-12 override this explicitly.
+cat > "$work/bin/spotlight-noop" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$work/bin/spotlight-noop"
+export OPENCODE_SPOTLIGHT_EXCLUDE="$work/bin/spotlight-noop"
 
 OLD_T=202001010000 # atime far past dirhelper's 3-day window
 
@@ -372,6 +387,102 @@ grep -q "protection is incomplete" "$work/out9"
 check "2288 probe failure: run reports protection incomplete" $?
 [ -n "$(find "$T9/repo/app.js" -anewer "$work/ref9" 2>/dev/null)" ]; [ $? -ne 0 ]
 check "2288 probe failure: working files indeed not refreshed" $?
+
+# --- Scenario 10: Spotlight Search Privacy invocation + idempotence --
+# The guard ensures worktree + tmp exist and invokes the Search Privacy
+# helper with both paths; newly added entries are logged, and an
+# idempotent second run (empty output, exit 0) logs nothing and no WARN.
+T10="$work/T10"
+HOME10="$work/home10"
+STATE10="$work/state10"
+ARGS10="$work/args10"
+mkdir -p "$T10" "$HOME10"
+cat > "$work/bin/spotlight-stateful" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$ARGS10"
+[ "$#" -eq 2 ] || { echo "expected 2 args, got $#" >&2; exit 2; }
+for d in "$@"; do
+  [ -d "$d" ] || { echo "missing dir: $d" >&2; exit 1; }
+  if ! grep -Fxq "$d" "$STATE10" 2>/dev/null; then
+    printf '%s\n' "$d" >> "$STATE10"
+    printf 'added: %s\n' "$d"
+  fi
+done
+exit 0
+EOF
+chmod +x "$work/bin/spotlight-stateful"
+
+rc=$(ARGS10="$ARGS10" STATE10="$STATE10" OPENCODE_SPOTLIGHT_EXCLUDE="$work/bin/spotlight-stateful" \
+  GUARD_TEST_T="$T10" HOME="$HOME10" PATH="$work/bin:$PATH" bash "$work/guard.sh" > "$work/out10a" 2>&1; echo $?)
+[ "$rc" -eq 0 ]; check "spotlight happy path: first run exits 0" $?
+[ -d "$HOME10/.local/share/opencode/worktree" ] && [ -d "$HOME10/.local/share/opencode/tmp" ]
+check "spotlight happy path: worktree and tmp directories ensured" $?
+printf '%s\n%s\n' "$HOME10/.local/share/opencode/worktree" "$HOME10/.local/share/opencode/tmp" > "$work/args10.expected"
+cmp -s "$ARGS10" "$work/args10.expected"
+check "spotlight happy path: helper invoked with exact worktree and tmp paths" $?
+grep -Fq "Spotlight privacy: added: $HOME10/.local/share/opencode/worktree" "$work/out10a"
+check "spotlight happy path: worktree addition logged" $?
+grep -Fq "Spotlight privacy: added: $HOME10/.local/share/opencode/tmp" "$work/out10a"
+check "spotlight happy path: tmp addition logged" $?
+grep -q "WARN" "$work/out10a"; [ $? -ne 0 ]
+check "spotlight happy path: first run logs no WARN" $?
+
+rc=$(ARGS10="$ARGS10" STATE10="$STATE10" OPENCODE_SPOTLIGHT_EXCLUDE="$work/bin/spotlight-stateful" \
+  GUARD_TEST_T="$T10" HOME="$HOME10" PATH="$work/bin:$PATH" bash "$work/guard.sh" > "$work/out10b" 2>&1; echo $?)
+[ "$rc" -eq 0 ]; check "spotlight idempotent: second run exits 0" $?
+grep -q "Spotlight privacy:" "$work/out10b"; [ $? -ne 0 ]
+check "spotlight idempotent: second run produces no Spotlight log spam" $?
+grep -q "WARN" "$work/out10b"; [ $? -ne 0 ]
+check "spotlight idempotent: second run logs no WARN" $?
+
+# --- Scenario 11: Spotlight operational error is visible (exit 1) ----
+# Helper failure logs WARN with details and marks protection incomplete,
+# while the guard still finishes and protects $T/opencode + git metadata.
+T11="$work/T11"
+HOME11="$work/home11"
+mkdir -p "$T11" "$HOME11"
+seed_gitdir "$T11/repo/.git"
+touch "$work/ref11"
+cat > "$work/bin/spotlight-fail1" <<'EOF'
+#!/bin/sh
+echo "spotlight-privacy-exclude: Spotlight did not retain exclusion on readback" >&2
+exit 1
+EOF
+chmod +x "$work/bin/spotlight-fail1"
+
+rc=$(OPENCODE_SPOTLIGHT_EXCLUDE="$work/bin/spotlight-fail1" \
+  GUARD_TEST_T="$T11" HOME="$HOME11" PATH="$work/bin:$PATH" bash "$work/guard.sh" > "$work/out11" 2>&1; echo $?)
+[ "$rc" -eq 0 ]; check "spotlight error: guard still completes (exit 0)" $?
+grep -Fq "WARN Spotlight privacy: spotlight-privacy-exclude: Spotlight did not retain exclusion on readback" "$work/out11"
+check "spotlight error: WARN includes helper failure detail" $?
+grep -Fq "WARN Spotlight Search Privacy exclusion failed (exit 1)" "$work/out11"
+check "spotlight error: WARN reports exit status 1" $?
+grep -Fq "protection is incomplete" "$work/out11"
+check "spotlight error: reports protection is incomplete" $?
+[ -L "$T11/opencode" ]; check 'spotlight error: $T/opencode symlink still maintained' $?
+[ -n "$(find "$T11/repo/.git/HEAD" -anewer "$work/ref11" 2>/dev/null)" ]
+check "spotlight error: git metadata refresh still ran" $?
+
+# --- Scenario 12: unsupported native API is visible (exit 3) ---------
+T12="$work/T12"
+HOME12="$work/home12"
+mkdir -p "$T12" "$HOME12"
+cat > "$work/bin/spotlight-unsupported" <<'EOF'
+#!/bin/sh
+echo "spotlight-privacy-exclude: unsupported: required CoreFoundation/CoreServices Spotlight symbol unavailable" >&2
+exit 3
+EOF
+chmod +x "$work/bin/spotlight-unsupported"
+
+rc=$(OPENCODE_SPOTLIGHT_EXCLUDE="$work/bin/spotlight-unsupported" \
+  GUARD_TEST_T="$T12" HOME="$HOME12" PATH="$work/bin:$PATH" bash "$work/guard.sh" > "$work/out12" 2>&1; echo $?)
+[ "$rc" -eq 0 ]; check "spotlight unsupported: guard still completes (exit 0)" $?
+grep -Fq "WARN Spotlight privacy: spotlight-privacy-exclude: unsupported:" "$work/out12"
+check "spotlight unsupported: WARN names unsupported state" $?
+grep -Fq "WARN Spotlight Search Privacy exclusion failed (exit 3)" "$work/out12"
+check "spotlight unsupported: WARN reports exit status 3" $?
+grep -Fq "protection is incomplete" "$work/out12"
+check "spotlight unsupported: reports protection is incomplete" $?
 
 
 if [ "$failures" -gt 0 ]; then

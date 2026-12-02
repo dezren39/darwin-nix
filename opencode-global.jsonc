@@ -10,7 +10,7 @@
   // opencode-config-link` would make this file the live one. The routing
   // below (the default model and agent, every route and pool, the hidden
   // routes, subagent_depth and tuning) is copied from the live file, comments
-  // and all; it was last copied on 2026-11-24. Check that it still matches:
+  // and all; it was last copied on 2026-12-02. Check that it still matches:
   //   node .agents/skills/delegate/scripts/pools.mjs --diff opencode-global.jsonc
   //
   // The live file's own header, kept verbatim:
@@ -89,7 +89,7 @@
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "terra": {
@@ -98,7 +98,7 @@
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "sol": {
@@ -107,7 +107,7 @@
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "haiku": {
@@ -116,7 +116,7 @@
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "sonnet": {
@@ -125,7 +125,7 @@
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "opus": {
@@ -158,7 +158,7 @@
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
 
@@ -178,7 +178,7 @@
         "selection": "ordered",
         "autonomy": "agent",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "speed": {
@@ -190,7 +190,7 @@
         "selection": "ordered",
         "autonomy": "agent",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "scout": {
@@ -202,7 +202,7 @@
         "selection": "ordered",
         "autonomy": "agent",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "workhorse": {
@@ -214,7 +214,7 @@
         "selection": "ordered",
         "autonomy": "agent",
         "health": {
-          "firstTokenTimeoutMs": 62000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "specialist": {
@@ -226,7 +226,7 @@
         "selection": "ordered",
         "autonomy": "agent",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       },
       "summit": {
@@ -250,7 +250,7 @@
         "selection": "ordered",
         "autonomy": "agent",
         "health": {
-          "firstTokenTimeoutMs": 60000
+          "firstTokenTimeoutMs": 900000
         }
       }
     },

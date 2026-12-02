@@ -33,7 +33,6 @@ macOS `dirhelper` deletes files in the per-user temp dir that were not accessed 
 
 | Title                                     | Horizon | Status      | Intent                                                                                                                                                         | Links         |
 | ----------------------------------------- | ------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Uncommitted work in old worktrees         | Now     | proposed    | Staged deletions in two clones are backed up. Check the rest.                                                                                                  | #376          |
 | Free disk space keeps dropping            | Next    | proposed    | Investigate between cleans.                                                                                                                                    | #373          |
 
 ## OpenCode and OpenChamber integration

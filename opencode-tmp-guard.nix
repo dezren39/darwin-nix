@@ -44,6 +44,18 @@
 # logs a WARN naming the repo and counts toward incomplete protection --
 # an unverifiable repo is skipped, never silently read as unchanged.
 #
+# The guard also keeps OpenCode's agent trees (`~/.local/share/opencode/worktree`
+# and `~/.local/share/opencode/tmp`) in macOS Spotlight's Search Privacy
+# exclusion list via `spotlight-privacy-exclude.py` (CoreServices
+# `_MDCopyExclusionList` / `_MDSetExclusion`). `.metadata_never_index` inside
+# subdirectories does not stop `mds` on modern macOS (verified on macOS 27.0.1);
+# although `~/.local` is dot-prefixed, explicit Search Privacy entries provide
+# defense in depth independent of dot-prefix behavior, work non-root, preserve
+# unrelated entries, and are re-asserted after temp-sweep protection on every
+# login and 6-hour tick (in addition to `just switch` activation in
+# configuration.nix). Unsupported symbols or API/readback errors are logged
+# visibly with WARN and reported as incomplete protection.
+#
 # clean.sh is unaffected: touch -a changes access time (and ctime) only, and
 # every age test in clean.sh reads modification time (-mtime, -mmin, date -r,
 # stat %y/%Y); git-maintain-repos and git-discover-repos use no timestamps.
@@ -51,12 +63,16 @@
 let
   user = config.system.primaryUser;
   home = config.users.users.${user}.home;
+  spotlightExclude = pkgs.writeShellScript "spotlight-privacy-exclude" ''
+    exec ${pkgs.python3}/bin/python3 -I ${./spotlight-privacy-exclude.py} "$@"
+  '';
   guard = pkgs.writeShellScript "opencode-tmp-guard" ''
     set -u
     log() { echo "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
     T=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR) || exit 1
     T=''${T%/}
-    D="$HOME/.local/share/opencode/tmp/opencode"
+    OC_DIR="$HOME/.local/share/opencode"
+    D="$OC_DIR/tmp/opencode"
     L="$T/opencode"
     /bin/mkdir -p "$D"
 
@@ -144,6 +160,31 @@ let
     [ "$meta_failed" -eq 0 ] || log "WARN .git metadata refresh failed for $meta_failed repo(s) under $T; protection is incomplete"
     [ "$working_failed" -eq 0 ] || log "WARN working-files refresh failed for $working_failed repo(s) under $T; protection is incomplete"
     [ "$probe_failed" -eq 0 ] || log "WARN working-file freshness probe failed for $probe_failed repo(s) under $T; protection is incomplete"
+
+    # Run Spotlight Search Privacy reconciliation after temp-sweep protection
+    # so a slow mds IPC timeout can never delay $T/opencode or atime refresh.
+    # Unrelated Search Privacy entries are preserved; unsupported native
+    # symbols or API/readback failures log WARN and mark protection incomplete.
+    /bin/mkdir -p "$OC_DIR/worktree"
+    spotlight_cmd="''${OPENCODE_SPOTLIGHT_EXCLUDE:-${spotlightExclude}}"
+    spotlight_out=$("$spotlight_cmd" "$OC_DIR/worktree" "$OC_DIR/tmp" 2>&1)
+    spotlight_rc=$?
+    if [ "$spotlight_rc" -eq 0 ]; then
+      while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        log "Spotlight privacy: $line"
+      done <<EOF
+    $spotlight_out
+    EOF
+    else
+      while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        log "WARN Spotlight privacy: $line"
+      done <<EOF
+    $spotlight_out
+    EOF
+      log "WARN Spotlight Search Privacy exclusion failed (exit $spotlight_rc) for $OC_DIR/worktree and $OC_DIR/tmp; protection is incomplete"
+    fi
   '';
 in
 {

@@ -70,6 +70,7 @@ simple-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-n
 simple-rebuild-token-race.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 spotlight-exclude-artifacts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+spotlight-privacy-exclude.test.py	interpreter-named	suite is run through python
 symlink-scripts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 symlinker.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 system-activation-helper.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

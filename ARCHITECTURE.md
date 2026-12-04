@@ -227,9 +227,11 @@ see `gitSettings.nix` and
   global command symlinks safely.
 - **`mcpx.config.nix`** — every MCP server and its mcpx pooling, written to
   `~/.config/mcpx/config.json` by `homeUser.nix`. `azure` and `kubernetes` are
-  read-only by the servers' own settings; `readOnlyTools` declares the
-  unannotated read-only tools (nixos, deepwiki, markitdown) that the default
-  `policy.write=ask` would otherwise hold for 45 s and refuse in a script.
+  read-only by the servers' own settings. mcpx asks no questions:
+  `policy.write = "allow"` and every server's `writePolicy = "allow"` (the
+  user's call, 2026-12-04; `docs/mcp.md`), with destructive github/datadog
+  tools removed by `excludeTools` instead. Flake check
+  `mcpx-config-write-policy` guards both.
   The daemon's PATH (`services.mcpx.environment.PATH` in `configuration.nix`)
   ends with the directories a login shell searches, so scripts it runs find
   `gh`, `az`, `kubectl` and `nix`; `just mcpx-exec-env` shows what they see.

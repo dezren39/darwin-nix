@@ -42,15 +42,29 @@
 # hidden by mcpx instead (datadog.excludeTools below), which needs no new
 # sign-in. omit_tools takes exact names, not patterns. All tools:
 # https://docs.datadoghq.com/mcp_server/tools
-#
-# elicit.confirmDestructive stays off (mcpx's default), but policy.write
-# separately defaults to ask: an unannotated possible write is refused after
-# elicit.askTimeout when nobody answers. It does NOT proceed after the wait
-# (measured 2026-11-24). The per-server settings below declare verified
-# read-only tools or explicitly allow a read-only server; dangerous tools
-# remain hidden for every caller (dezren39/darwin-nix#664).
 # Changing the URL is a new identity to mcp-remote and needs `just mcp-login
 # datadog` again.
+#
+# No confirmations from mcpx: Drewry, 2026-12-04T20:03:48Z, "there shouldn't
+# be any confirmations needed from mcpx. you are authorized to do whatever you
+# need to". Under mcpx's default policy.write=ask, every tool not annotated
+# readOnlyHint (most browser tools, azmcp, nixos...) needed a confirmation,
+# and a caller nobody answers -- every script, every unattended agent -- was
+# refused after elicit.askTimeout (45 s); it does NOT proceed after the wait
+# (measured 2026-11-24). So:
+# - policy.write = "allow" daemon-wide, and elicit.confirmDestructive = false
+#   (also mcpx's default, pinned so a default change cannot bring a question
+#   back; it is a floor that asks even under allow). Both are read only at
+#   daemon startup: they take effect on the next restart of org.nixos.mcpx.
+# - Every server also gets mcpx.writePolicy = "allow" (mcpServers below).
+#   That per-server value is picked up by a running daemon on reload
+#   (daemon.watchConfig, or `mcpx reload`), so a switch applies it without
+#   a restart, and it holds even for a daemon started before this change.
+# What stays refused is removal, not a question: the github and datadog
+# excludeTools below hide destructive or production-changing tools for
+# every caller (dezren39/darwin-nix#664), and azure and kubernetes refuse
+# writes in the server itself. flake check mcpx-config-write-policy fails
+# if any of this regresses.
 { lib }:
 let
   bin = name: "/run/current-system/sw/bin/${name}";
@@ -254,19 +268,16 @@ let
     # A browser holds page state; two agents sharing one corrupt each other.
     # One per agent session instead.
     #
-    # writePolicy: every browser tool but a few reads lacks readOnlyHint, so
-    # under the default policy.write=ask navigating a page needs a
-    # confirmation, and a caller with no one to answer (an agent, a script)
-    # is refused after elicit.askTimeout. The two isolated headless browsers
-    # start from an empty profile with no sign-ins. They still have local
-    # filesystem and network access (including loopback/LAN services), so
-    # this is not a sandbox: allow writes to support UI testing, not because
-    # isolated profiles eliminate risk. The live browsers carry the user's
-    # signed-in sessions and keep asking.
+    # Every browser tool but a few reads lacks readOnlyHint. All of them run
+    # with writePolicy allow (header): the isolated headless ones start from
+    # an empty profile but still reach the local filesystem and network
+    # (including loopback/LAN), and the live ones (chrome-live, helium-live,
+    # safari) drive the user's signed-in sessions. Agents act in those
+    # sessions without a confirmation by the user's choice (2026-12-04),
+    # not because any of these is a sandbox.
     chrome-devtools = {
       sharing = "exclusive";
       scope = "session";
-      writePolicy = "allow";
     };
     chrome-live = {
       sharing = "exclusive";
@@ -283,21 +294,21 @@ let
     playwright = {
       sharing = "exclusive";
       scope = "session";
-      writePolicy = "allow";
     };
     # uvx resolves and downloads the proxy on first start, which can outlast
     # the default 60s start timeout.
     aws.startTimeout = "180s";
     # Read-only tools whose servers publish no annotations. Under the
-    # default policy.write=ask an unannotated tool counts as a possible
+    # old policy.write=ask an unannotated tool counted as a possible
     # write, so a caller nobody answers -- every script, every unattended
     # agent -- waited 45s (elicit.askTimeout) and was refused. Measured
     # 2026-11-24 from mcpx_exec: nixos.nix, nixos.nix_versions,
     # deepwiki.read_wiki_structure and markitdown.convert_to_markdown were
     # refused; fff, codedb, codebase_memory, context7, terraform,
-    # aws_knowledge and atlassian calls went through. readOnlyTools is the
-    # operator's declaration (mcpx #6116): exact names only, so a tool these
-    # servers add later keeps the default until it is listed here.
+    # aws_knowledge and atlassian calls went through. With writePolicy allow
+    # everywhere these no longer gate anything; they stay as the operator's
+    # declaration (mcpx #6116) that these tools only read, which still holds
+    # if the policy is ever tightened again.
     nixos.readOnlyTools = [
       "nix"
       "nix_versions"
@@ -309,10 +320,9 @@ let
     ];
     # Reads a URL or file and returns it as Markdown; it writes nothing.
     markitdown.readOnlyTools = [ "convert_to_markdown" ];
-    # azmcp's tools carry no annotations at all, so every call would ask.
-    # The server's own --read-only (servers.azure above) is what refuses
-    # writes; allow only skips mcpx's question.
-    azure.writePolicy = "allow";
+    # azmcp's tools carry no annotations at all, so under ask every call
+    # would ask. The server's own --read-only (servers.azure above) is what
+    # refuses writes; writePolicy allow (header) only skips mcpx's question.
     # Not pooling, but the same per-server mcpx block. Hidden from listings
     # and refused if called by name. create_repository can make a public
     # repository (private: false), or one in the personal account when
@@ -368,7 +378,20 @@ in
   # this file, no daemon spawned, commands still reach a running one.
   daemon.autostart = false;
 
+  # No confirmations (header): read at daemon startup.
+  policy.write = "allow";
+  elicit.confirmDestructive = false;
+
+  # writePolicy allow on every server, including one added later, so a
+  # running daemon stops asking on reload without waiting for a restart.
   mcpServers = lib.mapAttrs (
-    name: server: server // lib.optionalAttrs (pooling ? ${name}) { mcpx = pooling.${name}; }
+    name: server:
+    server
+    // {
+      mcpx = {
+        writePolicy = "allow";
+      }
+      // (pooling.${name} or { });
+    }
   ) servers;
 }

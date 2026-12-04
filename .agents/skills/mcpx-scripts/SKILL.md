@@ -46,11 +46,13 @@ Three traps, all found the hard way:
   directories a login shell searches; it takes effect at the next `just switch`. `just mcpx-exec-env`
   prints what a daemon-run script sees today. The `sh` helper below works either way.
 - **A call that waits 45 seconds and then fails with "may be destructive and was not confirmed" was
-  refused, not slow.** Under the default `policy.write=ask`, a tool whose server does not mark it
-  read-only counts as a possible write, and nobody answers the question for a script. If the tool
-  only reads, add it to that server's `readOnlyTools` in `mcpx.config.nix` (done for nixos, deepwiki
-  and markitdown; measured: `nixos.nix` went from a 45 s refusal to 5.7 s). If the server itself
-  refuses writes (azure's `--read-only`), `writePolicy = "allow"` on it is the alternative.
+  refused, not slow.** Under mcpx's default `policy.write=ask`, a tool whose server does not mark it
+  read-only counts as a possible write, and nobody answers the question for a script. This Mac's
+  `mcpx.config.nix` sets `policy.write = "allow"` and `writePolicy = "allow"` on every server (the
+  user's call, 2026-12-04), so seeing this here means the daemon is on an older config: `mcpx
+  settings get policy.write` and the server's `writePolicy` in `~/.config/mcpx/config.json` say
+  which; `mcpx reload` applies the per-server value. Elsewhere, declare a tool that only reads in
+  `readOnlyTools`, or set the server's `writePolicy`.
 
 ## Steps
 
@@ -138,7 +140,8 @@ threw with its exit code, and a missing program threw "entity not found".
    command is an absolute `/run/current-system/sw/bin/...` path, with `env.PATH` when the server runs
    other programs (azure runs `az`; kubernetes' kubeconfig runs `kubelogin`); the package in
    `systemPackages.nix` (a prebuilt release pinned like `pkgs/azure-mcp`, or an npm-only server in
-   `pkgs/npm-mcp-servers`); `readOnlyTools` or `writePolicy` as the third trap says; a row in
+   `pkgs/npm-mcp-servers`); `excludeTools` for any tool too dangerous to run unasked (every server
+   gets `writePolicy = "allow"` automatically, so hiding is the only guard); a row in
    `docs/mcp.md`; then `just build-no-commit`. Ask the user to run `just switch`, which needs sudo.
    Remote OAuth servers go through `mcp-remote` and `just mcp-login <name>`. A secret: the user runs
    `mcpx secrets set <NAME>`, or you ask with `openchamber_secret`; never in chat, a tool argument, a

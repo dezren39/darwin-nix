@@ -41,16 +41,25 @@ date in its heading; re-run its checks before relying on them.
     `datadog` hides `delete_*`, `execute_code`, `execute_datadog_workflow` and the
     tools that change live monitors, dashboards and workflows (`excludeTools`,
     dezren39/darwin-nix#664). Issue and PR tools stay.
-  - Under the default `policy.write=ask`, a tool its server does not mark
-    read-only counts as a possible write, and a caller nobody answers (a script,
-    an unattended agent) waits `elicit.askTimeout` (45 s) and is refused with
-    "may be destructive and was not confirmed". Measured 2026-11-24 from
-    `mcpx_exec`: nixos, deepwiki and markitdown calls were refused; fff, codedb,
-    codebase-memory, context7, terraform, aws-knowledge and atlassian calls went
-    through. Their read-only tools are now declared in `readOnlyTools` (exact
-    names), and `nixos.nix` answers in seconds. `azure` has no annotations at all
-    and refuses writes itself (`--read-only`), so it gets `writePolicy = "allow"`
-    instead.
+  - **No confirmations from mcpx** (Drewry, 2026-12-04T20:03:48Z: "there
+    shouldn't be any confirmations needed from mcpx. you are authorized to do
+    whatever you need to"). `policy.write = "allow"` and
+    `elicit.confirmDestructive = false` daemon-wide, and every server gets
+    `mcpx.writePolicy = "allow"`. The reason: under mcpx's default
+    `policy.write=ask`, a tool its server does not mark read-only counts as a
+    possible write, and a caller nobody answers (a script, an unattended agent)
+    waits `elicit.askTimeout` (45 s) and is refused with "may be destructive and
+    was not confirmed" (measured 2026-11-24: nixos, deepwiki and markitdown
+    calls; every browser navigation). This includes the live browsers
+    (`chrome-live`, `helium-live`, `safari`), which act in the user's signed-in
+    sessions. The daemon-wide keys are read only at daemon startup; the
+    per-server ones apply on reload, so a switch stops the questions without a
+    restart. What stays refused is removal, not a question: the `excludeTools`
+    above, azure's `--read-only` and kubernetes' read-only config. The
+    `readOnlyTools` declarations (nixos, deepwiki, markitdown) no longer gate
+    anything but stay true. `nix build .#checks.aarch64-darwin.mcpx-config-write-policy`
+    fails if the rendered config has a server that is not allowed, either
+    daemon-wide key regresses, or a github/datadog exclusion is dropped.
 - **Only the launchd agent starts a daemon** (`daemon.autostart = false`). See
   `services.md`.
 - **Smoke test.** `just mcpx-check` lists every server's state and calls one tool
@@ -189,12 +198,14 @@ Kubernetes Secret refusal against a fake API without cloud credentials or VPN:
 | azure      | Azure resources and services (Microsoft's server)       | stdio `azmcp server start --read-only` (3.0.0)               | Azure CLI login only                               | `az login` present (Drewry.Pope@Vertexinc.Com) | 67    | One tool per Azure service, unannotated; the server refuses writes itself (`--read-only`). Reads whatever the signed-in account may read; Key Vault secret reads ask first (the server's own elicitation) |
 | kubernetes | Kubernetes API for the AKS clusters in `~/.kube/config` | stdio `kubernetes-mcp-server --config …/config.toml` (0.1.3) | kubelogin (`--login azurecli`) per kubeconfig user | Same `az login`; the clusters need the VPN     | 17    | Read-only toolsets (config, core, helm) and Secrets refused by the server's config; it can still read logs and every other object the account may read, in production too                                 |
 
-`elicit.confirmDestructive` stays off, but that does **not** disable mcpx's
-separate default `policy.write=ask`: a possible write with nobody to answer is
-refused after the deadline, not run. The old claim here that it proceeds after
-waiting was wrong for the installed daemon. Destructive GitHub/Datadog tools
-are also hidden (above); the 2026-10-20 inventory is historical, not a current
-allowlist. Re-discover the tool surface before using it.
+mcpx asks no questions (`policy.write = "allow"`, every server's `writePolicy =
+"allow"`, `elicit.confirmDestructive = false`; see above, 2026-12-04). Before
+that, the default `policy.write=ask` refused a possible write with nobody to
+answer after the deadline rather than running it; the old claim here that it
+proceeds after waiting was wrong for the installed daemon. Destructive
+GitHub/Datadog tools are hidden (above); the 2026-10-20 inventory is
+historical, not a current allowlist. Re-discover the tool surface before using
+it.
 
 ## Other MCP clients: mcpx only (2026-10-22)
 

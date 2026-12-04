@@ -1859,6 +1859,45 @@ rec {
               bash ./chromium-family-cdp.test.sh
               touch $out
             '';
+        # Guard for "no confirmations from mcpx" (Drewry, 2026-12-04):
+        # renders mcpx.config.nix exactly as homeUser.nix and
+        # configuration.nix do and fails if the daemon-wide policy.write
+        # or elicit.confirmDestructive could ask, or if any server's
+        # mcpx.writePolicy is not allow. The per-server value is what a
+        # switch applies without restarting the daemon (policy.write is
+        # read only at startup). Also fails if the github/datadog tool
+        # removals shrink, so allowing writes never re-exposes them.
+        mcpx-config-write-policy =
+          pkgs.runCommandLocal "mcpx-config-write-policy-check"
+            {
+              configFile = pkgs.writeText "mcpx-config.json" (
+                builtins.toJSON (import ./mcpx.config.nix { inherit (pkgs) lib; })
+              );
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              fail() { echo "mcpx-config-write-policy: $*" >&2; jq . "$configFile" >&2; exit 1; }
+              servers=$(jq '.mcpServers | length' "$configFile")
+              # Positive control: an empty server list would pass every
+              # "all servers" assertion below vacuously.
+              [ "$servers" -ge 20 ] || fail "only $servers servers rendered; expected the full list"
+              jq -e '.policy.write == "allow"' "$configFile" > /dev/null \
+                || fail "policy.write is $(jq -c '.policy.write' "$configFile"), want \"allow\""
+              jq -e '.elicit.confirmDestructive == false' "$configFile" > /dev/null \
+                || fail "elicit.confirmDestructive is $(jq -c '.elicit.confirmDestructive' "$configFile"), want false"
+              asking=$(jq -r '.mcpServers | to_entries[] | select(.value.mcpx.writePolicy != "allow") | .key' "$configFile")
+              [ -z "$asking" ] || fail "servers without mcpx.writePolicy = \"allow\": $(echo $asking)"
+              for tool in create_repository fork_repository delete_repository push_files create_or_update_file delete_file merge_pull_request; do
+                jq -e --arg t "$tool" '.mcpServers.github.mcpx.excludeTools | index($t)' "$configFile" > /dev/null \
+                  || fail "github.excludeTools lost $tool"
+              done
+              for tool in 'delete_*' execute_code execute_datadog_workflow update_datadog_monitor upsert_datadog_dashboard update_datadog_workflow publish_datadog_workflow unpublish_datadog_workflow cancel_datadog_workflow_instance; do
+                jq -e --arg t "$tool" '.mcpServers.datadog.mcpx.excludeTools | index($t)' "$configFile" > /dev/null \
+                  || fail "datadog.excludeTools lost $tool"
+              done
+              echo "mcpx-config-write-policy: $servers servers, all writePolicy allow; policy.write allow; exclusions intact"
+              touch $out
+            '';
         # Exercise the home-manager activation wrapper around
         # browser-remote-debug.py: partial failures are recorded in
         # service-events without blocking activation; unrecorded failures

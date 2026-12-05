@@ -652,7 +652,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
         fi
 
         if $DRY_RUN; then
-          if [[ -e "$backup" ]]; then
+          if [[ -e "$backup" || -L "$backup" ]]; then
             ulog "  mv $backup $original"
             undo_restored_orig+=("$original")
             undo_restored_bak+=("$backup")
@@ -666,7 +666,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
           continue
         fi
 
-        if [[ -e "$backup" ]]; then
+        if [[ -e "$backup" || -L "$backup" ]]; then
           if [[ -e "$original" || -L "$original" ]]; then
             if $FORCE; then
               # Force mode: remove the thing at original path, then restore

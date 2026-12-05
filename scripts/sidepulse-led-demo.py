@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -223,6 +224,20 @@ def speed_up_purple(program: str, period_seconds: float) -> str:
     return program.replace("off 60s none\noff 60s none", f"off {gap:g}s none")
 
 
+def recolour_native(program: str, old_color: str, new_color: str) -> str:
+    """Rewrite a native program's embedded hex colour (#2390).
+
+    Arrival natives embed their signal's colour literally, so a --recolour
+    override has to rewrite the embedded hex as well as the registry, or
+    arrivals keep announcing the old hue. Case-insensitive: the registry
+    and the embedded literals need not agree on hex casing.
+    """
+
+    if not old_color:
+        return program
+    return re.sub(re.escape(old_color), new_color, program, flags=re.IGNORECASE)
+
+
 def run_layout(
     target: Path,
     layout: str,
@@ -235,11 +250,10 @@ def run_layout(
 ) -> tuple[str, ...]:
     print(f"\n=== {layout}{' (breathing)' if breathe else ''}"
           f"{f'  tempo x{tempo:g}' if tempo != 1.0 else ''}  —  {blurb}")
+    # The busy heartbeat is the busy arrival native, so a --recolour of
+    # busy reaches it too (#2390) instead of a separate literal copy.
     native = {
-        SIGNAL_BUSY: speed_up_purple(
-            "off 60s none\noff 60s none\n#8800FF 1.6s pulse\nrepeat",
-            purple_period,
-        )
+        SIGNAL_BUSY: speed_up_purple(ARRIVAL_NATIVES[SIGNAL_BUSY], purple_period)
     }
     timing = MultiSignalTiming(tempo=tempo)
     push = timing.for_mode(layout).push_ms / 1000.0
@@ -405,11 +419,18 @@ def main() -> int:
         if key not in SIGNALS or not value.startswith("#") or len(value) != 7:
             raise SystemExit(f"bad --recolour: {pair!r} (want signal=#RRGGBB)")
         # Both the registry and the colour index, since layouts read either.
+        previous_color = SIGNAL_COLORS.get(key, "")
         SIGNALS[key] = replace(SIGNALS[key], color=value)
         SIGNAL_COLORS[key] = value
-        ARRIVAL_NATIVES[key] = ARRIVAL_NATIVES.get(key, "").replace(
-            SIGNAL_LABELS.get(key, ""), SIGNAL_LABELS.get(key, "")
-        )
+        # The arrival natives embed the old hex literally; rewrite it so
+        # arrivals (and the busy heartbeat, which reuses the busy native)
+        # announce the effective colour (#2390). Repeated overrides chain:
+        # each pass replaces the currently effective colour, so the last
+        # supplied colour wins everywhere.
+        if key in ARRIVAL_NATIVES:
+            ARRIVAL_NATIVES[key] = recolour_native(
+                ARRIVAL_NATIVES[key], previous_color, value
+            )
         print(f"recoloured {key} -> {value}")
 
     gain = (1.0, 1.0)

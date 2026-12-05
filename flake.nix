@@ -335,16 +335,20 @@ rec {
         # The 2026-12-05 flake-packages-build run measured these actual FOD
         # hashes for the locked OpenCode and OpenChamber revisions; scope the
         # corrections to Linux so the forks' other platform hashes still apply.
-        opencode-unwrapped = inputs.openchamber.inputs.opencode.packages.${system}.opencode.override (
-          pkgs.lib.optionalAttrs
-            (
-              system == "x86_64-linux"
-              && inputs.openchamber.inputs.opencode.rev == "dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34"
-            )
-            {
-              nodeModulesHash = "sha256-UYYhFypeHBRK0VgSm7/jGQQEMQ85CsyO6Kc84DmExwc=";
-            }
-        );
+        opencode-unwrapped =
+          let
+            upstreamOpencode = inputs.openchamber.inputs.opencode;
+            opencodePackage = upstreamOpencode.packages.${system}.opencode;
+            linuxHashCorrection =
+              pkgs.lib.optionalAttrs
+                (system == "x86_64-linux" && upstreamOpencode.rev == "dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34")
+                {
+                  node_modules = upstreamOpencode.packages.${system}.node_modules_updater.override {
+                    hash = "sha256-UYYhFypeHBRK0VgSm7/jGQQEMQ85CsyO6Kc84DmExwc=";
+                  };
+                };
+          in
+          opencodePackage.override linuxHashCorrection;
         # Two things the fork cannot know, set by an outer shell wrapper (only a
         # shell wrapper can expand $HOME at exec time; the fork wraps with
         # makeBinaryWrapper, whose C wrapper rejects --run):

@@ -10,6 +10,7 @@ Run: python3 scripts/sidepulse-led-demo.test.py  (exit 0 = all passed)
 """
 
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import os
@@ -122,6 +123,136 @@ def mocked_run(fake):
         yield fake
     finally:
         subprocess.run = original
+
+
+# --- --recolour propagation (#2390) -------------------------------------
+#
+# Arrival natives embed their signal's hex literally, and run_layout built
+# the busy heartbeat from a literal default, so --recolour changed the
+# registry while arrivals and the heartbeat kept the old colours. These
+# tests drive the real main() recolour loop (stopped at device_path, the
+# same early exit the issue's probe used) and the real run_layout() with a
+# capturing compose_program, asserting rendered program colours.
+
+DEFAULT_COLORS = {
+    demo.SIGNAL_ERROR: "#FF0010",
+    demo.SIGNAL_ASK: "#FF3A00",
+    demo.SIGNAL_DONE: "#00FF66",
+    demo.SIGNAL_BUSY: "#8800FF",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeSignal:
+    color: str
+    tier: str = "demand"
+
+
+@contextlib.contextmanager
+def fresh_registry():
+    """Populate the stub registry with the real defaults; restore after."""
+    saved_signals = dict(demo.SIGNALS)
+    saved_colors = dict(demo.SIGNAL_COLORS)
+    saved_natives = dict(demo.ARRIVAL_NATIVES)
+    try:
+        for key, color in DEFAULT_COLORS.items():
+            demo.SIGNALS[key] = FakeSignal(color=color)
+            demo.SIGNAL_COLORS[key] = color
+        demo.ARRIVAL_NATIVES.clear()
+        demo.ARRIVAL_NATIVES.update(saved_natives)
+        yield
+    finally:
+        demo.SIGNALS.clear()
+        demo.SIGNALS.update(saved_signals)
+        demo.SIGNAL_COLORS.clear()
+        demo.SIGNAL_COLORS.update(saved_colors)
+        demo.ARRIVAL_NATIVES.clear()
+        demo.ARRIVAL_NATIVES.update(saved_natives)
+
+
+def run_main_recolour(*pairs):
+    """Run main() with --recolour pairs, stopping at device_path."""
+    argv = ["sidepulse-led-demo.py", "--device", "/unused"]
+    for pair in pairs:
+        argv += ["--recolour", pair]
+    old_argv, sys.argv = sys.argv, argv
+    try:
+        with mock.patch.object(
+            demo, "device_path", side_effect=SystemExit("stop after recolour")
+        ), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                demo.main()
+            except SystemExit:
+                pass
+    finally:
+        sys.argv = old_argv
+
+
+def test_recolour_updates_arrival_natives():
+    with fresh_registry():
+        run_main_recolour("ask=#FFA000", "error=#123456", "done=#ABCDEF")
+        for key, new in (("ask", "#FFA000"), ("error", "#123456"), ("done", "#ABCDEF")):
+            native = demo.ARRIVAL_NATIVES[key]
+            check(f"recolour {key}: arrival uses new colour", new in native, native)
+            check(
+                f"recolour {key}: arrival drops old colour",
+                DEFAULT_COLORS[key] not in native,
+                native,
+            )
+            check(
+                f"recolour {key}: registry updated",
+                demo.SIGNAL_COLORS[key] == new and demo.SIGNALS[key].color == new,
+            )
+        check(
+            "recolour: unaffected busy native unchanged",
+            demo.ARRIVAL_NATIVES["busy"] == "off 60s none\noff 60s none\n#8800FF 1.6s pulse\nrepeat",
+            demo.ARRIVAL_NATIVES["busy"],
+        )
+
+
+def test_recolour_repeated_override_last_wins():
+    with fresh_registry():
+        run_main_recolour("ask=#111111", "ask=#FFA000")
+        native = demo.ARRIVAL_NATIVES["ask"]
+        check("recolour repeated: last colour in arrival", "#FFA000" in native, native)
+        check("recolour repeated: first colour gone", "#111111" not in native, native)
+        check("recolour repeated: original gone", "#FF3A00" not in native, native)
+        check(
+            "recolour repeated: registry holds last",
+            demo.SIGNAL_COLORS["ask"] == "#FFA000",
+        )
+
+
+def test_recolour_reaches_busy_heartbeat():
+    with fresh_registry():
+        run_main_recolour("busy=#123456")
+        captured = {}
+
+        class FakeTiming:
+            def __init__(self, tempo=1.0):
+                pass
+
+            def for_mode(self, _mode):
+                return types.SimpleNamespace(push_ms=1000)
+
+        def fake_compose(signals, mode=None, breathe=None, timing=None,
+                         native_programs=None, phase=None):
+            captured.update(native_programs or {})
+            return types.SimpleNamespace(
+                signals=signals, byte_length=0, line_count=0, program="off"
+            )
+
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(demo, "MultiSignalTiming", FakeTiming), \
+             mock.patch.object(demo, "compose_program", fake_compose), \
+             contextlib.redirect_stdout(io.StringIO()):
+            demo.run_layout(
+                Path(d), "round-robin", "blurb", 2.0, False,
+                script=((0.0, (demo.SIGNAL_BUSY,)),),
+            )
+        heartbeat = captured.get(demo.SIGNAL_BUSY, "")
+        check("recolour busy: heartbeat uses new colour", "#123456" in heartbeat, heartbeat)
+        check("recolour busy: heartbeat drops default", "#8800FF" not in heartbeat, heartbeat)
 
 
 def test_stop_failure_is_surfaced():
@@ -402,6 +533,9 @@ test_sigterm_and_sighup_restore_once_and_exit_conventionally()
 test_restore_retries_after_failed_bootstrap()
 test_restore_reports_every_failed_attempt()
 test_normal_palette_completion_restores_once()
+test_recolour_updates_arrival_natives()
+test_recolour_repeated_override_last_wins()
+test_recolour_reaches_busy_heartbeat()
 
 if FAILURES:
     print(f"\n{len(FAILURES)} check(s) failed")

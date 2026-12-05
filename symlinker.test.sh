@@ -118,6 +118,12 @@ check() { # check <description> <command...>
 # without a `bash` prefix. Pin it so a future mode drop fails here instead
 # of shipping silently (this suite itself cannot see the drop — it drives
 # the script via `bash "$SCRIPT"`).
+#   #2389 — undo's BACKUP existence checks used [[ -e "$backup" ]], which
+#          follows the link target, so a backup that is itself a dangling
+#          symlink (preserved by --force from a dangling destination) was
+#          reported "Backup gone" and never restored. The checks now
+#          accept -e or -L, like the forward path already did. Scenario V
+#          pins the dangling-backup round-trip (dry-run + real undo).
 check "mode: symlinker.sh is directly executable (#2338)" test -x "$SCRIPT"
 
 undo_ts_of() { # undo_ts_of <cache-dir> — basename of the single .undo file
@@ -950,6 +956,35 @@ fi
 check "U: error names the log directory" grep -qF "cannot create log directory: $U/cachefile/symlinker" "$U/run.log"
 check "U: output original untouched (no mutation)" grep -qx old "$U/out/item.txt"
 check "U: no symlink created" test ! -L "$U/out/item.txt"
+
+# ─── Scenario V (#2389): undo restores a dangling-symlink backup ──────────
+# --force preserves an existing dangling destination symlink as the backup,
+# but the undo BACKUP checks used [[ -e "$backup" ]], which follows the
+# target and is false for a dangling link — undo removed the replacement,
+# then reported the still-present backup "gone" and left the original path
+# absent. The checks now accept -e or -L, matching the rest of the script.
+V="$TMP_ROOT/v"; mkdir -p "$V/in" "$V/out" "$V/cache"
+printf 'source\n' > "$V/in/item"
+ln -s "$V/missing-target" "$V/out/item"
+XDG_CACHE_HOME="$V/cache" bash "$SCRIPT" --input-dir "$V/in" --output-dir "$V/out" \
+  --force --yes --backup-suffix .saved >"$V/run.log" 2>&1 \
+  || fail "V: force run over a dangling destination exited non-zero"
+check "V: backup is the original dangling symlink" test -L "$V/out/item.saved"
+ts_v="$(undo_ts_of "$V/cache")"
+[[ -n "$ts_v" ]] || fail "V: no undo file written"
+XDG_CACHE_HOME="$V/cache" bash "$SCRIPT" --undo "$ts_v" --dry-run >"$V/dry.log" 2>&1 \
+  || fail "V: undo dry-run of a dangling-symlink backup exited non-zero"
+if grep -q "Backup gone" "$V/dry.log"; then
+  fail "V: undo dry-run reports the dangling backup as gone"
+else
+  echo "ok: V: undo dry-run sees the dangling backup"
+fi
+XDG_CACHE_HOME="$V/cache" bash "$SCRIPT" --undo "$ts_v" >"$V/undo.log" 2>&1 \
+  || fail "V: undo of a dangling-symlink backup exited non-zero"
+check "V: original dangling symlink restored" test -L "$V/out/item"
+[[ "$(readlink "$V/out/item")" == "$V/missing-target" ]] \
+  || fail "V: restored link target differs from the original"
+check "V: backup consumed by the restore" test ! -L "$V/out/item.saved"
 
 if (( failures > 0 )); then
   echo "symlinker tests: $failures failure(s)" >&2

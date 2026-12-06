@@ -95,7 +95,7 @@ jobs:
   nix-build-darwin:
     name: nix build (aarch64-darwin) ${{ matrix.check }}
     needs: list-checks
-    runs-on: macos-15
+    runs-on: macos-26
     # The restart activation check builds the OpenChamber closure on a cold
     # Darwin runner and can exceed the standard one-hour matrix limit.
     timeout-minutes: ${{ matrix.check == 'mcpx-agent-restart' && 120 || 60 }}

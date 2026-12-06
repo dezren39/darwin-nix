@@ -34,6 +34,8 @@ if (request === 'transport-error') { process.stderr.write('fixture transport fai
 const sessionID = 'ses_fixture_' + process.pid;
 console.log(JSON.stringify({type:'step_start',sessionID}));
 if (request === 'load') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'completed',input:{id:'delegate'}}}}));
+if (request === 'load-error') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'error',input:{id:'delegate'},error:'Skill delegate not found'}}}));
+if (request === 'other-error') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'error',input:{id:'helper'},error:'Skill helper not found'}}}));
 if (request === 'skip') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'read',state:{status:'error',input:{path:'nothing'},error:'Permission denied: read'}}}));
 console.log(JSON.stringify({type:'step_finish',sessionID}));
 `,
@@ -112,4 +114,47 @@ test("failed CLI requests are failures, never a successful zero-trial eval", (t)
   assert.equal(result.rows[0].failedTrials, 1);
   assert.deepEqual(result.rows[0].errors, ["fixture transport failed"]);
   assert.deepEqual(result.expectedOf, { hits: 1, total: 1 });
+});
+
+test("errored skill calls are attempted selections, not loads, and fail the eval", (t) => {
+  // Oracle: the fixture events above are hand-authored; an errored skill
+  // call with CLI exit 0 must surface as a failed load (id + diagnostic
+  // preserved), never as loaded/otherSkillsLoaded, and must not pass clean.
+  const { dir, source, run } = fixture(t);
+  writeFileSync(
+    source,
+    JSON.stringify({
+      skill: "delegate",
+      should_load: ["load-error"],
+      should_not_load: [{ request: "other-error" }],
+    }),
+  );
+  const out = join(dir, "result.json");
+  const r = run(source, "--trials", "1", "--out", out);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stdout, /failed skill calls: delegate: Skill delegate not found/);
+  const result = JSON.parse(readFileSync(out, "utf8"));
+  assert.deepEqual(
+    result.rows.map((row) => row.loaded),
+    ["0/1", "0/1"],
+  );
+  assert.deepEqual(
+    result.rows.map((row) => row.attempted),
+    ["1/1", "0/1"],
+  );
+  assert.deepEqual(result.rows[0].failedSkillCalls, [
+    { skill: "delegate", error: "Skill delegate not found" },
+  ]);
+  assert.deepEqual(result.rows[0].otherSkillsLoaded, []);
+  assert.deepEqual(result.rows[1].failedSkillCalls, [
+    { skill: "helper", error: "Skill helper not found" },
+  ]);
+  assert.deepEqual(result.rows[1].otherSkillsLoaded, []);
+  assert.deepEqual(result.rows[1].otherSkillsAttempted, ["helper"]);
+  assert.equal(result.rows[0].flagged, true);
+  assert.equal(result.rows[1].flagged, true);
+  // Grading policy: the positive row scores 0 (no load happened); the
+  // negative row scores 1 (the target was not loaded) -- but the failed
+  // skill calls still flag both rows and fail the run above.
+  assert.deepEqual(result.expectedOf, { hits: 1, total: 2 });
 });

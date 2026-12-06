@@ -154,6 +154,8 @@ function trial(request, label) {
       clearTimeout(timer);
       clearTimeout(killTimer);
       const skills = [];
+      const attempted = [];
+      const failedSkills = [];
       const refused = [];
       let session;
       for (const line of out.split("\n")) {
@@ -169,11 +171,21 @@ function trial(request, label) {
         if (event.type !== "tool_use") continue;
         if (part.tool === "skill") {
           const input = part.state?.input ?? {};
-          skills.push(
-            String(
-              input.id ?? input.name ?? input.skill ?? JSON.stringify(input),
-            ),
+          const id = String(
+            input.id ?? input.name ?? input.skill ?? JSON.stringify(input),
           );
+          attempted.push(id);
+          // Only a completed skill call is a load. An errored call is an
+          // attempted selection that failed: keep the id and diagnostic,
+          // never count it as loaded.
+          if (part.state?.status === "completed") {
+            skills.push(id);
+          } else if (part.state?.status === "error") {
+            failedSkills.push({
+              skill: id,
+              error: String(part.state?.error ?? "skill call failed"),
+            });
+          }
         } else {
           refused.push(part.tool);
         }
@@ -184,6 +196,8 @@ function trial(request, label) {
         code,
         session,
         skills,
+        attemptedSkills: attempted,
+        failedSkillCalls: failedSkills,
         refused,
         error: ok
           ? undefined
@@ -226,6 +240,15 @@ const rows = cases.map((c, ci) => {
   const others = [
     ...new Set(runs.flatMap((r) => r.skills).filter((s) => s !== skill)),
   ];
+  const attemptedRuns = runs.filter((r) =>
+    r.attemptedSkills.includes(skill),
+  ).length;
+  const othersAttempted = [
+    ...new Set(
+      runs.flatMap((r) => r.attemptedSkills).filter((s) => s !== skill),
+    ),
+  ];
+  const failedSkillCalls = runs.flatMap((r) => r.failedSkillCalls);
   // What the model reached for instead (every one refused): e.g. subagent x3
   // means it launched agents directly rather than loading the skill first.
   const tried = {};
@@ -241,10 +264,15 @@ const rows = cases.map((c, ci) => {
     expect: c.expect ? "load" : "not load",
     request: c.request,
     loaded: `${loaded}/${runs.length}`,
-    // Flag any row that was not right every time, or never ran at all.
-    flagged: runs.length === 0 || correct !== runs.length,
+    // Flag any row that was not right every time, never ran at all, or
+    // saw a skill call fail (a broken load is not a clean pass).
+    flagged:
+      runs.length === 0 || correct !== runs.length || failedSkillCalls.length > 0,
     failedTrials: results[ci].length - runs.length,
+    attempted: `${attemptedRuns}/${runs.length}`,
+    failedSkillCalls,
     otherSkillsLoaded: others,
+    otherSkillsAttempted: othersAttempted,
     toolsTried: tried,
     answeredWithoutTools: answeredOnly,
     loadInstead: c.loadInstead,
@@ -272,7 +300,12 @@ for (const r of rows) {
       (r.answeredWithoutTools
         ? `   [answered without tools: ${r.answeredWithoutTools}]`
         : "") +
-      (r.failedTrials ? `   (${r.failedTrials} trial(s) failed to run)` : ""),
+      (r.failedTrials ? `   (${r.failedTrials} trial(s) failed to run)` : "") +
+      (r.failedSkillCalls.length
+        ? `   [failed skill calls: ${r.failedSkillCalls
+            .map((f) => `${f.skill}: ${f.error}`)
+            .join("; ")}]`
+        : ""),
   );
 }
 if (outPath) {
@@ -283,5 +316,11 @@ if (outPath) {
   console.log(`details: ${outPath}`);
 }
 rmSync(sandbox, { recursive: true, force: true });
-// A transport or startup failure is not a successful eval of zero trials.
-if (rows.some((row) => row.failedTrials > 0)) process.exitCode = 1;
+// A transport or startup failure is not a successful eval of zero trials,
+// and neither is an eval whose skill calls errored: the load failed.
+if (
+  rows.some(
+    (row) => row.failedTrials > 0 || row.failedSkillCalls.length > 0,
+  )
+)
+  process.exitCode = 1;

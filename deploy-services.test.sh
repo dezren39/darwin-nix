@@ -29,7 +29,12 @@
 #     first space;
 #   - the mcpx health probe is bounded (DEPLOY_HEALTH_TIMEOUT), so
 #     a wedged daemon fails the attempt instead of hanging the
-#     deploy past its rollback budget (#2258);
+#     deploy past its rollback budget (#2258) — and the bound is a
+#     hard kill (--kill-after), so a TERM-resistant probe cannot
+#     hold the deploy and its lock forever (#2404);
+#   - a failed or timed-out INITIAL restart after a repoint takes
+#     the rollback path instead of exiting with the new build left
+#     installed (#2401);
 #   - a DEPLOY_TARGET outside /nix/store is refused unless the
 #     caller explicitly opts in (#2352): the deploy apps only ever
 #     deploy store targets, and a hand-pointed core once repointed
@@ -98,10 +103,15 @@ case "$*" in
     n=$(cat "$STUB_DIR/restart-count" 2>/dev/null || echo 0)
     n=$((n + 1))
     echo "$n" >"$STUB_DIR/restart-count"
-    if [ "${RESTART_FAILS_AT:-0}" = "$n" ]; then
-      echo "stub: restart $n fails" >&2
-      exit 1
-    fi
+    # RESTART_FAILS_AT is a comma-separated list of restart counts
+    # that fail (a single value is the common case; "1,2" fails the
+    # initial restart AND the rollback restart, #2401).
+    case ",${RESTART_FAILS_AT:-0}," in
+      *",$n,"*)
+        echo "stub: restart $n fails" >&2
+        exit 1
+        ;;
+    esac
     if [ "${RESTART_CLEARS_AT:-0}" = "$n" ]; then
       rm -f "$STUB_DIR/curl-fail"
     fi
@@ -590,6 +600,108 @@ check "marked opencode config is named" grep -q "opencode.jsonc" "$out"
 check "marked opencode config leaves the link alone" link_is "$oc_link" "$old_target"
 check "marked opencode config does not restart" test "$(restart_count)" -eq 0
 rm -rf "$config_home/opencode"
+
+# --- scenario: failed INITIAL restart rolls back and recovers (#2401) -------
+# The forward restart fails after the entrypoint has moved. The
+# deploy must not exit there: it restores the previous entrypoint,
+# restarts again, and — when the old build answers health — reports
+# the recovery while still failing the deploy.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+export RESTART_FAILS_AT=1
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "failed initial restart exits non-zero" test "$rc" -ne 0
+check "failed initial restart restores the old entrypoint" link_is "$oc_link" "$old_target"
+check "failed initial restart attempts the rollback restart" test "$(restart_count)" -eq 2
+check "failed initial restart names the initial failure" \
+  grep -q 'restart openchamber.service failed on the new build' "$out"
+check "failed initial restart reports the healthy rollback" \
+  grep -q 'rolled back to .* and the service is healthy again' "$out"
+check "failed initial restart prints no deployed-healthy line" \
+  bash -c '! grep -q "is healthy on" "$1"' _ "$out"
+
+# --- scenario: initial restart TIMES OUT, rollback restart also hangs (#2401)
+# Deadline expiry takes the same rollback path as a plain failure.
+# hang-restart-from=1 makes every restart hang, so the rollback
+# restart times out too: the deploy must name the recovery failure,
+# keep the restored entrypoint, and finish in bounded time.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+echo 1 >"$STUB_DIR/hang-restart-from"
+TEST_SYSTEMCTL_TIMEOUT=1
+start=$SECONDS
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "timed-out initial restart exits non-zero" test "$rc" -ne 0
+check "timed-out initial restart is named as a timeout" grep -q 'timed out after 1s' "$out"
+check "timed-out initial restart restores the old entrypoint" link_is "$oc_link" "$old_target"
+check "timed-out initial restart attempts the rollback restart" test "$(restart_count)" -eq 2
+check "timed-out rollback restart names the recovery failure" \
+  grep -q 'rollback restart also failed' "$out"
+check "timed-out initial restart deploy finishes in bounded time" \
+  test $((SECONDS - start)) -lt 30
+
+# --- scenario: initial restart fails AND rollback restart fails (#2401) -----
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+export RESTART_FAILS_AT=1,2
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "failed recovery restart exits non-zero" test "$rc" -ne 0
+check "failed recovery restart keeps the restored entrypoint" link_is "$oc_link" "$old_target"
+check "failed recovery restart was attempted" test "$(restart_count)" -eq 2
+check "failed recovery restart names the recovery failure" \
+  grep -q 'rollback restart also failed' "$out"
+check "failed recovery restart prints no healthy line" no_healthy_line "$out"
+
+# --- scenario: failed initial restart with NO previous target (#2401) -------
+# First deploy: there is nothing to roll back to. The failure is
+# named as such and the deploy still fails; no rollback is invented.
+
+reset_state
+export RESTART_FAILS_AT=1
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "no-previous failed initial restart exits non-zero" test "$rc" -ne 0
+check "no-previous failed initial restart names the missing rollback target" \
+  grep -q 'no previous target to roll back to' "$out"
+check "no-previous failed initial restart attempts no second restart" \
+  test "$(restart_count)" -eq 1
+
+# --- scenario: TERM-resistant mcpx health probe is hard-killed (#2404) ------
+# The probe ignores SIGTERM, so plain `timeout` would wait forever:
+# the retry budget would never advance, rollback would never run,
+# and the deploy lock would stay held. With --kill-after the probe
+# dies, the budget burns down, the previous entrypoint is restored
+# and restarted, and a later deploy can take the lock again.
+
+reset_state
+mkdir -p "$(dirname "$mcpx_link")"
+ln -s "$old_target" "$mcpx_link"
+term_dir="$tmp/targets/term-resistant"
+mkdir -p "$term_dir"
+cat >"$term_dir/bin" <<EOF
+#!$bash_path
+echo "target-term \$*" >>"\$STUB_LOG"
+trap "" TERM
+while :; do sleep 0.1; done
+EOF
+chmod +x "$term_dir/bin"
+export TEST_HEALTH_TIMEOUT=1
+start=$SECONDS
+run_deploy mcpx mcpx.service mcpx/bin/mcpx "$term_dir/bin"
+elapsed=$((SECONDS - start))
+export TEST_HEALTH_TIMEOUT=5
+check "TERM-resistant probe exits non-zero" test "$rc" -ne 0
+check "TERM-resistant probe deploy is bounded (<25s)" test "$elapsed" -lt 25
+check "TERM-resistant probe rolls the link back" link_is "$mcpx_link" "$old_target"
+check "TERM-resistant probe rollback restarts a second time" test "$(restart_count)" -eq 2
+check "TERM-resistant probe rollback is reported" grep -q 'rolled back' "$out"
+run_deploy mcpx mcpx.service mcpx/bin/mcpx "$old_target"
+check "after TERM-resistant rollback a new deploy takes the lock and succeeds" test "$rc" -eq 0
 
 # --- verdict -----------------------------------------------------------------
 

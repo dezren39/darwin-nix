@@ -30,8 +30,9 @@
 #      one would reproduce the bounce-without-need the stable
 #      entrypoints exist to prevent).
 #   4. Health-check until the service answers or the retry budget
-#      runs out. If a repointed service never becomes healthy, roll
-#      the entrypoint back to the previous target and restart again:
+#      runs out. If a repointed service never becomes healthy — or
+#      its initial restart fails outright (#2401) — roll the
+#      entrypoint back to the previous target and restart again:
 #      a failed deploy leaves the old build running, not a down
 #      service.
 #
@@ -175,8 +176,13 @@ health_check() {
       # retry budget would never advance, and the rollback path
       # would never run (#2258). The deploy target is Linux, so GNU
       # timeout is available; on expiry timeout exits non-zero and
-      # the attempt simply counts as unhealthy.
-      timeout "$health_timeout" "$link" --config "$config" health >/dev/null 2>&1
+      # the attempt simply counts as unhealthy. --kill-after gives
+      # the deadline teeth (#2404): plain timeout sends only TERM,
+      # so a probe that ignores TERM would still hang this call —
+      # and with it the retry budget, the rollback, and the deploy
+      # lock — forever. run_systemctl already bounds systemctl the
+      # same way (#2268).
+      timeout --kill-after=1 "$health_timeout" "$link" --config "$config" health >/dev/null 2>&1
       ;;
     *)
       echo "$name: unknown DEPLOY_HEALTH kind: $health_kind" >&2
@@ -281,8 +287,27 @@ fi
 repoint "$target"
 echo "$name: $link -> $target"
 
-# 3. Restart through the unit — never by writing unit files.
-restart
+# 3. Restart through the unit — never by writing unit files. A failed
+# INITIAL restart takes the rollback path below instead of exiting
+# through restart()/fail() (#2401): the entrypoint has already moved,
+# so exiting here would leave the new (possibly broken) build
+# installed and the service down — exactly what step 4's rollback
+# guarantee exists to prevent. A restart that times out counts as
+# failed: run_systemctl returns 1 for the deadline case too (#2268).
+if ! run_systemctl restart "$unit"; then
+  echo "$name: systemctl --user restart $unit failed on the new build $target" >&2
+  if [ -n "$previous" ]; then
+    repoint "$previous"
+    if ! run_systemctl restart "$unit"; then
+      fail "initial restart failed and the rollback restart also failed; the entrypoint is restored to $previous — investigate $unit"
+    fi
+    if wait_healthy; then
+      fail "initial restart failed; rolled back to $previous and the service is healthy again; the new build was NOT deployed"
+    fi
+    fail "initial restart failed; rolled back to $previous but the service is still not healthy; investigate $unit"
+  fi
+  fail "systemctl --user restart $unit failed and there is no previous target to roll back to"
+fi
 
 # 4. Verify, and roll back if the new build does not come up.
 if wait_healthy; then

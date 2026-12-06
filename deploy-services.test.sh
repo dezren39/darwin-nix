@@ -38,7 +38,13 @@
 #   - an openchamber deploy refuses to run when the live opencode
 #     config carries unresolved merge-conflict markers (#2352,
 #     code#16546): the markers silently disable every route model
-#     defined after them.
+#     defined after them;
+#   - every invocation pins XDG_STATE_HOME / XDG_CONFIG_HOME inside
+#     the fake home, and the verdict asserts the real state home's
+#     entrypoints are untouched: the script resolves both from the
+#     ambient XDG variables before $HOME, so a test run on a machine
+#     that sets them repointed the LIVE openchamber/mcpx entrypoints
+#     into this test's temp dir (code#20475, recurrence of #16546).
 #
 # Usage: deploy-services.test.sh <path-to-deploy-service.sh>
 set -euo pipefail
@@ -52,6 +58,15 @@ export STUB_DIR="$tmp/stub"
 export STUB_LOG="$tmp/calls.log"
 mkdir -p "$STUB_DIR" "$tmp/bin" "$tmp/home"
 : >"$STUB_LOG"
+
+# The real state home this test must never touch (code#20475): if an
+# ambient XDG_STATE_HOME (or, with it unset, the real $HOME) ever
+# leaks into the script under test, the deploy writes its fixture
+# targets into the LIVE state home. Snapshot the live entrypoints
+# now; the verdict section asserts they are unchanged.
+real_state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+real_oc_before=$(readlink "$real_state_home/openchamber/start" 2>/dev/null || true)
+real_mcpx_before=$(readlink "$real_state_home/mcpx/bin/mcpx" 2>/dev/null || true)
 
 check() {
   local name=$1
@@ -184,6 +199,8 @@ run_deploy() {
     DEPLOY_ALLOW_NON_STORE_TARGET="${TEST_ALLOW_NON_STORE:-1}" \
     DEPLOY_SYSTEMCTL_TIMEOUT="${TEST_SYSTEMCTL_TIMEOUT:-5}" \
     DEPLOY_HEALTH_TIMEOUT="${TEST_HEALTH_TIMEOUT:-5}" \
+    XDG_STATE_HOME="$tmp/home/.local/state" \
+    XDG_CONFIG_HOME="$tmp/home/.config" \
     HOME="$tmp/home" \
     PATH="$tmp/bin:$PATH" \
     bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
@@ -389,6 +406,8 @@ run_deploy_bad_env() {
     DEPLOY_HEALTH="openchamber" \
     DEPLOY_HEALTH_TRIES="$1" \
     DEPLOY_HEALTH_DELAY="$2" \
+    XDG_STATE_HOME="$tmp/home/.local/state" \
+    XDG_CONFIG_HOME="$tmp/home/.config" \
     HOME="$tmp/home" \
     PATH="$tmp/bin:$PATH" \
     bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
@@ -515,6 +534,8 @@ run_deploy_bad_timeout() {
     DEPLOY_HEALTH_DELAY=0.1 \
     DEPLOY_SYSTEMCTL_TIMEOUT="$1" \
     DEPLOY_HEALTH_TIMEOUT="$2" \
+    XDG_STATE_HOME="$tmp/home/.local/state" \
+    XDG_CONFIG_HOME="$tmp/home/.config" \
     HOME="$tmp/home" \
     PATH="$tmp/bin:$PATH" \
     bash "$script" >"$out" 2>&1 && rc=0 || rc=$?
@@ -571,7 +592,7 @@ check "non-store target with opt-in restarts once" test "$(restart_count)" -eq 1
 reset_state
 mkdir -p "$(dirname "$oc_link")"
 ln -s "$old_target" "$oc_link"
-config_home="${XDG_CONFIG_HOME:-$tmp/home/.config}"
+config_home="$tmp/home/.config"
 mkdir -p "$config_home/opencode"
 cat >"$config_home/opencode/opencode.jsonc" <<'JSONC'
 {
@@ -590,6 +611,17 @@ check "marked opencode config is named" grep -q "opencode.jsonc" "$out"
 check "marked opencode config leaves the link alone" link_is "$oc_link" "$old_target"
 check "marked opencode config does not restart" test "$(restart_count)" -eq 0
 rm -rf "$config_home/opencode"
+
+# --- the real state home is untouched (code#20475) ---------------------------
+#
+# Whatever the scenarios did inside the fake home, the live
+# entrypoints snapshotted at startup must still point where they
+# pointed then (or still not exist, in a sandbox).
+
+check "real state home openchamber entrypoint untouched" \
+  test "$(readlink "$real_state_home/openchamber/start" 2>/dev/null || true)" = "$real_oc_before"
+check "real state home mcpx entrypoint untouched" \
+  test "$(readlink "$real_state_home/mcpx/bin/mcpx" 2>/dev/null || true)" = "$real_mcpx_before"
 
 # --- verdict -----------------------------------------------------------------
 

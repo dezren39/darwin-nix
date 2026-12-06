@@ -255,6 +255,81 @@ def test_recolour_reaches_busy_heartbeat():
         check("recolour busy: heartbeat drops default", "#8800FF" not in heartbeat, heartbeat)
 
 
+def run_main_recolour_error(*pairs):
+    """Run main() with --recolour pairs; return the SystemExit message."""
+    argv = ["sidepulse-led-demo.py", "--device", "/unused"]
+    for pair in pairs:
+        argv += ["--recolour", pair]
+    old_argv, sys.argv = sys.argv, argv
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                demo.main()
+            except SystemExit as exc:
+                return str(exc.code)
+        return ""
+    finally:
+        sys.argv = old_argv
+
+
+def test_recolour_rejects_non_hex_digits():
+    with fresh_registry():
+        for pair in ("ask=#GGGGGG", "ask=#FF3A0Z", "ask=#12 456"):
+            message = run_main_recolour_error(pair)
+            check(
+                f"recolour rejects {pair}: bad --recolour error",
+                message.startswith("bad --recolour"),
+                message,
+            )
+        check(
+            "recolour rejects digits: registry colour unchanged",
+            demo.SIGNAL_COLORS["ask"] == "#FF3A00",
+        )
+        check(
+            "recolour rejects digits: registry signal unchanged",
+            demo.SIGNALS["ask"].color == "#FF3A00",
+        )
+        check(
+            "recolour rejects digits: arrival native unchanged",
+            "#FF3A00" in demo.ARRIVAL_NATIVES["ask"],
+            demo.ARRIVAL_NATIVES["ask"],
+        )
+
+
+def test_recolour_rejects_bad_length_and_prefix():
+    with fresh_registry():
+        for pair in ("ask=#12345", "ask=#1234567", "ask=123456", "ask=#"):
+            message = run_main_recolour_error(pair)
+            check(
+                f"recolour rejects {pair}: bad --recolour error",
+                message.startswith("bad --recolour"),
+                message,
+            )
+        check(
+            "recolour rejects shape: registry colour unchanged",
+            demo.SIGNAL_COLORS["ask"] == "#FF3A00",
+        )
+        check(
+            "recolour rejects shape: arrival native unchanged",
+            "#FF3A00" in demo.ARRIVAL_NATIVES["ask"],
+            demo.ARRIVAL_NATIVES["ask"],
+        )
+
+
+def test_recolour_accepts_lowercase_hex():
+    with fresh_registry():
+        run_main_recolour("ask=#ffa000")
+        check(
+            "recolour lowercase: registry holds uppercased colour",
+            demo.SIGNAL_COLORS["ask"] == "#FFA000",
+        )
+        check(
+            "recolour lowercase: arrival uses uppercased colour",
+            "#FFA000" in demo.ARRIVAL_NATIVES["ask"],
+            demo.ARRIVAL_NATIVES["ask"],
+        )
+
+
 def test_stop_failure_is_surfaced():
     fake = FakeRun(5, "launchctl: service not found")
     err = io.StringIO()
@@ -536,6 +611,9 @@ test_normal_palette_completion_restores_once()
 test_recolour_updates_arrival_natives()
 test_recolour_repeated_override_last_wins()
 test_recolour_reaches_busy_heartbeat()
+test_recolour_rejects_non_hex_digits()
+test_recolour_rejects_bad_length_and_prefix()
+test_recolour_accepts_lowercase_hex()
 
 if FAILURES:
     print(f"\n{len(FAILURES)} check(s) failed")

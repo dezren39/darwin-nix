@@ -416,7 +416,12 @@ def main() -> int:
     for pair in args.recolour:
         key, _, value = pair.partition("=")
         key, value = key.strip(), value.strip().upper()
-        if key not in SIGNALS or not value.startswith("#") or len(value) != 7:
+        if (
+            key not in SIGNALS
+            or not value.startswith("#")
+            or len(value) != 7
+            or any(ch not in "0123456789ABCDEF" for ch in value[1:])
+        ):
             raise SystemExit(f"bad --recolour: {pair!r} (want signal=#RRGGBB)")
         # Both the registry and the colour index, since layouts read either.
         previous_color = SIGNAL_COLORS.get(key, "")

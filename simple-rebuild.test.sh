@@ -517,6 +517,43 @@ EOF
     ok "reclaim stray-set cases skipped: no 'nobody' user to simulate foreign ownership"
   fi
 
+  # Newline-containing filenames (#2388): a stray path with a newline
+  # in its name must reach chown as ONE argument, not as fragments.
+  # This stub records one argument per line with embedded newlines
+  # escaped as <NL>, so a split path would appear as two records.
+  if id nobody >/dev/null 2>&1; then
+    NL_RUN="$TMP_ROOT/reclaim-nl-run"
+    mkdir -p "$NL_RUN/tree/sub"
+    printf 'x\n' >"$NL_RUN/tree/sub/$(printf 'line1\nline2')"
+    printf 'x\n' >"$NL_RUN/tree/plain.txt"
+    cat >"$NL_RUN/driver.zsh" <<'ZEOF'
+cd "$NL_RUN/tree"
+sudo() { local a; for a in "$@"; do print -r -- "${a//$'\n'/<NL>}" >> "$NL_RUN/sudo.log"; done; }
+source "$RECLAIM_FN"
+reclaim_root_owned
+ZEOF
+    : >"$NL_RUN/sudo.log"
+    NL_OUT="$(NL_RUN="$NL_RUN" RECLAIM_FN="$RECLAIM_FN" USER=nobody zsh "$NL_RUN/driver.zsh" 2>"$TMP_ROOT/reclaim-nl.err")"
+    NL_STATUS=$?
+    if [ "$NL_STATUS" -eq 0 ]; then
+      ok "reclaim exits 0 with a newline-containing stray (#2388)"
+    else
+      fail "reclaim with a newline-containing stray exited $NL_STATUS (err: $(cat "$TMP_ROOT/reclaim-nl.err"))"
+    fi
+    if grep -Fxq './sub/line1<NL>line2' "$NL_RUN/sudo.log"; then
+      ok "reclaim passes a newline-containing path to chown as one argument (#2388)"
+    else
+      fail "reclaim did not pass the newline-containing path as one argument (argv: $(cat "$NL_RUN/sudo.log"))"
+    fi
+    if grep -Fxq './sub/line1' "$NL_RUN/sudo.log" || grep -Fxq 'line2' "$NL_RUN/sudo.log"; then
+      fail "reclaim split the newline-containing path into fragments (argv: $(cat "$NL_RUN/sudo.log"))"
+    else
+      ok "reclaim does not split a newline-containing path into fragments (#2388)"
+    fi
+  else
+    ok "reclaim newline-path cases skipped: no 'nobody' user to simulate foreign ownership"
+  fi
+
   # A failing find must not read as clean. An unreadable directory
   # makes find exit non-zero; root can read anything, so skip there.
   if [ "$(id -u)" -ne 0 ]; then

@@ -189,23 +189,35 @@ fi
 # "clean" verdict.
 reclaim_root_owned() {
   local owner="${USER:-$(id -un)}"
-  local errlog found
+  local errlog foundlog stray_path
   local find_status=0
   local -a strays
   errlog="$(mktemp "${TMPDIR:-/tmp}/simple-rebuild-reclaim.XXXXXX")" || {
     echo "simple-rebuild.sh: reclaim: could not create a temp file; refusing to call the tree clean" >&2
     return 1
   }
-  found="$(find . -not -user "$owner" -print 2>"$errlog")" || find_status=$?
+  foundlog="$(mktemp "${TMPDIR:-/tmp}/simple-rebuild-reclaim-found.XXXXXX")" || {
+    echo "simple-rebuild.sh: reclaim: could not create a temp file; refusing to call the tree clean" >&2
+    rm -f "$errlog"
+    return 1
+  }
+  # NUL-delimited enumeration (#2388): filenames may contain newlines,
+  # so a line-based capture/split would break one path into fragments
+  # and chown the fragments instead of the path. -print0 plus a
+  # NUL-delimited read loop keeps every path a single array element.
+  find . -not -user "$owner" -print0 >"$foundlog" 2>"$errlog" || find_status=$?
   if [[ $find_status -ne 0 ]]; then
     echo "simple-rebuild.sh: reclaim: find failed (status $find_status); not treating the tree as clean:" >&2
     cat "$errlog" >&2
-    rm -f "$errlog"
+    rm -f "$errlog" "$foundlog"
     return 1
   fi
   rm -f "$errlog"
   strays=()
-  [[ -n "$found" ]] && strays=("${(@f)found}")
+  while IFS= read -r -d '' stray_path; do
+    strays+=("$stray_path")
+  done <"$foundlog"
+  rm -f "$foundlog"
   if (( ${#strays[@]} > 0 )); then
     echo "reclaiming root-owned files (first: ${strays[1]})"
     sudo chown -- "$owner" "${strays[@]}"

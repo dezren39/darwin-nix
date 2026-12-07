@@ -740,5 +740,68 @@ for r in bad1 bad2; do
   fi
 done
 
+
+# ─── --deep downgrades to --safe on a worktree-shared store (#2405) ───
+# The help promises the downgrade, but the worker dispatched only on
+# DEPTH and ran `gc --prune=now` unconditionally: a fresh unreferenced
+# object written from a linked worktree (the window between writing an
+# object and recording its ref/index entry) was collected by a direct
+# --deep run. Hermetic real-Git fixtures: deep over a linked-worktree
+# repo must report the downgrade and preserve the blob; explicit --safe
+# preserves it too (control); deep over a single-worktree repo still
+# follows the documented deep policy and prunes it (control).
+gmr_fixture() { # gmr_fixture <root> [linked] — sets OID_<root-basename> via echo
+  local root="$1" linked="${2:-}"
+  mkdir -p "$root"
+  git init -q "$root/repo"
+  git -C "$root/repo" config user.email test@example.invalid
+  git -C "$root/repo" config user.name test
+  git -C "$root/repo" commit -q --allow-empty -m init
+  if [ -n "$linked" ]; then
+    git -C "$root/repo" worktree add -q -b fixture "$root/linked" >/dev/null 2>&1
+    printf 'fresh unreferenced fixture object' | git -C "$root/linked" hash-object -w --stdin
+  else
+    printf 'fresh unreferenced fixture object' | git -C "$root/repo" hash-object -w --stdin
+  fi
+}
+
+WTDEEP="$TMP_ROOT/wt-deep"
+wt_oid="$(gmr_fixture "$WTDEEP" linked)"
+run --no-system --path "$WTDEEP" --deep --no-follow --no-register --jobs 1
+[ "$STATUS" -eq 0 ] || fail "#2405 deep-over-linked run exited $STATUS (stderr: $ERR)"
+case "$OUT" in
+  *"--deep downgraded to --safe: linked worktrees share this object store"*) echo "ok: #2405 deep over a linked-worktree repo reports the downgrade" ;;
+  *) fail "#2405 deep over a linked-worktree repo did not report the downgrade (got: $OUT)" ;;
+esac
+if git -C "$WTDEEP/linked" cat-file -e "$wt_oid" 2>/dev/null; then
+  echo "ok: #2405 fresh blob survives a downgraded deep run"
+else
+  fail "#2405 fresh blob was pruned despite the linked worktree"
+fi
+
+WTSAFE="$TMP_ROOT/wt-safe"
+safe_oid="$(gmr_fixture "$WTSAFE" linked)"
+run --no-system --path "$WTSAFE" --safe --no-follow --no-register --jobs 1
+[ "$STATUS" -eq 0 ] || fail "#2405 safe control run exited $STATUS (stderr: $ERR)"
+if git -C "$WTSAFE/linked" cat-file -e "$safe_oid" 2>/dev/null; then
+  echo "ok: #2405 fresh blob survives the explicit safe control"
+else
+  fail "#2405 fresh blob was pruned by the explicit safe control"
+fi
+
+WTDEEPC="$TMP_ROOT/wt-deep-control"
+deep_oid="$(gmr_fixture "$WTDEEPC")"
+run --no-system --path "$WTDEEPC" --deep --no-follow --no-register --jobs 1
+[ "$STATUS" -eq 0 ] || fail "#2405 deep control run exited $STATUS (stderr: $ERR)"
+case "$OUT" in
+  *"downgraded to --safe"*) fail "#2405 single-worktree deep run reported a downgrade (got: $OUT)" ;;
+  *) echo "ok: #2405 single-worktree deep run is not downgraded" ;;
+esac
+if git -C "$WTDEEPC/repo" cat-file -e "$deep_oid" 2>/dev/null; then
+  fail "#2405 fresh blob survived the single-worktree deep control (documented deep policy prunes it)"
+else
+  echo "ok: #2405 fresh blob is pruned by the single-worktree deep control"
+fi
+
 [ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo "all git-maintain-repos flag-shaped-value checks passed"

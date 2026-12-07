@@ -25,10 +25,10 @@ mcp-clients.test.py	interpreter-named	suite is run through python
 mcpx-agent-restart.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 openchamber-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-db-args.test.sh	harness	bash suite sources the shared test harness
-opencode-db-backup-prune.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-opencode-db-backup.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+opencode-db-backup-prune.test.sh	harness	bash suite sources the shared test harness
+opencode-db-backup.test.sh	harness	bash suite sources the shared test harness
 opencode-db-pids.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-opencode-db-prune.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+opencode-db-prune.test.sh	harness	bash suite sources the shared test harness
 opencode-db-vacuum.test.sh	harness	bash suite sources the shared test harness
 opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

@@ -24,14 +24,21 @@ set -u
 
 cd "$(dirname "$0")" || exit
 
+# Shared hermetic harness (design #1473; #2418 batch 4): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. ./lib/test-harness.sh
+harness_init || exit 1
+
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
 ok() { echo "ok: $1"; }
 
-WORK="$(mktemp -d)"
+WORK="$HARNESS_ROOT/work"
+mkdir -p "$WORK"
 cleanup() {
   chmod -R u+rwx "$WORK" 2>/dev/null || true
-  rm -rf "$WORK"
+  rm -rf "$WORK" "$HARNESS_ROOT"
 }
 trap cleanup EXIT
 
@@ -272,8 +279,6 @@ grep -q '^backup: ' "$WORK/conc-b.out" || fail "concurrent run B printed no succ
 [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "concurrent runs left a staging dir behind"
 [ "$failures" -eq "$before" ] && ok "two concurrent backups stage privately and both publish"
 
-if [ "$failures" -ne 0 ]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all opencode-db-backup tests passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all opencode-db-backup tests passed"
+harness_summary

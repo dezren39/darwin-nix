@@ -22,9 +22,11 @@ set -u
 
 cd "$(dirname "$0")" || exit
 
-HOME="$(mktemp -d)"
-export HOME
-trap 'rm -rf "$HOME"' EXIT
+# Shared hermetic harness (design #1473; #2418 batch 4): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. ./lib/test-harness.sh
+harness_init || exit 1
 
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
@@ -32,10 +34,9 @@ ok() { echo "ok: $1"; }
 
 command -v sqlite3 >/dev/null || { echo "sqlite3 required" >&2; exit 1; }
 
-# Stub ps: no processes at all, so opencode_pids() finds nothing running.
-stub="$HOME/stubbin"; mkdir -p "$stub"
-printf '#!/bin/sh\nexit 0\n' >"$stub/ps"; chmod +x "$stub/ps"
-PATH="$stub:$PATH"; export PATH
+# Stub ps: no processes at all, so opencode_pids() finds nothing running
+# (the shared harness's scoped ps double, as in the vacuum suite).
+harness_ps_double_begin || exit 1
 
 PRUNE=./opencode-db-prune.sh
 NOW_MS=$(( $(date +%s) * 1000 ))
@@ -368,8 +369,7 @@ staged="$(sqlite3 "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' A
 case "$out" in *"$arch"*) ;; *) fail "late writer: refusal output does not name the archive left in place: $out" ;; esac
 [ "$failures" -eq "$before" ] && ok "writer starting after the first guard check: --apply refuses before any DELETE; DB untouched, staging dropped, archive named and kept"
 
-if [ "$failures" -ne 0 ]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all opencode-db-prune core checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all opencode-db-prune core checks passed"
+harness_ps_double_end
+harness_summary

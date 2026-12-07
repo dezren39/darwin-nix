@@ -14,14 +14,21 @@ set -u
 
 cd "$(dirname "$0")" || exit
 
+# Shared hermetic harness (design #1473; #2418 batch 4): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. ./lib/test-harness.sh
+harness_init || exit 1
+
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
 ok() { echo "ok: $1"; }
 
-WORK="$(mktemp -d)"
+WORK="$HARNESS_ROOT/work"
+mkdir -p "$WORK"
 cleanup() {
   chmod -R u+rwx "$WORK" 2>/dev/null || true
-  rm -rf "$WORK"
+  rm -rf "$WORK" "$HARNESS_ROOT"
 }
 trap cleanup EXIT
 PRUNE=./opencode-db-backup-prune.sh
@@ -472,8 +479,6 @@ printf '%s' "$out" | grep -q "nothing to prune" \
   || fail "nothing-to-prune run did not report nothing to prune: $out"
 ok "loose failure is not masked by the nothing-to-prune exit-0 path"
 
-if [ "$failures" -gt 0 ]; then
-  echo "opencode-db-backup-prune.test: $failures failure(s)" >&2
-  exit 1
-fi
-echo "opencode-db-backup-prune.test: all checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "opencode-db-backup-prune.test: all checks passed"
+harness_summary

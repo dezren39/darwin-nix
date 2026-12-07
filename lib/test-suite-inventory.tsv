@@ -8,15 +8,15 @@ browser-remote-debug.test.py	interpreter-named	suite is run through python
 chromium-family-cdp.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 clean.test.sh	harness	bash suite sources the shared test harness
 code-install-extensions.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-context7-login.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+context7-login.test.sh	harness	bash suite sources the shared test harness
 deploy-services.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 full-clean.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 gc-root-activation.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 git-discover-repos.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 git-identity.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 git-maintain-repos.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-git-safe-directory.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-help-extra-args.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+git-safe-directory.test.sh	harness	bash suite sources the shared test harness
+help-extra-args.test.sh	harness	bash suite sources the shared test harness
 install-determinate-nix.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 install-vscode-patch-agent.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 lib/test-harness.test.sh	harness	bash suite sources the shared test harness

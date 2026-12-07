@@ -855,6 +855,72 @@ rec {
               fi
               touch $out
             '';
+        # #2415: eight inventoried suites were run by nothing — no flake
+        # check, just recipe, or workflow referenced them, so a regression
+        # in any of those scripts would land silently (the #472/#967 class,
+        # third time). Wire them here, one check per interpreter family.
+        # The two rd-picker files are NOT duplicates: rd-picker-autogrant
+        # .test.py is the script-style #2092 grant() blind-click probe and
+        # test_rd_picker_autogrant.py is the unittest #1956 failed-hyprctl
+        # -query suite; both run in the python check below.
+        orphaned-bash-suites-tests =
+          pkgs.runCommandLocal "orphaned-bash-suites-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.nix
+              ];
+              src = inputs.self;
+            }
+            ''
+              mkdir -p pkgs/agy-acp-units pkgs
+              cp $src/pkgs/agy-acp-units/agy-auth-verify-unit.sh $src/pkgs/agy-acp-units/agy-auth-verify-unit.test.sh pkgs/agy-acp-units/
+              cp $src/pkgs/alt-tab-debug.nix $src/pkgs/alt-tab-debug.test.sh pkgs/
+              chmod -R u+w pkgs
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export NIX_PATH="nixpkgs=${inputs.nixpkgs}"
+              bash pkgs/agy-acp-units/agy-auth-verify-unit.test.sh
+              bash pkgs/alt-tab-debug.test.sh
+              touch $out
+            '';
+        orphaned-python-suites-tests =
+          pkgs.runCommandLocal "orphaned-python-suites-tests"
+            {
+              nativeBuildInputs = [ pkgs.python3 ];
+              src = inputs.self;
+            }
+            ''
+              mkdir -p pkgs/rustdesk-units scripts
+              cp $src/pkgs/check-tool-pins.py $src/pkgs/check-tool-pins.test.py pkgs/
+              cp $src/pkgs/rustdesk-units/rd-picker-autogrant.py $src/pkgs/rustdesk-units/rd-picker-autogrant.test.py $src/pkgs/rustdesk-units/test_rd_picker_autogrant.py pkgs/rustdesk-units/
+              cp $src/scripts/sidepulse-led-demo.py $src/scripts/sidepulse-led-demo.test.py scripts/
+              chmod -R u+w pkgs scripts
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              python3 pkgs/check-tool-pins.test.py
+              python3 pkgs/rustdesk-units/rd-picker-autogrant.test.py
+              python3 pkgs/rustdesk-units/test_rd_picker_autogrant.py
+              python3 scripts/sidepulse-led-demo.test.py
+              touch $out
+            '';
+        orphaned-node-suites-tests =
+          pkgs.runCommandLocal "orphaned-node-suites-tests"
+            {
+              nativeBuildInputs = [ pkgs.nodejs ];
+              src = inputs.self;
+            }
+            ''
+              mkdir -p scripts .agents/skills/delegate/scripts
+              cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
+              cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
+              chmod -R u+w scripts .agents
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              node scripts/skill-trigger-eval.test.mjs
+              node .agents/skills/delegate/scripts/pools.test.mjs
+              touch $out
+            '';
         # #472: opencode-db-pids.test.sh (the #467 regression test for the
         # opencode_pids() guard in opencode-db-vacuum.sh /
         # opencode-db-prune.sh) was run by nothing — no recipe, check, or

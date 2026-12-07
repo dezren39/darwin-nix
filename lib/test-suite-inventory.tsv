@@ -1,6 +1,6 @@
 # Generated from the current main tree for issue #1475 phase 2.
 # path<TAB>disposition<TAB>reason
-.agents/skills/delegate/scripts/pools.test.mjs	interpreter-named	suite is run through node
+.agents/skills/delegate/scripts/pools.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 .github/scripts/pm-dispatch-launch.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 brew-adopt-unmanaged.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 browser-remote-debug-activation.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
@@ -34,14 +34,14 @@ opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 patch-vscode-insiders.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-pkgs/agy-acp-units/agy-auth-verify-unit.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+pkgs/agy-acp-units/agy-auth-verify-unit.test.sh	interpreter-named	suite is run through bash by the orphaned-bash-suites-tests flake check (#2415)
+pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash by the orphaned-bash-suites-tests flake check (#2415)
 pkgs/adopt/adopt.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 pkgs/brew-repair/brew-repair.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 pkgs/buffer-backup/check-lock-sync.test.py	interpreter-named	suite is run through python
 pkgs/buffer-backup/cleanup-count.test.mjs	interpreter-named	suite is run through node
 pkgs/bun-bin/check-pin-sync.test.py	interpreter-named	suite is run through python
-pkgs/check-tool-pins.test.py	interpreter-named	suite is run through python
+pkgs/check-tool-pins.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
 pkgs/flake-tidy/tests/test_cli.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_config.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_dedup.py	interpreter-named	suite is run through python
@@ -55,15 +55,15 @@ pkgs/flake-tidy/tests/test_lock.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_malformed_lock.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_merge.py	interpreter-named	suite is run through python
 pkgs/opencode-share/opencode-share.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-pkgs/rustdesk-units/rd-picker-autogrant.test.py	interpreter-named	suite is run through python
+pkgs/rustdesk-units/rd-picker-autogrant.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415); distinct from test_rd_picker_autogrant.py (#1956 unittest suite, also run by that check) — this file is the #2092 grant() probe
 pkgs/service-events/monitor.test.py	interpreter-named	suite is run through python
 plugins/durable-tmpdir.test.mjs	interpreter-named	suite is run through node
 plugins/tool-definitions.test.mjs	interpreter-named	suite is run through node
 plugins/warp-import.test.mjs	interpreter-named	suite is run through node
 rebuild-backup-zed.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python
-scripts/skill-trigger-eval.test.mjs	interpreter-named	suite is run through node
+scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
+scripts/skill-trigger-eval.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 search.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild-phase-build.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

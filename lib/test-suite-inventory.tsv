@@ -7,7 +7,7 @@ browser-remote-debug-activation.test.sh	interpreter-named	suite is run through b
 browser-remote-debug.test.py	interpreter-named	suite is run through python
 chromium-family-cdp.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 clean.test.sh	harness	bash suite sources the shared test harness
-code-install-extensions.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+code-install-extensions.test.sh	harness	bash suite sources the shared test harness
 context7-login.test.sh	harness	bash suite sources the shared test harness
 deploy-services.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 full-clean.test.sh	harness	bash suite sources the shared test harness
@@ -74,5 +74,5 @@ spotlight-privacy-exclude.test.py	interpreter-named	suite is run through python
 symlink-scripts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 symlinker.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 system-activation-helper.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-tmux-navigator.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+tmux-navigator.test.sh	harness	bash suite sources the shared test harness
 var-folders-clean.test.sh	harness	bash suite sources the shared test harness

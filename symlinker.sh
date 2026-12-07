@@ -153,7 +153,7 @@ UNDO
   If the original run used --skip-backup, deleted items cannot be restored.
   Undo will report these as irrecoverable and explain why.
 
-UNDO FILE FORMAT (v3)
+UNDO FILE FORMAT (v4)
   Undo files are written to:
     ${XDG_CACHE_HOME:-~/.config}/symlinker/<timestamp>.undo
 
@@ -163,10 +163,15 @@ UNDO FILE FORMAT (v3)
     DELETE:<backup>\t<original>  Backup deleted (undo: irrecoverable)
     RELINK:<link>\t<target>      Symlink to recreate (from undo-of-undo)
 
-  v2 files are still supported: their BACKUP records are colon-separated
-  (BACKUP:<original>:<backup>) and split at the first colon, which is
-  unambiguous only for paths containing no colon — the flaw v3 fixes.
-  v1 files (LINK:<path>) are still supported for backward compatibility.
+  v4 escapes each path field before joining: backslash is written \\,
+  a literal tab as \t, a newline as \n and a carriage return as \r.
+  v3 wrote the fields raw, so a tab inside a path was indistinguishable
+  from the field separator and undo mis-parsed the record (#2398).
+  v3 files are still supported (raw tab-separated fields), as are v2
+  files (their BACKUP records are colon-separated,
+  BACKUP:<original>:<backup>, and split at the first colon, which is
+  unambiguous only for paths containing no colon — the flaw v3 fixes)
+  and v1 files (LINK:<path>).
 
 EXCLUDES
   By default, these names are excluded: .DS_Store
@@ -444,6 +449,60 @@ ulog() {
   return 0
 }
 
+
+# ─── Undo record escaping (v4, #2398) ─────────────────────────────────────
+# v3 records joined their two path fields with a literal tab and wrote
+# the paths raw, so a tab inside a path was read back as the field
+# separator and undo restored the wrong paths (or reported the backup
+# gone). v4 escapes every path field: backslash first, then tab,
+# newline and carriage return as the two-character sequences \t, \n
+# and \r. Escaped fields therefore contain no literal tab, the single
+# literal tab in a v4 record is always the separator, and split +
+# unescape is an exact round-trip for every byte a filename may carry
+# except NUL and '/'. Readers apply unescape only to v4 files; v1–v3
+# records keep their historical raw parsing below.
+undo_escape() {
+  local p="$1"
+  p="${p//\\/\\\\}"
+  p="${p//$'\t'/\\t}"
+  p="${p//$'\n'/\\n}"
+  p="${p//$'\r'/\\r}"
+  printf '%s' "$p"
+}
+
+undo_unescape() {
+  local p="$1" out=""
+  while [[ -n "$p" ]]; do
+    case "$p" in
+      '\t'*) out+=$'\t'; p="${p:2}" ;;
+      '\n'*) out+=$'\n'; p="${p:2}" ;;
+      '\r'*) out+=$'\r'; p="${p:2}" ;;
+      '\\'*) out+='\'; p="${p:2}" ;;
+      '\'*)  out+='\'; p="${p:1}" ;;
+      *) out+="${p:0:1}"; p="${p:1}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# split_undo_record <rest> — split a two-field record body at its tab
+# separator into UNDO_F1/UNDO_F2, unescaping the fields for v4 files.
+UNDO_F1=""; UNDO_F2=""
+split_undo_record() {
+  UNDO_F1="${1%%$'\t'*}"
+  UNDO_F2="${1#*$'\t'}"
+  if [[ "$UNDO_VERSION" -ge 4 ]]; then
+    UNDO_F1="$(undo_unescape "$UNDO_F1")"
+    UNDO_F2="$(undo_unescape "$UNDO_F2")"
+  fi
+}
+
+# write_undo_record <file> <type> <field1> <field2> — append one v4
+# record (fields escaped, single literal tab separator).
+write_undo_record() {
+  printf '%s:%s\t%s\n' "$2" "$(undo_escape "$3")" "$(undo_escape "$4")" >> "$1"
+}
+
 # ─── Undo operation ─────────────────────────────────────────────────────────
 
 if [[ -n "$UNDO_TIMESTAMP" ]]; then
@@ -495,6 +554,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
     case "$hdr" in
       "# UNDO_VERSION:2") UNDO_VERSION=2 ;;
       "# UNDO_VERSION:3") UNDO_VERSION=3 ;;
+      "# UNDO_VERSION:4") UNDO_VERSION=4 ;;
       "# ORIGINAL_CMD:"*) UNDO_ORIG_CMD="${hdr#"# ORIGINAL_CMD:"}" ;;
       "# input-dir:"*)    UNDO_ORIG_INPUT_DIR="${hdr#"# input-dir: "}" ;;
       "# output-dir:"*)   UNDO_ORIG_OUTPUT_DIR="${hdr#"# output-dir: "}" ;;
@@ -517,7 +577,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
   # Set up undo-of-undo file (so this undo can itself be reversed)
   UNDO_OF_UNDO_FILE="$LOG_DIR/${RUN_TIMESTAMP}.undo"
   {
-    echo "# UNDO_VERSION:3"
+    echo "# UNDO_VERSION:4"
     echo "# symlinker undo — $RUN_TIMESTAMP"
     echo "# ORIGINAL_CMD:$ORIGINAL_CMD"
     echo "# undoing: $UNDO_TIMESTAMP"
@@ -585,8 +645,9 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
         # v1: LINK:<path>  v2: SYMLINK:<link>\t<target>
         if [[ "$line" == SYMLINK:* ]]; then
           rest="${line#SYMLINK:}"
-          link="${rest%%	*}"
-          target="${rest#*	}"
+          split_undo_record "$rest"
+          link="$UNDO_F1"
+          target="$UNDO_F2"
         else
           link="${line#LINK:}"
           target=""
@@ -598,9 +659,9 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
           # Record for undo-of-undo: recreate the symlink
           if [[ -L "$link" ]]; then
             actual_target="$(readlink "$link")"
-            echo "RELINK:${link}	${actual_target}" >> "$UNDO_OF_UNDO_FILE"
+            write_undo_record "$UNDO_OF_UNDO_FILE" RELINK "$link" "$actual_target"
           elif [[ -n "$target" ]]; then
-            echo "RELINK:${link}	${target}" >> "$UNDO_OF_UNDO_FILE"
+            write_undo_record "$UNDO_OF_UNDO_FILE" RELINK "$link" "$target"
           fi
           continue
         fi
@@ -612,7 +673,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
             ulog "  rm $link"
             undo_unlinked_paths+=("$link")
             # Record for undo-of-undo: recreate the symlink
-            echo "RELINK:${link}	${actual_target}" >> "$UNDO_OF_UNDO_FILE"
+            write_undo_record "$UNDO_OF_UNDO_FILE" RELINK "$link" "$actual_target"
           else
             ulog "  Error: Failed to unlink $link: $err_msg" >&2
             undo_error_paths+=("$link")
@@ -639,7 +700,11 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
         # (BACKUP:<original>:<backup>) and split at the first colon, which
         # stays exact for the colon-free paths those files could record.
         rest="${line#BACKUP:}"
-        if [[ "$rest" == *$'\t'* ]]; then
+        if [[ "$UNDO_VERSION" -ge 4 ]]; then
+          split_undo_record "$rest"
+          original="$UNDO_F1"
+          backup="$UNDO_F2"
+        elif [[ "$rest" == *$'\t'* ]]; then
           IFS=$'\t' read -r original backup <<< "$rest"
         else
           original="${rest%%:*}"
@@ -657,7 +722,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
             undo_restored_orig+=("$original")
             undo_restored_bak+=("$backup")
             # Record for undo-of-undo: move it back (swap fields)
-            echo "BACKUP:${backup}	${original}" >> "$UNDO_OF_UNDO_FILE"
+            write_undo_record "$UNDO_OF_UNDO_FILE" BACKUP "$backup" "$original"
           else
             ulog "  Backup gone: $backup (cannot restore $original)"
             undo_irrecoverable_paths+=("$original")
@@ -676,7 +741,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
                   ulog "  mv $backup $original (forced)"
                   undo_restored_orig+=("$original")
                   undo_restored_bak+=("$backup")
-                  echo "BACKUP:${backup}	${original}" >> "$UNDO_OF_UNDO_FILE"
+                  write_undo_record "$UNDO_OF_UNDO_FILE" BACKUP "$backup" "$original"
                 else
                   ulog "  Error: Failed to restore $backup -> $original: $err_msg" >&2
                   undo_error_paths+=("$original")
@@ -704,7 +769,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
               ulog "  mv $backup $original"
               undo_restored_orig+=("$original")
               undo_restored_bak+=("$backup")
-              echo "BACKUP:${backup}	${original}" >> "$UNDO_OF_UNDO_FILE"
+              write_undo_record "$UNDO_OF_UNDO_FILE" BACKUP "$backup" "$original"
             else
               ulog "  Error: Failed to restore $backup -> $original: $err_msg" >&2
               undo_error_paths+=("$original")
@@ -723,8 +788,9 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
       DELETE:*)
         # v2: DELETE:<backup_path>\t<original_path>
         rest="${line#DELETE:}"
-        deleted_bak="${rest%%	*}"
-        deleted_orig="${rest#*	}"
+        split_undo_record "$rest"
+        deleted_bak="$UNDO_F1"
+        deleted_orig="$UNDO_F2"
 
         undo_irrecoverable_paths+=("$deleted_orig")
         if $UNDO_ORIG_SKIP_BACKUP; then
@@ -738,14 +804,15 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
         # v2 (from undo-of-undo): RELINK:<link>\t<target>
         # This means "recreate this symlink" — used when undoing an undo
         rest="${line#RELINK:}"
-        link="${rest%%	*}"
-        target="${rest#*	}"
+        split_undo_record "$rest"
+        link="$UNDO_F1"
+        target="$UNDO_F2"
 
         if $DRY_RUN; then
           ulog "  ln -s $target $link"
           undo_relinked_links+=("$link")
           undo_relinked_targets+=("$target")
-          echo "SYMLINK:${link}	${target}" >> "$UNDO_OF_UNDO_FILE"
+          write_undo_record "$UNDO_OF_UNDO_FILE" SYMLINK "$link" "$target"
           continue
         fi
 
@@ -778,7 +845,7 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
           undo_relinked_links+=("$link")
           undo_relinked_targets+=("$target")
           # undo-of-undo: remove this symlink again
-          echo "SYMLINK:${link}	${target}" >> "$UNDO_OF_UNDO_FILE"
+          write_undo_record "$UNDO_OF_UNDO_FILE" SYMLINK "$link" "$target"
         else
           ulog "  Error: Failed to relink $link -> $target: $err_msg" >&2
           undo_error_paths+=("$link")
@@ -1452,7 +1519,7 @@ if $DRY_RUN; then
   log ""
   log "Log: $LOG_FILE"
 else
-  # Write undo file header (v3 format). Contract (#2016): all keys
+  # Write undo file header (v4 format). Contract (#2016): all keys
   # below are audit metadata about this run; the undo reader parses
   # and logs every one of them but never lets them change undo
   # behaviour (see the reader's contract comment). Do not add a key
@@ -1460,7 +1527,7 @@ else
   # round-trip tests in symlinker.test.sh pin the two sides together.
   UNDO_FILE="$LOG_DIR/$RUN_TIMESTAMP.undo"
   {
-    echo "# UNDO_VERSION:3"
+    echo "# UNDO_VERSION:4"
     echo "# symlinker undo — $RUN_TIMESTAMP"
     echo "# ORIGINAL_CMD:$ORIGINAL_CMD"
     echo "# input-dir: $INPUT_DIR"
@@ -1476,7 +1543,7 @@ else
   for i in "${!create_links[@]}"; do
     err_msg=""
     if err_msg="$(ln -s "${create_targets[$i]}" "${create_links[$i]}" 2>&1)"; then
-      echo "SYMLINK:${create_links[$i]}	${create_targets[$i]}" >> "$UNDO_FILE"
+      write_undo_record "$UNDO_FILE" SYMLINK "${create_links[$i]}" "${create_targets[$i]}"
       done_linked_links+=("${create_links[$i]}")
       done_linked_targets+=("${create_targets[$i]}")
     else
@@ -1523,17 +1590,17 @@ else
       # Create the symlink
       err_msg=""
       if err_msg="$(ln -s "$tgt" "$lnk" 2>&1)"; then
-        echo "SYMLINK:${lnk}	${tgt}" >> "$UNDO_FILE"
+        write_undo_record "$UNDO_FILE" SYMLINK "$lnk" "$tgt"
         done_linked_links+=("$lnk")
         done_linked_targets+=("$tgt")
         if ! $SKIP_BACKUP; then
-          echo "BACKUP:$lnk	$bak" >> "$UNDO_FILE"
+          write_undo_record "$UNDO_FILE" BACKUP "$lnk" "$bak"
         fi
         deletable_orig+=("$lnk")
         deletable_bak+=("$bak")
       else
         # Symlink failed after backup — record backup in undo for restore
-        echo "BACKUP:$lnk	$bak" >> "$UNDO_FILE"
+        write_undo_record "$UNDO_FILE" BACKUP "$lnk" "$bak"
         done_error_paths+=("$lnk")
         done_error_msgs+=("symlink failed after backup: $err_msg")
         EXIT_CODE=1
@@ -1547,11 +1614,11 @@ else
         orig="${deletable_orig[$i]}"
         err_msg=""
         if err_msg="$(rm -rf "$bak" 2>&1)"; then
-          echo "DELETE:${bak}	${orig}" >> "$UNDO_FILE"
+          write_undo_record "$UNDO_FILE" DELETE "$bak" "$orig"
           done_deleted_paths+=("$bak")
         else
           # Deletion failed — record backup in undo so it can be restored
-          echo "BACKUP:$orig	$bak" >> "$UNDO_FILE"
+          write_undo_record "$UNDO_FILE" BACKUP "$orig" "$bak"
           done_error_paths+=("$bak")
           done_error_msgs+=("delete failed: $err_msg")
           EXIT_CODE=1

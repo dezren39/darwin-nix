@@ -1565,14 +1565,17 @@ rec {
           pkgs.runCommandLocal "adopt-tests"
             {
               nativeBuildInputs = [ pkgs.bash ];
-              src = ./pkgs/adopt;
+              src = inputs.self;
             }
             ''
-              cp -r $src ./adopt-src
-              chmod -R u+w ./adopt-src
-              cd ./adopt-src
+              mkdir -p pkgs lib
+              cp -r $src/pkgs/adopt pkgs/adopt
+              cp $src/lib/test-harness.sh lib/
+              chmod -R u+w pkgs/adopt
+              cd pkgs/adopt
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./adopt.test.sh
               touch $out
             '';
@@ -2116,13 +2119,17 @@ rec {
           pkgs.runCommandLocal "opencode-share-tests"
             {
               nativeBuildInputs = [ pkgs.bash ];
-              src = ./pkgs/opencode-share;
+              src = inputs.self;
             }
             ''
-              cp $src/opencode-share.sh $src/opencode-share.test.sh ./
-              chmod u+w ./opencode-share.sh ./opencode-share.test.sh
+              mkdir -p pkgs/opencode-share lib
+              cp $src/pkgs/opencode-share/opencode-share.sh $src/pkgs/opencode-share/opencode-share.test.sh pkgs/opencode-share/
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w pkgs/opencode-share/opencode-share.sh pkgs/opencode-share/opencode-share.test.sh
+              cd pkgs/opencode-share
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./opencode-share.test.sh
               touch $out
             '';
@@ -2140,13 +2147,17 @@ rec {
                 pkgs.bash
                 pkgs.python3
               ];
-              src = ./pkgs/brew-repair;
+              src = inputs.self;
             }
             ''
-              cp $src/brew-repair.sh $src/brew-repair.test.sh ./
-              chmod u+w ./brew-repair.sh ./brew-repair.test.sh
+              mkdir -p pkgs/brew-repair lib
+              cp $src/pkgs/brew-repair/brew-repair.sh $src/pkgs/brew-repair/brew-repair.test.sh pkgs/brew-repair/
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w pkgs/brew-repair/brew-repair.sh pkgs/brew-repair/brew-repair.test.sh
+              cd pkgs/brew-repair
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./brew-repair.test.sh
               touch $out
             '';

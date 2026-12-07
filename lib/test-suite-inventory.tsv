@@ -60,15 +60,15 @@ pkgs/service-events/monitor.test.py	interpreter-named	suite is run through pytho
 plugins/durable-tmpdir.test.mjs	interpreter-named	suite is run through node
 plugins/tool-definitions.test.mjs	interpreter-named	suite is run through node
 plugins/warp-import.test.mjs	interpreter-named	suite is run through node
-rebuild-backup-zed.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+rebuild-backup-zed.test.sh	harness	bash suite sources the shared test harness
 rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
 scripts/skill-trigger-eval.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 search.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild-phase-build.test.sh	harness	bash suite sources the shared test harness
 simple-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-simple-rebuild-token-race.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-simple-rebuild.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+simple-rebuild-token-race.test.sh	harness	bash suite sources the shared test harness
+simple-rebuild.test.sh	harness	bash suite sources the shared test harness
 spotlight-exclude-artifacts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 spotlight-privacy-exclude.test.py	interpreter-named	suite is run through python
 symlink-scripts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

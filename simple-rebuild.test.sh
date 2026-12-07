@@ -26,12 +26,17 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Shared environment harness (design #1473, #2418 batch 6).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
+trap 'rm -rf "$TMP_ROOT"' EXIT
 SCRIPT="$SELF_DIR/simple-rebuild.sh"
 
 command -v zsh >/dev/null || { echo "zsh required" >&2; exit 1; }
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
@@ -606,8 +611,6 @@ else
   fail "log-dir mkdir guard / switch.fail ordering wrong (mkdir=$mkdir_line fail=$fail_event_line begin=$begin_line) (#2302)"
 fi
 
-if [ "$failures" -gt 0 ]; then
-  echo "$failures simple-rebuild parser check(s) failed" >&2
-  exit 1
-fi
-echo "all simple-rebuild parser checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all simple-rebuild parser checks passed"
+harness_summary

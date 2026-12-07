@@ -4,9 +4,13 @@
 # All Git configuration and repositories are isolated from the invoking user.
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
-export HOME="$TMP_ROOT/home" XDG_CONFIG_HOME="$TMP_ROOT/xdg"
+# Shared hermetic harness (design #1473; #2418 batch): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
+export XDG_CONFIG_HOME="$TMP_ROOT/xdg"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$TMP_ROOT/global.gitconfig"
 export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
@@ -123,8 +127,6 @@ SELF_DIR="$saved_self"
 for script in clean.sh git-discover-repos lib/git-trusted-roots.sh; do
   bash -n "$SELF_DIR/$script" || fail "syntax: $script"
 done
-if [ "$failures" -gt 0 ]; then
-  echo "git-safe-directory.test.sh: $failures failure(s)" >&2
-  exit 1
-fi
-echo "git-safe-directory.test.sh: all checks passed (real Git ownership enforcement and scoped repair)"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "git-safe-directory.test.sh: all checks passed (real Git ownership enforcement and scoped repair)"
+harness_summary

@@ -945,9 +945,15 @@ if have colima && have docker; then
       run as_user colima delete -f -p "$prof" || warn "colima delete -p $prof failed"
       if [ "$DRY_RUN" = "1" ]; then echo "  would run: colima start -p $prof (detached)"
       else
-        as_user nohup colima start -p "$prof" >"/tmp/colima-clean-start-$prof.log" 2>&1 &
+        # The log file is created by the caller user with mktemp (mode 0600,
+        # unpredictable name) under their own ~/Library/Logs: this shell runs
+        # as root, and a truncating redirect to a fixed /tmp name would follow
+        # a symlink planted by any other local account (#2416).
+        as_user mkdir -p "$CALLER_USER_HOME/Library/Logs" 2>/dev/null || true
+        colima_log="$(as_user mktemp "$CALLER_USER_HOME/Library/Logs/colima-clean-start-$prof.XXXXXX.log" 2>/dev/null || mktemp "/tmp/colima-clean-start-$prof.XXXXXX.log")"
+        as_user nohup colima start -p "$prof" >"$colima_log" 2>&1 &
         disown 2>/dev/null || true
-        info "colima start -p $prof running detached (log: /tmp/colima-clean-start-$prof.log)"
+        info "colima start -p $prof running detached (log: $colima_log)"
       fi
     else
       info "colima[$prof]: ${nc} containers, ${nv} volumes, $(human_size $((size_kb * 1024))) — leaving VM alone"

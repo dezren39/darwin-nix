@@ -21,6 +21,11 @@ fi
 
 PLIST_PATH="$HOME/Library/LaunchAgents/com.drewry.patch-vscode-insiders.plist"
 PATCH_SCRIPT="$HOME/nix/patch-vscode-insiders.sh"
+# Logs live under ~/Library/Logs, never a fixed /tmp path: /tmp is
+# world-writable, so a fixed name there can be pre-planted as a symlink
+# and the agent's output redirected into an arbitrary user file (#2416).
+LOG_PATH="$HOME/Library/Logs/patch-vscode-insiders.log"
+mkdir -p "$HOME/Library/Logs"
 
 # Ensure patch script exists and is executable
 if [ ! -f "$PATCH_SCRIPT" ]; then
@@ -93,9 +98,9 @@ if ! cat > "$PLIST_TMP" << EOF
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/patch-vscode-insiders.log</string>
+    <string>$LOG_PATH</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/patch-vscode-insiders.log</string>
+    <string>$LOG_PATH</string>
 </dict>
 </plist>
 EOF
@@ -152,7 +157,7 @@ fi
 echo "✓ Installed and loaded com.drewry.patch-vscode-insiders"
 echo "  Patch script: $PATCH_SCRIPT"
 echo "  Plist: $PLIST_PATH"
-echo "  Log: /tmp/patch-vscode-insiders.log"
+echo "  Log: $LOG_PATH"
 echo ""
 echo "The agent will:"
 echo "  - Run at login"

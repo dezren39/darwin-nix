@@ -18,10 +18,12 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
-export HOME="$TMP_ROOT/home"
-mkdir -p "$HOME"
+# Shared hermetic harness (design #1473; #2418 batch): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 
 failures=0
 fail() {
@@ -72,8 +74,6 @@ for rel in "${SCRIPTS[@]}"; do
   [[ $failures -eq $start ]] && ok "$rel: help honored only as the sole argument"
 done
 
-if [[ $failures -gt 0 ]]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all help-extra-args tests passed"
+HARNESS_FAILURES="$failures"
+[[ $failures -eq 0 ]] && echo "all help-extra-args tests passed"
+harness_summary

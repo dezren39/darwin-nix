@@ -118,6 +118,14 @@ check() { # check <description> <command...>
 # without a `bash` prefix. Pin it so a future mode drop fails here instead
 # of shipping silently (this suite itself cannot see the drop — it drives
 # the script via `bash "$SCRIPT"`).
+#   #2398 — v3 undo records wrote path fields raw, tab-separated, so a
+#          tab inside a filename was read back as the field separator:
+#          undo reported the wrong paths ("Already gone: .../a",
+#          "Backup gone: b<TAB>...") and left the replacement symlink
+#          and backup in place. v4 escapes every path field (backslash,
+#          tab, newline, CR) so the separator is unambiguous; v1/v2/v3
+#          files keep their historical parsing. Scenario W pins the
+#          tab-filename round-trip, including undo-of-undo.
 #   #2389 — undo's BACKUP existence checks used [[ -e "$backup" ]], which
 #          follows the link target, so a backup that is itself a dangling
 #          symlink (preserved by --force from a dangling destination) was
@@ -985,6 +993,50 @@ check "V: original dangling symlink restored" test -L "$V/out/item"
 [[ "$(readlink "$V/out/item")" == "$V/missing-target" ]] \
   || fail "V: restored link target differs from the original"
 check "V: backup consumed by the restore" test ! -L "$V/out/item.saved"
+
+
+# ─── Scenario W (#2398): tab in a filename round-trips through undo ───────
+# The forward run must record the tab-bearing paths escaped (v4), the
+# undo must restore the original file and consume the backup, and the
+# undo-of-undo must recreate the symlink at the same tab-bearing path.
+W="$TMP_ROOT/w"; mkdir -p "$W/in" "$W/out" "$W/cache"
+tab_name="a	b.txt"
+printf 'new\n' > "$W/in/$tab_name"
+printf 'old-tab\n' > "$W/out/$tab_name"
+XDG_CACHE_HOME="$W/cache" bash "$SCRIPT" --input-dir "$W/in" --output-dir "$W/out" \
+  --force --yes >"$W/run.log" 2>&1 || fail "W: force run with a tab filename exited non-zero"
+check "W: forward run created the symlink" test -L "$W/out/$tab_name"
+ts_w="$(undo_ts_of "$W/cache")"
+[[ -n "$ts_w" ]] || fail "W: no undo file written"
+grep -q "# UNDO_VERSION:4" "$W/cache/symlinker/$ts_w.undo" \
+  || fail "W: undo file is not v4"
+# The recorded paths must contain the escaped tab (backslash-t), never a
+# raw tab inside a field: exactly one raw tab per record line.
+if awk -F'\t' '!/^#/ && NF != 2 { bad=1 } END { exit bad }' "$W/cache/symlinker/$ts_w.undo"; then
+  echo "ok: W: every v4 record has exactly one raw tab separator"
+else
+  fail "W: a v4 record contains a raw tab inside a field"
+fi
+grep -qF "a\\tb.txt" "$W/cache/symlinker/$ts_w.undo" \
+  || fail "W: undo file does not contain the escaped tab path"
+sleep 1
+XDG_CACHE_HOME="$W/cache" bash "$SCRIPT" --undo "$ts_w" --force >"$W/undo.log" 2>&1 \
+  || fail "W: undo of a tab-filename run exited non-zero: $(cat "$W/undo.log")"
+check "W: undo restored the original tab file" cmp -s "$W/out/$tab_name" <(printf 'old-tab\n')
+check "W: replacement symlink removed by undo" test ! -L "$W/out/$tab_name"
+check "W: backup consumed by undo" test ! -e "$W/out/$tab_name.bak.$ts_w"
+sleep 1
+ts_wu=""
+for f in "$W/cache"/symlinker/*.undo; do
+  b="$(basename "$f" .undo)"
+  [[ "$b" != "$ts_w" ]] && ts_wu="$b"
+done
+[[ -n "$ts_wu" ]] || fail "W: no undo-of-undo file written"
+XDG_CACHE_HOME="$W/cache" bash "$SCRIPT" --undo "$ts_wu" --force >"$W/undo2.log" 2>&1 \
+  || fail "W: undo-of-undo of a tab-filename run exited non-zero: $(cat "$W/undo2.log")"
+check "W: undo-of-undo recreated the symlink at the tab path" test -L "$W/out/$tab_name"
+[[ "$(readlink "$W/out/$tab_name")" == "$W/in/$tab_name" ]] \
+  || fail "W: undo-of-undo symlink target differs"
 
 if (( failures > 0 )); then
   echo "symlinker tests: $failures failure(s)" >&2

@@ -96,8 +96,12 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF_DIR/symlinker.sh"
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+# Shared hermetic harness (design #1473; #2418 batch 5): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 
 failures=0
 fail() {
@@ -1038,8 +1042,6 @@ check "W: undo-of-undo recreated the symlink at the tab path" test -L "$W/out/$t
 [[ "$(readlink "$W/out/$tab_name")" == "$W/in/$tab_name" ]] \
   || fail "W: undo-of-undo symlink target differs"
 
-if (( failures > 0 )); then
-  echo "symlinker tests: $failures failure(s)" >&2
-  exit 1
-fi
-echo "symlinker tests: all passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "symlinker tests: all passed"
+harness_summary

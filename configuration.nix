@@ -1172,8 +1172,8 @@ lib.recursiveUpdate {
         EnvironmentVariables.HOME = "/Users/drewry.pope";
         KeepAlive = false;
         RunAtLoad = true;
-        StandardErrorPath = "/tmp/colima.err.log";
-        StandardOutPath = "/tmp/colima.out.log";
+        StandardErrorPath = "/Users/drewry.pope/Library/Logs/colima.err.log";
+        StandardOutPath = "/Users/drewry.pope/Library/Logs/colima.out.log";
       };
     };
     naturalScrollingToggle = {
@@ -1186,8 +1186,8 @@ lib.recursiveUpdate {
           "-c"
           "if system_profiler SPUSBDataType | grep -i \"Mouse\"; then defaults write NSGlobalDomain com.apple.swipescrolldirection -bool false; else defaults write NSGlobalDomain com.apple.swipescrolldirection -bool true; fi && killall Finder"
         ];
-        StandardErrorPath = "/tmp/natural_scrolling.err.log";
-        StandardOutPath = "/tmp/natural_scrolling.out.log";
+        StandardErrorPath = "/Users/drewry.pope/Library/Logs/natural_scrolling.err.log";
+        StandardOutPath = "/Users/drewry.pope/Library/Logs/natural_scrolling.out.log";
       };
     };
     # The service lifecycle event log, ~/Library/Logs/nix-services/events.jsonl:

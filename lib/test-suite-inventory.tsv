@@ -74,5 +74,5 @@ spotlight-privacy-exclude.test.py	interpreter-named	suite is run through python
 symlink-scripts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 symlinker.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 system-activation-helper.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-tmux-navigator.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+tmux-navigator.test.sh	harness	bash suite sources the shared test harness
 var-folders-clean.test.sh	harness	bash suite sources the shared test harness

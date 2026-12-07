@@ -33,10 +33,7 @@
 #      runs out. If a repointed service never becomes healthy, roll
 #      the entrypoint back to the previous target and restart again:
 #      a failed deploy leaves the old build running, not a down
-#      service. A failed INITIAL restart takes the same rollback
-#      path (#2401): the entrypoint has already moved by then, so
-#      exiting on the restart failure would leave the service down
-#      on the new build.
+#      service.
 #
 #   0. Serialize against other deploys of the same entrypoint: a
 #      per-link flock is taken before anything is read or touched
@@ -233,27 +230,6 @@ restart() {
   run_systemctl restart "$unit" || fail "systemctl --user restart $unit failed"
 }
 
-# rollback_and_fail <problem>: the shared rollback path (#2401) for a
-# deploy whose entrypoint has already been repointed at the new build
-# — both when the new build never becomes healthy and when the
-# initial restart itself fails. Restores the previous entrypoint
-# BEFORE attempting the rollback restart, then fails the deploy
-# naming the outcome; with no previous target it simply fails. A
-# failed rollback restart exits through restart(), naming the
-# restart as the cause (scenarios 10/13 semantics).
-rollback_and_fail() {
-  local problem="$1"
-  if [ -n "$previous" ]; then
-    repoint "$previous"
-    restart
-    if wait_healthy; then
-      fail "rolled back to $previous and the service is healthy again; $problem"
-    fi
-    fail "rolled back to $previous but the service is still not healthy; $problem"
-  fi
-  fail "$problem and there is no previous target to roll back to"
-}
-
 # 0. Serialize concurrent deploys of this entrypoint (#2307). The
 # lock is taken before `previous` is read below, so the rollback
 # target is captured under the same exclusion that repoints and
@@ -309,20 +285,34 @@ fi
 repoint "$target"
 echo "$name: $link -> $target"
 
-# 3. Restart through the unit — never by writing unit files. A
-# failed initial restart (including a deadline expiry inside
-# run_systemctl) goes through the shared rollback path (#2401)
-# instead of exiting with the entrypoint still on the new build.
-if ! run_systemctl restart "$unit"; then
-  echo "$name: systemctl --user restart $unit failed" >&2
-  rollback_and_fail "the initial restart failed, so the new build was NOT deployed"
-fi
+# 3. Restart through the unit — never by writing unit files.
+# A failed initial restart takes the same rollback path as a failed
+# health check (#2401): the entrypoint has already moved, so exiting
+# here via restart()'s fail would leave the service down on the build
+# that just failed to start, breaking the rollback guarantee above.
+restart_failed=0
+run_systemctl restart "$unit" || restart_failed=1
 
 # 4. Verify, and roll back if the new build does not come up.
-if wait_healthy; then
+if [ "$restart_failed" -eq 0 ] && wait_healthy; then
   echo "$name: $unit is healthy on $target"
   exit 0
 fi
 
-echo "$name: $unit did not become healthy on $target" >&2
-rollback_and_fail "the new build was NOT deployed"
+if [ "$restart_failed" -eq 1 ]; then
+  echo "$name: $unit failed to restart on $target" >&2
+else
+  echo "$name: $unit did not become healthy on $target" >&2
+fi
+if [ -n "$previous" ]; then
+  repoint "$previous"
+  restart
+  if wait_healthy; then
+    fail "rolled back to $previous and the service is healthy again; the new build was NOT deployed"
+  fi
+  fail "rolled back to $previous but the service is still not healthy; investigate $unit"
+fi
+if [ "$restart_failed" -eq 1 ]; then
+  fail "systemctl --user restart $unit failed and there is no previous target to roll back to"
+fi
+fail "$unit did not become healthy on $target and there is no previous target to roll back to"

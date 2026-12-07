@@ -33,7 +33,11 @@ SCRIPT="$SELF_DIR/install-determinate-nix"
 
 command -v zsh >/dev/null || { echo "zsh required" >&2; exit 1; }
 
-TMP_ROOT="$(mktemp -d)"
+# Shared environment harness (design #1473, #2418 batch 2).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
@@ -220,8 +224,6 @@ run_install_case installerfail
 [ ! -e "$TMP_ROOT/case/stubtmpdir" ] || fail "installer failure case left the temp directory behind"
 [ "$failures" -eq "$before" ] && ok "installer failure: exit 1 preserved, temp directory removed (#1821)"
 
-if [ "$failures" -gt 0 ]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all install-determinate-nix argument tests passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all install-determinate-nix argument tests passed"
+harness_summary

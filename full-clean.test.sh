@@ -27,7 +27,11 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-TMP_ROOT="$(mktemp -d)"
+# Shared environment harness (design #1473, #2418 batch 2).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
@@ -159,8 +163,6 @@ else
   echo "ok: non-terminal output is plain text (no ANSI escapes)"
 fi
 
-if [ "$failures" -gt 0 ]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all full-clean tests passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all full-clean tests passed"
+harness_summary

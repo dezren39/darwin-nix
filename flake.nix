@@ -1008,9 +1008,11 @@ rec {
               mkdir -p lib
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-prune.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./opencode-db-prune.test.sh
               touch $out
             '';
@@ -1063,9 +1065,11 @@ rec {
               mkdir -p lib
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-backup-prune.sh ./opencode-db-backup-prune.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./opencode-db-backup-prune.test.sh
               touch $out
             '';
@@ -1088,9 +1092,12 @@ rec {
             }
             ''
               cp $src/opencode-db-backup.sh $src/opencode-db-backup.test.sh $src/opencode-db-backup-prune.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-backup.sh ./opencode-db-backup.test.sh ./opencode-db-backup-prune.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./opencode-db-backup.test.sh
               touch $out
             '';

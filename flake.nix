@@ -1155,6 +1155,8 @@ rec {
             }
             ''
               cp $src/homeUser.nix $src/tmux-navigator.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./homeUser.nix ./tmux-navigator.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"

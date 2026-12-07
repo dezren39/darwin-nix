@@ -55,6 +55,30 @@ def suite_violations(text: str, path: str, production: dict[str, str]) -> set[st
     return violations
 
 
+def harness_check_violations(flake_text: str) -> list[str]:
+    """Every flake check that copies lib/test-harness.sh must export
+    HARNESS_CHECK=1 before running its suite, so a harness_skip fails the
+    check instead of passing it silently (lib/test-harness.sh design rule)."""
+    violations: list[str] = []
+    for match in re.finditer(r"test-harness\.sh", flake_text):
+        # Only copies of the harness into a check matter, not mentions.
+        line_start = flake_text.rfind("\n", 0, match.start()) + 1
+        line = flake_text[line_start : flake_text.find("\n", match.start())]
+        if "cp " not in line:
+            continue
+        end = flake_text.find("touch $out", match.start())
+        span = flake_text[match.start() : end if end != -1 else len(flake_text)]
+        if "export HARNESS_CHECK=1" not in span:
+            # Name the check from the nearest preceding runCommandLocal.
+            head = flake_text.rfind("runCommandLocal", 0, match.start())
+            name_match = re.search(r'"([^"]+)"', flake_text[head:]) if head != -1 else None
+            name = name_match.group(1) if name_match else "<unknown check>"
+            violations.append(
+                f"flake check {name}: copies lib/test-harness.sh but does not export HARNESS_CHECK=1"
+            )
+    return violations
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         return usage()
@@ -121,6 +145,20 @@ def main() -> int:
     for expected_violation, text, prod in probes:
         if expected_violation not in suite_violations(text, "synthetic.test.sh", prod):
             failures.append(f"synthetic probe did not catch {expected_violation}")
+
+    flake_path = root / "flake.nix"
+    if not flake_path.is_file():
+        failures.append("flake.nix is missing")
+    else:
+        failures.extend(harness_check_violations(flake_path.read_text(errors="replace")))
+    missing_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  bash ./probe.test.sh\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(missing_export):
+        failures.append("synthetic probe did not catch a flake check missing HARNESS_CHECK=1")
 
     if failures:
         print("test-harness-conformance: FAIL")

@@ -1176,6 +1176,7 @@ rec {
               chmod u+w ./homeUser.nix ./tmux-navigator.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./tmux-navigator.test.sh
               touch $out
             '';
@@ -1484,6 +1485,7 @@ rec {
               patchShebangs ./git-discover-repos
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./git-safe-directory.test.sh
               touch $out
             '';
@@ -1727,6 +1729,7 @@ rec {
               mkdir -p lib
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./context7-login.test.sh
+              export HARNESS_CHECK=1
               bash ./context7-login.test.sh
               touch $out
             '';

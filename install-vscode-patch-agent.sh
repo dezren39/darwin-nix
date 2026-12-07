@@ -62,6 +62,10 @@ fi
 # may not have one yet); without this the write below fails -- and until
 # #945 the failure was invisible, because the script still printed the
 # success banner and exited 0.
+# launchd does not create StandardOutPath directories; the agent log lives
+# under ~/Library/Logs (never a fixed /tmp name, dezren39/darwin-nix#2416).
+mkdir -p "$HOME/Library/Logs"
+
 if ! mkdir -p "$PLIST_DIR"; then
   echo "ERROR: Could not create LaunchAgents directory $PLIST_DIR" >&2
   exit 1
@@ -93,9 +97,9 @@ if ! cat > "$PLIST_TMP" << EOF
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/patch-vscode-insiders.log</string>
+    <string>$HOME/Library/Logs/patch-vscode-insiders.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/patch-vscode-insiders.log</string>
+    <string>$HOME/Library/Logs/patch-vscode-insiders.log</string>
 </dict>
 </plist>
 EOF
@@ -152,7 +156,7 @@ fi
 echo "✓ Installed and loaded com.drewry.patch-vscode-insiders"
 echo "  Patch script: $PATCH_SCRIPT"
 echo "  Plist: $PLIST_PATH"
-echo "  Log: /tmp/patch-vscode-insiders.log"
+echo "  Log: $HOME/Library/Logs/patch-vscode-insiders.log"
 echo ""
 echo "The agent will:"
 echo "  - Run at login"

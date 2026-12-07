@@ -31,7 +31,11 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF_DIR/patch-vscode-insiders.sh"
 
-TMP_ROOT="$(mktemp -d)"
+# Shared environment harness (design #1473, #2418 batch).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
@@ -204,5 +208,6 @@ grep -qF 'display:none!important;height:0!important' "$CSS" \
 grep -qF 'HEADER_HEIGHT=0' "$JS" \
   && echo "ok: apostrophe path Patch 5 applied" || fail "apostrophe path Patch 5 not in JS"
 
-[ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
-echo "all patch-vscode-insiders contract checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all patch-vscode-insiders contract checks passed"
+harness_summary

@@ -7,7 +7,7 @@ browser-remote-debug-activation.test.sh	interpreter-named	suite is run through b
 browser-remote-debug.test.py	interpreter-named	suite is run through python
 chromium-family-cdp.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 clean.test.sh	harness	bash suite sources the shared test harness
-code-install-extensions.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+code-install-extensions.test.sh	harness	bash suite sources the shared test harness
 context7-login.test.sh	harness	bash suite sources the shared test harness
 deploy-services.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 full-clean.test.sh	harness	bash suite sources the shared test harness
@@ -33,7 +33,7 @@ opencode-db-vacuum.test.sh	harness	bash suite sources the shared test harness
 opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-patch-vscode-insiders.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+patch-vscode-insiders.test.sh	harness	bash suite sources the shared test harness
 pkgs/agy-acp-units/agy-auth-verify-unit.test.sh	interpreter-named	suite is run through bash by the orphaned-bash-suites-tests flake check (#2415)
 pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash by the orphaned-bash-suites-tests flake check (#2415)
 pkgs/adopt/adopt.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
@@ -65,7 +65,7 @@ rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stu
 scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
 scripts/skill-trigger-eval.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 search.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-simple-rebuild-phase-build.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+simple-rebuild-phase-build.test.sh	harness	bash suite sources the shared test harness
 simple-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild-token-race.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 simple-rebuild.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

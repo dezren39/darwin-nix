@@ -73,6 +73,12 @@ DEPTH (mutually exclusive; the default is neither --quick nor --deep)
   --deep                `gc --prune=now` + full repack. Reflog expiry only
                         with --expire-reflog.
                         Reclaims space, NOT reversible. ~3 min across ~/git.
+                        Downgrades to --safe per repo when linked worktrees
+                        share that repo's object store (or the worktree
+                        inspection fails): --prune=now could collect an
+                        object a concurrent worktree writer has written
+                        but not yet referenced (#2405). The worker reports
+                        the downgrade and the effective mode per repo.
 
   Together with --system that gives four increasing levels of work:
     --system   scheduler/config only, no repository is opened
@@ -347,6 +353,33 @@ if [ "${GMR_ONE:-0}" = "1" ]; then
     fi
     rm -f "$_cg_err"
   }
+
+  # Worktree safety downgrade (#2405): the help promises --deep downgrades
+  # to --safe on an object store shared with a live worktree, but the
+  # dispatch below keyed only on DEPTH, so a direct `--deep` invocation ran
+  # `gc --prune=now` even with linked worktrees registered -- a concurrent
+  # worktree writer's fresh, not-yet-referenced object could be collected
+  # mid-operation. Inspect the common dir's worktree registrations here,
+  # at the maintenance boundary: a shared store downgrades, and so does a
+  # failed inspection (rev-parse error, missing common dir) -- never select
+  # immediate pruning on unknown state. The downgrade is reported so the
+  # effective mode is visible per repo.
+  if [ "$DEPTH" = "deep" ]; then
+    _common_dir=$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null) || _common_dir=""
+    case "$_common_dir" in
+      /*) : ;;
+      *) [ -n "$_common_dir" ] && _common_dir="$repo/$_common_dir" ;;
+    esac
+    if [ -z "$_common_dir" ] || [ ! -d "$_common_dir" ]; then
+      echo "  [$name] --deep downgraded to --safe: could not inspect worktree registrations"
+      DEPTH="safe"
+    elif [ -d "$_common_dir/worktrees" ] && \
+         [ -n "$(find "$_common_dir/worktrees" -mindepth 1 -maxdepth 1 2>/dev/null | head -1)" ]; then
+      echo "  [$name] --deep downgraded to --safe: linked worktrees share this object store"
+      DEPTH="safe"
+    fi
+    unset _common_dir
+  fi
 
   if [ "$DEPTH" = "quick" ] || [ "$DEPTH" = "repack" ]; then
     gmr_task commit-graph       # generation numbers + Bloom filters

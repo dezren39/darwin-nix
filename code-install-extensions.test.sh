@@ -37,8 +37,12 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF_DIR/code-install-extensions.sh"
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+# Shared hermetic harness (design #1473; #2418 batch): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
@@ -267,8 +271,6 @@ check_mutation "script" "$SCRIPT_LIST"
 check_mutation "config.toml" "$CONFIG_LIST"
 check_mutation "vsc-extensions.txt" "$TXT_LIST"
 
-if [ "$failures" -gt 0 ]; then
-  echo "$failures code-install-extensions check(s) failed" >&2
-  exit 1
-fi
-echo "all code-install-extensions checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all code-install-extensions checks passed"
+harness_summary

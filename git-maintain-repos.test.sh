@@ -30,9 +30,12 @@ SCRIPT="$SELF_DIR/git-maintain-repos"
 . "$SELF_DIR/lib/arg-probe.sh"
 
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
-export HOME="$TMP_ROOT/home"
+# Shared hermetic harness (design #1473; #2418 batch 3): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 export XDG_CONFIG_HOME="$TMP_ROOT/xdg/config"
 export XDG_CACHE_HOME="$TMP_ROOT/xdg/cache"
 export XDG_DATA_HOME="$TMP_ROOT/xdg/data"
@@ -803,5 +806,6 @@ else
   echo "ok: #2405 fresh blob is pruned by the single-worktree deep control"
 fi
 
-[ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
-echo "all git-maintain-repos flag-shaped-value checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all git-maintain-repos flag-shaped-value checks passed"
+harness_summary

@@ -514,6 +514,35 @@ check "wedged mcpx rolls the link back" link_is "$mcpx_link" "$old_target"
 check "wedged mcpx rollback restarts a second time" test "$(restart_count)" -eq 2
 check "wedged mcpx rollback is reported" grep -q 'rolled back' "$out"
 
+# --- scenario 24: TERM-resistant mcpx probe is KILLed, rolls back (#2404) ---
+# Scenario 19's wedge exits on SIGTERM, so timeout returns at the
+# deadline. A probe that traps TERM would keep timeout waiting
+# forever — deploy hung, lock held, rollback unreachable — without
+# the --kill-after follow-up KILL.
+
+reset_state
+mkdir -p "$(dirname "$mcpx_link")"
+ln -s "$old_target" "$mcpx_link"
+stubborn_dir="$tmp/targets/stubborn"
+mkdir -p "$stubborn_dir"
+cat >"$stubborn_dir/bin" <<EOF
+#!$bash_path
+echo "target-stubborn \$*" >>"\$STUB_LOG"
+trap "" TERM
+while :; do sleep 0.1; done
+EOF
+chmod +x "$stubborn_dir/bin"
+export TEST_HEALTH_TIMEOUT=1
+start=$SECONDS
+run_deploy mcpx mcpx.service mcpx/bin/mcpx "$stubborn_dir/bin"
+elapsed=$((SECONDS - start))
+export TEST_HEALTH_TIMEOUT=5
+check "TERM-resistant mcpx exits non-zero" test "$rc" -ne 0
+check "TERM-resistant mcpx is bounded (<25s, not a hang)" test "$elapsed" -lt 25
+check "TERM-resistant mcpx rolls the link back" link_is "$mcpx_link" "$old_target"
+check "TERM-resistant mcpx rollback restarts a second time" test "$(restart_count)" -eq 2
+check "TERM-resistant mcpx rollback is reported" grep -q 'rolled back' "$out"
+
 # --- scenarios 20-23: invalid timeout env fails fast (#2339) ----------------
 #
 # DEPLOY_SYSTEMCTL_TIMEOUT / DEPLOY_HEALTH_TIMEOUT feed GNU timeout(1),

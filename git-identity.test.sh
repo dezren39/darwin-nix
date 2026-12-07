@@ -10,8 +10,12 @@
 # Source-level pins cover the wiring between the three files.
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+# Shared hermetic harness (design #1473; #2418 batch 3): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 mkdir -p "$TMP_ROOT/home"
 export HOME="$(cd "$TMP_ROOT/home" && pwd -P)"
 export GIT_CONFIG_NOSYSTEM=1
@@ -157,8 +161,6 @@ else
   fail "work checkout user.name is '$work_name'"
 fi
 
-if [ "$failures" -gt 0 ]; then
-  echo "git-identity.test.sh: $failures failure(s) across $checks passed checks" >&2
-  exit 1
-fi
-echo "git-identity.test.sh: all $checks checks passed (default identity is personal; work identity is conditional)"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "git-identity.test.sh: all $checks checks passed (default identity is personal; work identity is conditional)"
+harness_summary

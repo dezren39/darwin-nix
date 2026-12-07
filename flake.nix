@@ -1402,10 +1402,12 @@ rec {
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
               cp $src/lib/git-trusted-roots.sh lib/
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./git-discover-repos ./git-discover-repos.test.sh
               patchShebangs ./git-discover-repos
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./git-discover-repos.test.sh
               touch $out
             '';
@@ -1515,11 +1517,14 @@ rec {
             }
             ''
               cp $src/gitSettings.nix $src/gitIncludes.nix $src/homePrograms.nix $src/git-identity.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./git-identity.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               export RENDERED_GITCONFIG=${systemGitconfig}
               export HM_GITCONFIG=${hmGitconfig}
+              export HARNESS_CHECK=1
               bash ./git-identity.test.sh
               touch $out
             '';
@@ -1591,10 +1596,12 @@ rec {
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
               cp $src/lib/git-trusted-roots.sh lib/
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./git-maintain-repos ./git-maintain-repos.test.sh ./git-discover-repos
               patchShebangs ./git-discover-repos ./git-maintain-repos
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./git-maintain-repos.test.sh
               # #1999: a second run starts with an external, read-only
               # XDG_CONFIG_HOME -- the shape that broke the scheduler

@@ -55,7 +55,7 @@ A roadmap row records intent. It is not a go-ahead to build the thing, and it do
 
 - [`ARCHITECTURE.md`](../ARCHITECTURE.md) describes the repo as it is. A design record in [`designs/`](designs/) describes intent while the work is open. When the work ships, update `ARCHITECTURE.md`.
 - [`docs/`](../docs/) holds the sidepulse notes.
-- [`TODO.md`](../TODO.md) is a scratch pad of old configuration notes. Its useful items are listed in the roadmap's Ideas rows, and it is not a plan.
+- The former root `TODO.md` scratch pad was removed in #2419; its useful items are listed in the roadmap's Ideas rows.
 - [`.agents/skills/`](../.agents/skills/) holds the repo-local agent skills, including `update-opencode` and `nix-config`.
 
 ## Related repositories

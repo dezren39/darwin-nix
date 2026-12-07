@@ -71,8 +71,8 @@ simple-rebuild-token-race.test.sh	harness	bash suite sources the shared test har
 simple-rebuild.test.sh	harness	bash suite sources the shared test harness
 spotlight-exclude-artifacts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 spotlight-privacy-exclude.test.py	interpreter-named	suite is run through python
-symlink-scripts.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-symlinker.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+symlink-scripts.test.sh	harness	bash suite sources the shared test harness
+symlinker.test.sh	harness	bash suite sources the shared test harness
 system-activation-helper.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 tmux-navigator.test.sh	harness	bash suite sources the shared test harness
 var-folders-clean.test.sh	harness	bash suite sources the shared test harness

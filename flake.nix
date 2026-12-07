@@ -1141,9 +1141,12 @@ rec {
             }
             ''
               cp $src/symlinker.sh $src/symlinker.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./symlinker.sh ./symlinker.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./symlinker.test.sh
               touch $out
             '';
@@ -1221,9 +1224,12 @@ rec {
             ''
               cp $src/symlink-commands $src/symlink-plugins $src/symlink-scripts.test.sh ./
               cp -r $src/commands $src/plugins ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./symlink-commands ./symlink-plugins ./symlink-scripts.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./symlink-scripts.test.sh
               touch $out
             '';

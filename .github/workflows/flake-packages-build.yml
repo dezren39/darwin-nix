@@ -18,7 +18,7 @@ name: flake packages build
 #
 # Coverage is partitioned by system (#1850, mirroring #1832 in
 # flake-checks-build.yml): the x86_64-linux packages build on
-# ubuntu-latest and the aarch64-darwin packages on macos-15, each
+# ubuntu-latest and the aarch64-darwin packages on macos-26, each
 # list enumerated from the flake for its own system. The mcpx
 # exclusion above applies only to the x86_64-linux list — the
 # aarch64-darwin mcpx output has no other build owner, so the
@@ -31,11 +31,11 @@ name: flake packages build
 # packages build run 45241870310). The package definition stays in
 # the flake for hosts that can fetch the source; re-add it here
 # once a fetchable source for the pinned rev exists.
-# The runner is macos-15, not macos-14: macos-14 jobs in this repo
+# The runner is macos-26, not macos-14: macos-14 jobs in this repo
 # are cancelled at assignment with no runner ever assigned
 # (flake-checks-build run 43999325716; this workflow's first
 # dispatch run 44029008656), while the repo's darwin verify
-# workflows run successfully on macos-15.
+# workflows run successfully on macos-26.
 
 on:
   schedule:

@@ -33,7 +33,7 @@ Per-workflow application in this repo:
   (#1850): each system's package list is derived from the flake
   for that system (`nix eval --json .#packages.x86_64-linux` /
   `.#packages.aarch64-darwin`), never hardcoded, and Darwin
-  packages build on a native macOS runner (macos-15), Linux
+  packages build on a native macOS runner (macos-26), Linux
   packages on ubuntu-latest. The darwin list is the flake's full
   aarch64-darwin package set — the darwin mcpx output has no
   other build owner, so it is not excluded there.
@@ -47,7 +47,7 @@ Per-workflow application in this repo:
   (#1832): each system's check list is derived from the flake for
   that system (`nix eval --json .#checks.x86_64-linux` /
   `.#checks.aarch64-darwin`), never hardcoded, and Darwin checks
-  build on a native macOS runner (macos-15), Linux checks on
+  build on a native macOS runner (macos-26), Linux checks on
   ubuntu-latest. The flake generates no `x86_64-darwin` checks, so
   that system has no partition.
   No path filters: check sources include root-level scripts and

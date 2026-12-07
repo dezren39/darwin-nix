@@ -10,10 +10,15 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Shared environment harness (design #1473, #2418 batch 7).
+# shellcheck source=../../lib/test-harness.sh
+. "$SELF_DIR/../../lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
+trap 'rm -rf "$TMP_ROOT"' EXIT
 SCRIPT="$SELF_DIR/opencode-share.sh"
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
 fail() {
@@ -683,8 +688,6 @@ out_t3="$(run_t "$SRC_T_W" "$TGT_T_W")"; rc_t3=$?
 grep -q "Done (mount 1 target(s))" <<<"$out_t3" || fail "T: writable control missing the Done line"
 [[ $failures -eq $start ]] && ok "T: failed source plans/ mkdir names the source plans dir, counts the target, no overlay blame or attempt (privileged-proof); multi-target peer still mounts; writable control unchanged"
 
-if [[ $failures -gt 0 ]]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all opencode-share tests passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all opencode-share tests passed"
+harness_summary

@@ -40,10 +40,15 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Shared environment harness (design #1473, #2418 batch 7).
+# shellcheck source=../../lib/test-harness.sh
+. "$SELF_DIR/../../lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
+trap 'rm -rf "$TMP_ROOT"' EXIT
 SCRIPT="$SELF_DIR/brew-repair.sh"
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
 fail() {
@@ -404,8 +409,6 @@ rc_w=$?
 grep -q "All cask apps are healthy!" <<<"$out_w" || fail "W: masked rename run lost the healthy verdict"
 [[ $failures -eq $start ]] && ok "W: rename scenario passes with Bash 4 builtins masked (#1886)"
 
-if [[ $failures -gt 0 ]]; then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all brew-repair tests passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all brew-repair tests passed"
+harness_summary

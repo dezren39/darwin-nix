@@ -36,8 +36,8 @@ opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name 
 patch-vscode-insiders.test.sh	harness	bash suite sources the shared test harness
 pkgs/agy-acp-units/agy-auth-verify-unit.test.sh	interpreter-named	suite is run through bash by the orphaned-bash-suites-tests flake check (#2415)
 pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash by the orphaned-bash-suites-tests flake check (#2415)
-pkgs/adopt/adopt.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-pkgs/brew-repair/brew-repair.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+pkgs/adopt/adopt.test.sh	harness	bash suite sources the shared test harness
+pkgs/brew-repair/brew-repair.test.sh	harness	bash suite sources the shared test harness
 pkgs/buffer-backup/check-lock-sync.test.py	interpreter-named	suite is run through python
 pkgs/buffer-backup/cleanup-count.test.mjs	interpreter-named	suite is run through node
 pkgs/bun-bin/check-pin-sync.test.py	interpreter-named	suite is run through python
@@ -54,7 +54,7 @@ pkgs/flake-tidy/tests/test_integration.py	interpreter-named	suite is run through
 pkgs/flake-tidy/tests/test_lock.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_malformed_lock.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_merge.py	interpreter-named	suite is run through python
-pkgs/opencode-share/opencode-share.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+pkgs/opencode-share/opencode-share.test.sh	harness	bash suite sources the shared test harness
 pkgs/rustdesk-units/rd-picker-autogrant.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415); distinct from test_rd_picker_autogrant.py (#1956 unittest suite, also run by that check) — this file is the #2092 grant() probe
 pkgs/service-events/monitor.test.py	interpreter-named	suite is run through python
 plugins/durable-tmpdir.test.mjs	interpreter-named	suite is run through node

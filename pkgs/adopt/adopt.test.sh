@@ -35,10 +35,15 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Shared environment harness (design #1473, #2418 batch 7).
+# shellcheck source=../../lib/test-harness.sh
+. "$SELF_DIR/../../lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
+trap 'rm -rf "$TMP_ROOT"' EXIT
 SCRIPT="$SELF_DIR/adopt.sh"
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
@@ -343,9 +348,7 @@ out="$(cd "$TMP_ROOT/q4" && PATH="$TMP_ROOT/qwin:$PATH" bash "$SCRIPT" --dry-run
 (( rc == 0 )) && ok "Q: successful scutil run exits 0" || fail "Q: successful scutil run exited $rc, want 0: $out"
 [[ "$out" == *"SCUTILMAC = {"* && "$out" != *"HOSTNAMEMAC = {"* ]] && ok "Q: scutil result wins over hostname fallback" || fail "Q: scutil result did not win: $out"
 
-if (( failures )); then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all adopt tests passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all adopt tests passed"
+harness_summary
 

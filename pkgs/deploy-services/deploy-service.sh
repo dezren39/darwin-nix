@@ -175,8 +175,12 @@ health_check() {
       # retry budget would never advance, and the rollback path
       # would never run (#2258). The deploy target is Linux, so GNU
       # timeout is available; on expiry timeout exits non-zero and
-      # the attempt simply counts as unhealthy.
-      timeout "$health_timeout" "$link" --config "$config" health >/dev/null 2>&1
+      # the attempt simply counts as unhealthy. --kill-after covers
+      # a probe that ignores SIGTERM: without it timeout keeps
+      # waiting on the wedged child, the deploy hangs with its lock
+      # held, and rollback never starts (#2404). Mirrors
+      # run_systemctl's bound.
+      timeout --kill-after=1 "$health_timeout" "$link" --config "$config" health >/dev/null 2>&1
       ;;
     *)
       echo "$name: unknown DEPLOY_HEALTH kind: $health_kind" >&2

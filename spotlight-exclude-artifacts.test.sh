@@ -32,7 +32,11 @@ SCRIPT="$SELF_DIR/spotlight-exclude-artifacts"
 
 MARKER=".metadata_never_index"
 
-TMP_ROOT="$(mktemp -d)"
+# Shared environment harness (design #1473, #2418 batch 5).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 export HOME="$TMP_ROOT/home"
 mkdir -p "$HOME"
@@ -440,5 +444,6 @@ esac
   echo "ok: spotlight_mark refuses both symlink variants with return 2"
 ) || fail "spotlight_mark symlink probe failed (see stderr above)"
 
-[ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
-echo "all spotlight-exclude-artifacts flag-shaped-value checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all spotlight-exclude-artifacts flag-shaped-value checks passed"
+harness_summary

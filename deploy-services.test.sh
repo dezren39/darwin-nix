@@ -612,6 +612,62 @@ check "marked opencode config leaves the link alone" link_is "$oc_link" "$old_ta
 check "marked opencode config does not restart" test "$(restart_count)" -eq 0
 rm -rf "$config_home/opencode"
 
+# --- scenario: failed initial restart rolls back (#2401) --------------------
+#
+# A failed initial restart used to exit through fail() with the
+# entrypoint still pointing at the new build, leaving the service
+# down on it. It must take the shared rollback path: restore the old
+# entrypoint first, then attempt the rollback restart.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+export RESTART_FAILS_AT=1
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "failed initial restart exits non-zero" test "$rc" -ne 0
+check "failed initial restart rolls the link back" link_is "$oc_link" "$old_target"
+check "failed initial restart attempts the rollback restart" test "$(restart_count)" -eq 2
+check "failed initial restart is named" \
+  grep -q 'systemctl --user restart openchamber.service failed' "$out"
+check "failed initial restart rollback is reported" grep -q 'rolled back' "$out"
+
+# --- scenario: timed-out initial restart rolls back (#2401) ------------------
+#
+# Deadline expiry is an unsuccessful initial restart too: the first
+# restart hangs past its bound, the rollback restart hangs the same
+# way and is named as the cause, and the deploy stays bounded.
+
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+echo 1 >"$STUB_DIR/hang-restart-from"
+TEST_SYSTEMCTL_TIMEOUT=1
+start=$SECONDS
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "timed-out initial restart exits non-zero" test "$rc" -ne 0
+check "timed-out initial restart is named as a timeout" \
+  grep -q 'timed out after 1s' "$out"
+check "timed-out initial restart rolls the link back" link_is "$oc_link" "$old_target"
+check "timed-out initial restart deploy finishes in bounded time" \
+  test $((SECONDS - start)) -lt 30
+
+# --- scenario: failed initial restart, no previous target (#2401) ------------
+#
+# Clean state: there is nothing to roll back to, so the deploy fails
+# after the single failed restart, naming the restart and the
+# missing rollback target, and does not attempt a second restart.
+
+reset_state
+export RESTART_FAILS_AT=1
+run_deploy openchamber openchamber.service openchamber/start "$new_target"
+check "failed first-ever restart exits non-zero" test "$rc" -ne 0
+check "failed first-ever restart is named" \
+  grep -q 'systemctl --user restart openchamber.service failed' "$out"
+check "failed first-ever restart names the missing rollback target" \
+  grep -q 'no previous target to roll back to' "$out"
+check "failed first-ever restart attempts no rollback restart" \
+  test "$(restart_count)" -eq 1
+
 # --- the real state home is untouched (code#20475) ---------------------------
 #
 # Whatever the scenarios did inside the fake home, the live

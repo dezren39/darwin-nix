@@ -1257,9 +1257,12 @@ rec {
             }
             ''
               cp $src/search.sh $src/search.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./search.sh ./search.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./search.test.sh
               touch $out
             '';
@@ -1654,12 +1657,14 @@ rec {
               cp $src/spotlight-exclude-artifacts $src/spotlight-exclude-artifacts.test.sh $src/git-discover-repos ./
               mkdir -p lib
               cp $src/lib/common.sh lib/
+              cp $src/lib/test-harness.sh lib/
               cp $src/lib/arg-probe.sh lib/
               cp $src/lib/git-trusted-roots.sh lib/
               chmod u+w ./spotlight-exclude-artifacts ./spotlight-exclude-artifacts.test.sh ./git-discover-repos
               patchShebangs ./git-discover-repos
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./spotlight-exclude-artifacts.test.sh
               touch $out
             '';

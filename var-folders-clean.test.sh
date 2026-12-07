@@ -12,7 +12,11 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPER="$SELF_DIR/var-folders-clean.sh"
 
-TMP_ROOT="$(mktemp -d)"
+# Shared environment harness (design #1473, #2418 batch 2).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
@@ -289,9 +293,6 @@ BASH_ENV="$bash32_env" bash "$HELPER" "$ok_root32" >"$TMP_ROOT/out" 2>"$TMP_ROOT
 if [ "$rc" -ne 0 ]; then fail "bash 3.2 success sweep: expected exit 0, got $rc"; fi
 if [ -e "$ok_root32/aa" ] || [ -e "$ok_root32/zz/file2" ] || [ ! -d "$ok_root32/zz" ]; then fail "bash 3.2 success sweep: sweep incomplete"; fi
 
-if [ "$failures" -eq 0 ]; then
-  echo "PASS: /private/var/folders cleaning logic verified successfully."
-else
-  echo "FAIL: test failed with $failures errors" >&2
-  exit 1
-fi
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "PASS: /private/var/folders cleaning logic verified successfully."
+harness_summary

@@ -798,9 +798,12 @@ rec {
             ''
               cp ${./install-determinate-nix} install-determinate-nix
               cp ${./install-determinate-nix.test.sh} install-determinate-nix.test.sh
+              mkdir -p lib
+              cp ${./lib/test-harness.sh} lib/test-harness.sh
               chmod u+w install-determinate-nix install-determinate-nix.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./install-determinate-nix.test.sh
               touch $out
             '';
@@ -1029,7 +1032,10 @@ rec {
             }
             ''
               cp $src/var-folders-clean.sh $src/var-folders-clean.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./var-folders-clean.sh ./var-folders-clean.test.sh
+              export HARNESS_CHECK=1
               bash ./var-folders-clean.test.sh
               touch $out
             '';
@@ -1213,9 +1219,12 @@ rec {
             }
             ''
               cp $src/full-clean.sh $src/full-clean.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./full-clean.sh ./full-clean.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./full-clean.test.sh
               touch $out
             '';

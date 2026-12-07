@@ -1792,6 +1792,23 @@ rec {
               bash ./deploy-services.test.sh ./deploy-service.sh
               touch $out
             '';
+        # #2444: the exec-bit conformance guard. PRs authored through
+        # routes that do not preserve file mode have repeatedly
+        # dropped 100755 -> 100644 from tracked shell scripts as an
+        # invisible side effect (#2338; PRs #2423/#2424/#2431 on eight
+        # scripts). The flake source copy preserves the executable
+        # bit, so running the manifest script against $src fails the
+        # check when any listed script loses its bit.
+        exec-bit-conformance =
+          pkgs.runCommandLocal "exec-bit-conformance"
+            {
+              nativeBuildInputs = [ pkgs.bash ];
+              src = inputs.self;
+            }
+            ''
+              bash $src/tests/exec-bit-conformance.sh $src
+              touch $out
+            '';
         # #659: opencode-prune-report.test.sh extracts the real report
         # script from opencode-prune-report.nix and drives it against stub
         # pruners -- both invoked, clean.sh gets --dry-run and

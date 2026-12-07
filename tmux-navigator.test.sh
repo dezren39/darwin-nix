@@ -25,12 +25,17 @@ check() { # check <label> <condition...>
 }
 
 here="$(cd "$(dirname "$0")" && pwd)"
+# Shared hermetic harness (design #1473; #2418 batch): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. "$here/lib/test-harness.sh"
+harness_init
 src="$here/homeUser.nix"
 [ -f "$src" ] || { say "FAIL - homeUser.nix not found next to test"; exit 1; }
 command -v tmux >/dev/null 2>&1 || { say "FAIL - tmux not on PATH"; exit 1; }
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+tmp="$HARNESS_ROOT/tmp"
+mkdir -p "$tmp"
 
 # Extract the navigator block (Smart pane switching .. just before the
 # copy-mode-vi bindings) and strip the Nix string's 7-space indent.
@@ -94,8 +99,6 @@ check "stubbed tmux 2.9: C-\\ root binding for select-pane -l is installed" \
 check "stubbed tmux 2.9: send-keys uses the single-backslash form" \
   grep -Fq 'send-keys C-\\"' "$tmp/old.keys"
 
-if [ "$fail" -ne 0 ]; then
-  say "tmux-navigator tests FAILED"
-  exit 1
-fi
-say "tmux-navigator tests passed"
+HARNESS_FAILURES="$fail"
+[ "$fail" -eq 0 ] && say "tmux-navigator tests passed"
+harness_summary

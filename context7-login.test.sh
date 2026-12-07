@@ -21,6 +21,11 @@
 set -u
 
 cd "$(dirname "$0")" || exit 1
+# Shared hermetic harness (design #1473; #2418 batch): scratch
+# HOME/TMPDIR/XDG under one root, removed by its EXIT trap.
+# shellcheck source=lib/test-harness.sh
+. ./lib/test-harness.sh
+harness_init
 failures=0
 
 check() { # $1 name, $2 condition-result (0 = pass)
@@ -32,8 +37,8 @@ check() { # $1 name, $2 condition-result (0 = pass)
   fi
 }
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+work="$HARNESS_ROOT/work"
+mkdir -p "$work"
 
 # Extract the recipe's success predicate: the `find ... | grep -q .`
 # pipeline on the context7-login polling line.
@@ -88,9 +93,6 @@ run_predicate "$work/info"
 [ $? -ne 0 ]
 check "recent client-info without the token file does not produce success" $?
 
-if [ "$failures" -eq 0 ]; then
-  echo "all context7-login predicate tests passed"
-else
-  echo "$failures context7-login predicate test(s) FAILED" >&2
-  exit 1
-fi
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all context7-login predicate tests passed"
+harness_summary

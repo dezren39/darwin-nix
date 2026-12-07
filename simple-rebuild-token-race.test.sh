@@ -23,12 +23,17 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Shared environment harness (design #1473, #2418 batch 6).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
+trap 'rm -rf "$TMP_ROOT"' EXIT
 SCRIPT="$SELF_DIR/simple-rebuild.sh"
 
 command -v zsh >/dev/null || { echo "zsh required" >&2; exit 1; }
 
-TMP_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
@@ -166,8 +171,6 @@ run_fail_scenario write "$STUBS/write"
 make_stub "$STUBS/mv" mv 'exit 1'
 run_fail_scenario mv "$STUBS/mv"
 
-if ((failures > 0)); then
-  echo "$failures failure(s)" >&2
-  exit 1
-fi
-echo "all token-race checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all token-race checks passed"
+harness_summary

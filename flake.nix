@@ -689,9 +689,12 @@ rec {
             ''
               cp ${./simple-rebuild.sh} simple-rebuild.sh
               cp ${./simple-rebuild.test.sh} simple-rebuild.test.sh
+              mkdir -p lib
+              cp ${./lib/test-harness.sh} lib/test-harness.sh
               chmod u+w simple-rebuild.sh simple-rebuild.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./simple-rebuild.test.sh
               touch $out
             '';
@@ -742,9 +745,12 @@ rec {
             ''
               cp ${./simple-rebuild.sh} simple-rebuild.sh
               cp ${./simple-rebuild-token-race.test.sh} simple-rebuild-token-race.test.sh
+              mkdir -p lib
+              cp ${./lib/test-harness.sh} lib/test-harness.sh
               chmod u+w simple-rebuild.sh simple-rebuild-token-race.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./simple-rebuild-token-race.test.sh
               touch $out
             '';
@@ -1337,9 +1343,12 @@ rec {
             }
             ''
               cp $src/rebuild.sh $src/backup-zed.sh $src/rebuild-backup-zed.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./rebuild.sh ./backup-zed.sh ./rebuild-backup-zed.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
+              export HARNESS_CHECK=1
               bash ./rebuild-backup-zed.test.sh
               touch $out
             '';

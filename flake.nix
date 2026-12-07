@@ -1073,6 +1073,8 @@ rec {
             }
             ''
               cp $src/homeUser.nix $src/tmux-navigator.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
               chmod u+w ./homeUser.nix ./tmux-navigator.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
@@ -2057,6 +2059,8 @@ rec {
             ''
               cp ${./code-install-extensions.sh} code-install-extensions.sh
               cp ${./code-install-extensions.test.sh} code-install-extensions.test.sh
+              mkdir -p lib
+              cp ${./lib/test-harness.sh} lib/test-harness.sh
               cp ${./config.toml} config.toml
               cp ${./vsc-extensions.txt} vsc-extensions.txt
               chmod u+w code-install-extensions.sh code-install-extensions.test.sh config.toml vsc-extensions.txt

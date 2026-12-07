@@ -881,6 +881,13 @@ rec {
               mkdir -p "$HOME"
               export NIX_PATH="nixpkgs=${inputs.nixpkgs}"
               bash pkgs/agy-acp-units/agy-auth-verify-unit.test.sh
+              # alt-tab-debug.test.sh drives nix-instantiate --eval, which
+              # cannot open the host store's big-lock from inside a build
+              # sandbox; shim it to the dummy store (pure evaluation only).
+              mkdir -p nixshim
+              printf '#!%s\nexec %s --store dummy:// "$@"\n' "$(command -v bash)" "${pkgs.nix}/bin/nix-instantiate" > nixshim/nix-instantiate
+              chmod +x nixshim/nix-instantiate
+              export PATH="$PWD/nixshim:$PATH"
               bash pkgs/alt-tab-debug.test.sh
               touch $out
             '';

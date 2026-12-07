@@ -18,7 +18,11 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF_DIR/simple-rebuild.sh"
 
-TMP_ROOT="$(mktemp -d)"
+# Shared environment harness (design #1473, #2418 batch).
+# shellcheck source=lib/test-harness.sh
+. "$SELF_DIR/lib/test-harness.sh"
+harness_init
+TMP_ROOT="$HARNESS_ROOT"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 failures=0
@@ -80,8 +84,6 @@ case "$MARKERS" in
   *) fail "fresh build not recorded (status=$STATUS markers=[$MARKERS])" ;;
 esac
 
-if [ "$failures" -gt 0 ]; then
-  echo "$failures simple-rebuild phase_build check(s) failed" >&2
-  exit 1
-fi
-echo "all simple-rebuild phase_build checks passed"
+HARNESS_FAILURES="$failures"
+[ "$failures" -eq 0 ] && echo "all simple-rebuild phase_build checks passed"
+harness_summary

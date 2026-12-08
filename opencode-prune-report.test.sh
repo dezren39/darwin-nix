@@ -192,9 +192,12 @@ check "real clean.sh reaches the opencode scratch section" "$?"
 if [ -x /bin/bash ] && /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ]' 2>/dev/null; then
   mkdir -p "$work/store-tools-32"
   cp -R "$work/store-tools/." "$work/store-tools-32/"
+  # Portable rewrite (no `sed -i`, which differs between GNU and BSD sed),
+  # checked: a copy still on its old interpreter would test nothing.
   for f in "$work/store-tools-32"/*; do
-    if [ -f "$f" ] && head -1 "$f" | grep -q '^#!'; then
-      sed -i "1s|^#!.*bash.*$|#!/bin/bash|" "$f"
+    if [ -f "$f" ] && head -1 "$f" | grep -q '^#!.*bash'; then
+      { printf '#!/bin/bash\n'; tail -n +2 "$f"; } > "$f.32" && cat "$f.32" > "$f" && rm -f "$f.32"
+      [ "$(head -1 "$f")" = "#!/bin/bash" ] || check "shebang of ${f##*/} rewritten to /bin/bash" 1
     fi
   done
   # The failing expansion sits on the discovery path for an actual repo, so

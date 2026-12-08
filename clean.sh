@@ -132,7 +132,8 @@ OPT-IN DESTRUCTION (all off by default)
   --tmpdir          Also wipe /private/var/folders, the live per-user temp
                     directory. ~350 MB here, and it takes $TMPDIR out from
                     under processes that are running right now. The OS sweeps
-                    this path on its own anyway.
+                    this path on its own anyway. Refused while an OpenCode
+                    session's directory resolves to a place under it.
   --docker-age N    Age-scoped docker cleanup: remove images and build cache
                     unused for more than N days, and anonymous dangling
                     volumes older than that. Without it: unused images and
@@ -569,9 +570,12 @@ dir_has_open_handles() {
 #   * an OpenCode session's directory (live or archived: archived sessions
 #     are unarchived to resume) is that tree, inside it, or above it --
 #     except the broad roots ($HOME, ~/git, the opencode share, tmp,
-#     tmp/opencode, worktree), which hold everything;
+#     tmp/opencode, worktree), which hold everything. Paths are compared
+#     as recorded AND with symlinks resolved: sessions recorded under the
+#     /private/var/folders/.../T/opencode symlink live in tmp/opencode;
 #   * the tree is a locked git worktree;
-#   * the tree's name appears in the notes (paths the operators cite);
+#   * the tree's name appears in the notes (paths the operators cite), or
+#     the tree is or holds a notes folder;
 #   * a process holds something under it open (callers that delete).
 # Every check fails closed: when one cannot answer, the tree is kept.
 OC_SHARE_DIR="" # set once CALLER_USER_HOME is known (oc_load_session_dirs)
@@ -580,57 +584,74 @@ OC_SESSION_ANCESTORS_FILE="" # every session directory and all its ancestors
 OC_SESSION_DIRS_OK=0
 OC_NAMED_ASKED=""            # names already searched for in the notes
 OC_NAMED_HITS=""             # those of them the notes mention
+OC_ONE_BY_ONE_LOG=""         # names the batch did not settle, searched singly (a file:
+                             # most guard calls run in $(...) subshells, so a
+                             # shell counter would always read 0)
 OC_NOTES_ROOTS=()
+oc_resolve_dir() { # <path> -> physical path of an existing directory (status 1 otherwise)
+  [ -d "$1" ] || return 1
+  (cd -P "$1" 2>/dev/null && pwd -P)
+}
 oc_load_session_dirs() {
-  local db d a broad
+  local db d r a broad found_db=0 tables t query
   [ -n "$OC_SESSION_DIRS_FILE" ] && return 0
   OC_SHARE_DIR="$CALLER_USER_HOME/.local/share/opencode"
-  db="$OC_SHARE_DIR/opencode.db"
   OC_NOTES_ROOTS=()
   [ -d "$OC_SHARE_DIR/lead" ] && OC_NOTES_ROOTS+=("$OC_SHARE_DIR/lead")
   [ -d "$OC_SHARE_DIR/tmp/opencode/program" ] && OC_NOTES_ROOTS+=("$OC_SHARE_DIR/tmp/opencode/program")
   OC_SESSION_DIRS_FILE="$(mktemp /tmp/clean-session-dirs.XXXXXX)" || return 1
   OC_SESSION_ANCESTORS_FILE="$(mktemp /tmp/clean-session-ancestors.XXXXXX)" || return 1
-  if [ -f "$db" ]; then
+  OC_ONE_BY_ONE_LOG="$(mktemp /tmp/clean-named-singly.XXXXXX)" || return 1
+  : >"$OC_SESSION_DIRS_FILE.raw"
+  # OpenCode keeps sessions in opencode.db (and opencode-v2/-next.db on
+  # other channels), in `session` and/or `session_v2` depending on its
+  # version. Read every one that exists, read-only (mode=ro: the database
+  # is live and must never be written), and fail closed on any error.
+  for db in "$OC_SHARE_DIR/opencode.db" "$OC_SHARE_DIR/opencode-v2.db" "$OC_SHARE_DIR/opencode-next.db"; do
+    [ -f "$db" ] || continue
+    found_db=1
     if ! have sqlite3; then
       warn "sqlite3 not found: OpenCode session directories unknown, keeping every candidate"
-      return 1
+      rm -f "$OC_SESSION_DIRS_FILE.raw"; return 1
     fi
-    # Read-only (mode=ro): the database is live and must never be written.
-    # OpenCode keeps sessions in `session` and/or `session_v2` depending on
-    # its version; read whichever exist, and fail closed when neither does.
-    local tables t query=""
-    if ! tables="$(sqlite3 -readonly "file:$db?mode=ro" \
+    if ! tables="$(sqlite3 -readonly -cmd '.timeout 5000' "file:$db?mode=ro" \
         "select name from sqlite_master where type='table' and name in ('session','session_v2');" 2>/dev/null)" \
       || [ -z "$tables" ]; then
       warn "could not find OpenCode's session table in $db: keeping every candidate"
-      return 1
+      rm -f "$OC_SESSION_DIRS_FILE.raw"; return 1
     fi
+    query=""
     for t in $tables; do query="${query:+$query union }select directory from $t"; done
-    if ! sqlite3 -readonly "file:$db?mode=ro" "$query;" >"$OC_SESSION_DIRS_FILE.raw" 2>/dev/null; then
-      rm -f "$OC_SESSION_DIRS_FILE.raw"
+    if ! sqlite3 -readonly -cmd '.timeout 5000' "file:$db?mode=ro" "$query;" >>"$OC_SESSION_DIRS_FILE.raw" 2>/dev/null; then
       warn "could not read session directories from $db: keeping every candidate"
-      return 1
+      rm -f "$OC_SESSION_DIRS_FILE.raw"; return 1
     fi
-  else
-    : >"$OC_SESSION_DIRS_FILE.raw"
+  done
+  if [ "$found_db" = "0" ] && [ -d "$OC_SHARE_DIR/worktree" ]; then
+    # Worktrees exist but no database does: sessions are unknown, not absent.
+    warn "no OpenCode database in $OC_SHARE_DIR although worktree/ exists: keeping every candidate"
+    rm -f "$OC_SESSION_DIRS_FILE.raw"; return 1
   fi
   broad=" $CALLER_USER_HOME $CALLER_USER_HOME/git $OC_SHARE_DIR $OC_SHARE_DIR/tmp $OC_SHARE_DIR/tmp/opencode $OC_SHARE_DIR/worktree / "
+  r="$(oc_resolve_dir "$CALLER_USER_HOME")" && broad="$broad$r $r/git $r/.local/share/opencode $r/.local/share/opencode/tmp $r/.local/share/opencode/tmp/opencode $r/.local/share/opencode/worktree "
   while IFS= read -r d; do
     d="${d%/}"
-    [ -n "$d" ] || continue
-    case "$broad" in *" $d "*) ;; *) printf '%s\n' "$d" >>"$OC_SESSION_DIRS_FILE" ;; esac
-    a="$d"
-    while [ -n "$a" ]; do printf '%s\n' "$a"; a="${a%/*}"; done >>"$OC_SESSION_ANCESTORS_FILE"
+    case "$d" in /*) ;; *) continue ;; esac   # only absolute paths mean anything here
+    for a in "$d" "$(oc_resolve_dir "$d" 2>/dev/null)"; do
+      [ -n "$a" ] || continue
+      case "$broad" in *" $a "*) ;; *) printf '%s\n' "$a" >>"$OC_SESSION_DIRS_FILE" ;; esac
+      while [ -n "$a" ]; do printf '%s\n' "$a"; a="${a%/*}"; done >>"$OC_SESSION_ANCESTORS_FILE"
+    done
   done <"$OC_SESSION_DIRS_FILE.raw"
   rm -f "$OC_SESSION_DIRS_FILE.raw"
   OC_SESSION_DIRS_OK=1
+  trap oc_cleanup_tmpfiles EXIT   # the repository half widens this trap
 }
-oc_worktree_locked() { # <path> -> 0 when <path> is a locked linked worktree
+oc_worktree_locked() { # <path> -> 0 when locked OR when that cannot be read
   local gd
   [ -f "$1/.git" ] || return 1
-  gd="$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null)"
-  [ -n "$gd" ] || return 1
+  gd="$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null)" || return 0
+  [ -n "$gd" ] || return 0
   case "$gd" in /*) ;; *) gd="$1/$gd" ;; esac
   [ -e "$gd/locked" ]
 }
@@ -638,27 +659,33 @@ oc_worktree_locked() { # <path> -> 0 when <path> is a locked linked worktree
 # notes, one per line (status 0 found, 1 none, >1 failed). lead/worktrees,
 # lead/inventory and lead/backup list every tree on the machine, so they are
 # left out, as the operators' own name check does. The `**/` form matters:
-# rg's `-g '!backup/**'` does not exclude a nested lead/backup.
+# rg's `-g '!backup/**'` does not exclude a nested lead/backup. --no-config
+# and -s keep a user's ripgrep config (say --ignore-case) out of it; -I
+# keeps grep's "Binary file ... matches" lines out of the -o stream.
 oc_notes_search() {
   if have rg; then
-    rg -o -N --no-filename -F --no-ignore --hidden \
+    rg --no-config -s -o -N --no-filename -F --no-ignore --hidden \
       -g '!**/worktrees/**' -g '!**/inventory/**' -g '!**/backup/**' \
       -f "$1" -- "${OC_NOTES_ROOTS[@]}" 2>/dev/null
   else
-    grep -rhoF --exclude-dir=worktrees --exclude-dir=inventory --exclude-dir=backup \
+    grep -rhoIF --exclude-dir=worktrees --exclude-dir=inventory --exclude-dir=backup \
       -f "$1" -- "${OC_NOTES_ROOTS[@]}" 2>/dev/null
   fi
 }
-# oc_prepare_named -- candidate names on stdin. Searches the notes for all
-# of them at once instead of one ~9 s scan per name (measured: 10,425 names
-# in 4 passes, 41 s). One pass with -o can hide a name that overlaps an
-# earlier match ("abc" in "abcd" when "abcd"'s prefix matched first), so
-# found names are dropped and the rest searched again until a pass finds
-# none -- at which point no remaining name occurs anywhere. Names shorter
-# than 3 characters are not searched; oc_named_in_notes treats them as named.
+# oc_prepare_named <names-file> -- one name per line. Searches the notes for
+# all of them at once instead of one ~9 s scan per name (measured: 10,425
+# names in 4 passes, 41 s). One pass with -o can hide a name that overlaps
+# an earlier match ("abc" in "abcd" when "abcd" matched first), so found
+# names are dropped and the rest searched again until a pass finds none --
+# then no remaining name occurs anywhere. A pass whose output is not a
+# subset of the names searched (a config, a binary-file notice) leaves the
+# names unsettled; oc_named_in_notes then searches each one (fail closed).
+# Names shorter than 3 characters are not searched; they count as named.
+# Called with a file, not on a pipe: a function on the right of a pipe runs
+# in a subshell, and the batch's results would be lost (they were, once).
 oc_prepare_named() {
   local todo hits all rc
-  [ "${#OC_NOTES_ROOTS[@]}" -gt 0 ] || { cat >/dev/null; return 0; }
+  [ "${#OC_NOTES_ROOTS[@]}" -gt 0 ] || return 0
   if [ -z "$OC_NAMED_ASKED" ]; then
     OC_NAMED_ASKED="$(mktemp /tmp/clean-named-asked.XXXXXX)" || return 0
     OC_NAMED_HITS="$(mktemp /tmp/clean-named-hits.XXXXXX)" || return 0
@@ -666,17 +693,18 @@ oc_prepare_named() {
   all="$(mktemp /tmp/clean-named-all.XXXXXX)" || return 0
   todo="$(mktemp /tmp/clean-named-todo.XXXXXX)" || { rm -f "$all"; return 0; }
   hits="$(mktemp /tmp/clean-named-pass.XXXXXX)" || { rm -f "$all" "$todo"; return 0; }
-  awk 'length($0) >= 3' | LC_ALL=C sort -u >"$all"
+  awk 'length($0) >= 3' "$1" | LC_ALL=C sort -u >"$all"
   LC_ALL=C comm -23 "$all" <(LC_ALL=C sort -u "$OC_NAMED_ASKED") >"$todo"
   cp "$todo" "$all"
   while [ -s "$todo" ]; do
     oc_notes_search "$todo" | awk '!seen[$0]++' | LC_ALL=C sort >"$hits"
     rc="${PIPESTATUS[0]}"
-    if [ "$rc" -gt 1 ]; then
-      # The search failed: leave these names unasked, so each one is judged
-      # by oc_named_in_notes's own search (which fails closed).
-      rm -f "$all" "$todo" "$hits"
-      return 0
+    if [ "$rc" -gt 1 ] || [ -n "$(LC_ALL=C comm -13 "$todo" "$hits" | head -1)" ]; then
+      # Failed, or printed something that is not one of the names: the
+      # remaining names stay unsettled and are searched one by one.
+      LC_ALL=C comm -23 "$all" "$todo" >"$all.settled"
+      mv "$all.settled" "$all"
+      break
     fi
     [ -s "$hits" ] || break
     cat "$hits" >>"$OC_NAMED_HITS"
@@ -695,8 +723,9 @@ oc_named_in_notes() { # <name> -> 0 when named (or unverifiable), 1 when not
     [ "$rc" -eq 1 ] && return 1
     return 0
   fi
+  [ -n "$OC_ONE_BY_ONE_LOG" ] && printf '%s\n' "$1" >>"$OC_ONE_BY_ONE_LOG"
   if have rg; then
-    rg -q -F --no-ignore --hidden -g '!**/worktrees/**' -g '!**/inventory/**' -g '!**/backup/**' \
+    rg --no-config -s -q -F --no-ignore --hidden -g '!**/worktrees/**' -g '!**/inventory/**' -g '!**/backup/**' \
       -- "$1" "${OC_NOTES_ROOTS[@]}" 2>/dev/null; rc=$?
   else
     grep -rqF --exclude-dir=worktrees --exclude-dir=inventory --exclude-dir=backup \
@@ -705,25 +734,36 @@ oc_named_in_notes() { # <name> -> 0 when named (or unverifiable), 1 when not
   [ "$rc" -eq 1 ] && return 1
   return 0
 }
+# oc_session_reason <path> -- the session rule alone (no lock/notes/lsof).
+oc_session_reason() {
+  local path="$1" p rc a
+  local -a ancs=()
+  for p in "$path" "$(oc_resolve_dir "$path" 2>/dev/null)"; do
+    [ -n "$p" ] || continue
+    # A session directory at or inside <path>: <path> is one of its ancestors.
+    grep -qxF -- "$p" "$OC_SESSION_ANCESTORS_FILE" 2>/dev/null; rc=$?
+    [ "$rc" -eq 1 ] || { echo "an OpenCode session uses it or a directory inside it"; return 0; }
+    # A session directory above <path> (broad roots excluded).
+    ancs=(); a="$p"
+    while :; do a="${a%/*}"; [ -n "$a" ] || break; ancs+=("$a"); done
+    if [ "${#ancs[@]}" -gt 0 ] && [ -s "$OC_SESSION_DIRS_FILE" ]; then
+      printf '%s\n' "${ancs[@]}" | grep -qxFf - "$OC_SESSION_DIRS_FILE" 2>/dev/null; rc=$?
+      [ "$rc" -eq 1 ] || { echo "it is inside an OpenCode session's directory"; return 0; }
+    fi
+  done
+  return 1
+}
 # oc_protected_reason <path> [nolsof] -- prints why nothing in or under
 # <path> may be deleted and returns 0, or returns 1 when no rule applies.
 # nolsof skips the open-handle check, for callers that run their own.
 oc_protected_reason() {
-  local path="${1%/}" mode="${2:-}" a handles_rc
-  local -a ancs=()
+  local path="${1%/}" mode="${2:-}" r handles_rc
   if [ "$OC_SESSION_DIRS_OK" != "1" ]; then echo "session directories could not be read"; return 0; fi
-  # A session directory at or inside <path>: <path> is one of its ancestors.
-  if grep -qxF -- "$path" "$OC_SESSION_ANCESTORS_FILE" 2>/dev/null; then
-    echo "an OpenCode session uses it or a directory inside it"; return 0
-  fi
-  # A session directory above <path> (broad roots excluded).
-  a="$path"
-  while :; do a="${a%/*}"; [ -n "$a" ] || break; ancs+=("$a"); done
-  if [ "${#ancs[@]}" -gt 0 ] && [ -s "$OC_SESSION_DIRS_FILE" ] \
-    && printf '%s\n' "${ancs[@]}" | grep -qxFf - "$OC_SESSION_DIRS_FILE" 2>/dev/null; then
-    echo "it is inside an OpenCode session's directory"; return 0
-  fi
-  if oc_worktree_locked "$path"; then echo "it is a locked git worktree"; return 0; fi
+  oc_session_reason "$path" && return 0
+  for r in "${OC_NOTES_ROOTS[@]}"; do
+    case "$r" in "$path"|"$path"/*) echo "it is or holds the operators' notes"; return 0 ;; esac
+  done
+  if oc_worktree_locked "$path"; then echo "it is a locked git worktree (or its lock cannot be read)"; return 0; fi
   if oc_named_in_notes "${path##*/}"; then echo "its name appears in the lead or program notes"; return 0; fi
   [ "$mode" = "nolsof" ] && return 1
   dir_has_open_handles "$path"; handles_rc=$?
@@ -731,8 +771,25 @@ oc_protected_reason() {
   [ "$handles_rc" -eq 2 ] && { echo "open handles cannot be verified"; return 0; }
   return 1
 }
+# oc_path_protected <path> [nolsof] -- oc_protected_reason for <path> and for
+# every directory between it and the nearest broad root, so a tree inside a
+# named or locked tree (a nested repo, a review copy's src/) is covered too.
+# The session rule already covers ancestors; this adds locks and names.
+oc_path_protected() {
+  local path="${1%/}" mode="${2:-}" a stop
+  oc_protected_reason "$path" "$mode" && return 0
+  stop=" $CALLER_USER_HOME $CALLER_USER_HOME/git $OC_SHARE_DIR $OC_SHARE_DIR/tmp $OC_SHARE_DIR/tmp/opencode $OC_SHARE_DIR/worktree / "
+  a="$path"
+  while :; do
+    a="${a%/*}"
+    [ -n "$a" ] || return 1
+    case "$stop" in *" $a "*) return 1 ;; esac
+    if oc_worktree_locked "$a"; then echo "it is inside a locked git worktree ($a)"; return 0; fi
+    if oc_named_in_notes "${a##*/}"; then echo "it is inside a tree the notes name ($a)"; return 0; fi
+  done
+}
 oc_cleanup_tmpfiles() {
-  rm -f "$OC_SESSION_DIRS_FILE" "$OC_SESSION_ANCESTORS_FILE" "$OC_NAMED_ASKED" "$OC_NAMED_HITS"
+  rm -f "$OC_SESSION_DIRS_FILE" "$OC_SESSION_ANCESTORS_FILE" "$OC_NAMED_ASKED" "$OC_NAMED_HITS" "$OC_ONE_BY_ONE_LOG"
 }
 
 # ---------------------------------------------------------------------------
@@ -804,7 +861,8 @@ as_user() {
   # directly. `sudo -u <self>` needs a password or a tty that launchd does
   # not have, and a failed probe read as "tool not installed".
   if [ "$(id -un)" = "$CALLER_USER" ]; then env HOME="$CALLER_USER_HOME" "$@"; return; fi
-  sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" "$@"
+  # sudo resets the environment: carry GIT_OPTIONAL_LOCKS (set above) across.
+  sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" GIT_OPTIONAL_LOCKS=0 "$@"
 }
 as_user_have() {
   if [ "$(id -un)" = "$CALLER_USER" ]; then command -v "$1" >/dev/null 2>&1; return; fi
@@ -974,7 +1032,25 @@ print_unknown_scratch_report() {
 # --only-tmpdir exits immediately; a full run exits after the remaining sweeps
 # and final report.
 run_tmpdir_sweep() {
-  local _tmpdir_status=0
+  local _tmpdir_status=0 _d _r _vf
+  # --tmpdir empties every per-user temp dir, which no other guard can see
+  # into. Refuse while any existing OpenCode session directory resolves to a
+  # place under it (a real, non-symlink T/opencode holding worktrees).
+  oc_load_session_dirs
+  if [ "$OC_SESSION_DIRS_OK" != "1" ]; then
+    warn "/private/var/folders sweep refused: OpenCode session directories could not be read"
+    outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "session directories unknown"
+    return 0
+  fi
+  _vf="$(oc_resolve_dir "$VAR_FOLDERS_ROOT")" || _vf="$VAR_FOLDERS_ROOT"
+  while IFS= read -r _d; do
+    _r="$(oc_resolve_dir "$_d")" || continue
+    case "$_r" in "$_vf"/*)
+      warn "/private/var/folders sweep refused: an OpenCode session works in $_r"
+      outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "a session works under it"
+      return 0 ;;
+    esac
+  done <"$OC_SESSION_DIRS_FILE"
   bash "$SELF_DIR/var-folders-clean.sh" "$VAR_FOLDERS_ROOT" || _tmpdir_status=$?
   if [ "$_tmpdir_status" -ne 0 ]; then
     warn "/private/var/folders sweep failed: var-folders-clean.sh could not delete everything (see above)"
@@ -1013,9 +1089,23 @@ fi
 #############################################################################
 if [ "$DO_CACHES" = "1" ]; then
 
-# The live-work guard (oc_protected_reason) needs the session directories.
+# The live-work guard (oc_protected_reason) needs the session directories,
+# and the names the sweeps below may ask about, searched in one batch: the
+# entries of opencode's tmp and of every var-folders T, and the projects
+# that hold flake GC roots.
 oc_load_session_dirs
 trap oc_cleanup_tmpfiles EXIT
+NAMES_FILE="$(mktemp /tmp/clean-names.XXXXXX)"
+{
+  ls -A "$OC_SHARE_DIR/tmp" 2>/dev/null
+  for _vf_t in "$VAR_FOLDERS_ROOT"/*/*/T; do [ -d "$_vf_t" ] && ls -A "$_vf_t" 2>/dev/null; done
+  for _gl in /nix/var/nix/gcroots/auto/*; do
+    _gt="$(readlink "$_gl" 2>/dev/null)" || continue
+    printf '%s\n' "${_gt%%/.direnv/*}" | awk -F/ '{for (i = 1; i <= NF; i++) print $i}'
+  done
+} >"$NAMES_FILE"
+oc_prepare_named "$NAMES_FILE"
+rm -f "$NAMES_FILE"
 
 echo "🐳 docker"
 # Images and build cache, plus ANONYMOUS dangling volumes -- nothing else.
@@ -1145,16 +1235,20 @@ sweep_named_library_caches() { # <Library/Caches dir> <name>...
 sweep_named_library_caches "$CALLER_USER_HOME/Library/Caches" "${LIBRARY_CACHES_NAMED[@]}"
 # ~/Library/Logs: never wholesale. It holds logs launchd agents are writing
 # and logs the operators read (OpenChamber/main.log, DiagnosticReports).
-# Only the named log dirs below lose files older than a week.
+# Only the named log dirs below lose LOG files (by extension) older than a
+# week: OneDrive keeps keystores and settings beside its logs there
+# (general.keystore, collector-url.txt), and those are not logs.
 LIBRARY_LOG_DIRS=(OneDrive)
 LIBRARY_LOG_STALE_DAYS=7
 for _ld in "${LIBRARY_LOG_DIRS[@]}"; do
   _ld="$CALLER_USER_HOME/Library/Logs/$_ld"
   [ -d "$_ld" ] || continue
   if [ "$DRY_RUN" = "1" ]; then
-    find "$_ld" -type f -mtime "+${LIBRARY_LOG_STALE_DAYS}" -print 2>/dev/null | sed "s|^$CALLER_USER_HOME|~|; s|^|  would delete: |"
+    find "$_ld" -type f \( -name '*.odl' -o -name '*.odlgz' -o -name '*.odlsent' -o -name '*.aodl' -o -name '*.log' \) \
+      -mtime "+${LIBRARY_LOG_STALE_DAYS}" -print 2>/dev/null | sed "s|^$CALLER_USER_HOME|~|; s|^|  would delete: |"
   else
-    find "$_ld" -type f -mtime "+${LIBRARY_LOG_STALE_DAYS}" -delete 2>/dev/null
+    find "$_ld" -type f \( -name '*.odl' -o -name '*.odlgz' -o -name '*.odlsent' -o -name '*.aodl' -o -name '*.log' \) \
+      -mtime "+${LIBRARY_LOG_STALE_DAYS}" -delete 2>/dev/null
   fi
 done
 # Not here on purpose: /var/vm/sleepimage (macOS writes it again at the next
@@ -1505,6 +1599,8 @@ sweep_stale_flake_gc_roots() {
         fresh_status=$?
         if [ "$fresh_status" -ne 0 ]; then
           warn "flake GC root freshness scan failed for $owner_dir; preserving $link and $target"
+        elif [ -z "$fresh" ] && _sp="$(oc_path_protected "$owner_dir" nolsof)"; then
+          info "keeping the flake GC root of ${owner_dir/#$CALLER_USER_HOME/\~}: $_sp"   # live-work guard
         elif [ -z "$fresh" ]; then
           del "$link" "$target"; freed=$((freed + 1))
         fi
@@ -1745,6 +1841,9 @@ sweep_short_lived_scratch() {
     dir_has_open_handles "$entry"; handles_rc=$?
     [ "$handles_rc" -eq 0 ] && continue  # something has it open
     if [ "$handles_rc" -eq 2 ]; then echo "  keeping (cannot verify open handles; lsof unavailable): ${entry/#$CALLER_USER_HOME/\~}"; continue; fi
+    if _sp="$(oc_protected_reason "$entry" nolsof)"; then  # live-work guard
+      echo "  keeping ($_sp): ${entry/#$CALLER_USER_HOME/\~}"; continue
+    fi
     del "$entry"; removed=$((removed + 1))
   done
   # Stale uv cache locks: a crashed `uv` leaves one of these behind, which is
@@ -1756,6 +1855,9 @@ sweep_short_lived_scratch() {
     dir_has_open_handles "$lock"; handles_rc=$?
     [ "$handles_rc" -eq 0 ] && continue  # something has it open
     if [ "$handles_rc" -eq 2 ]; then echo "  keeping (cannot verify open handles; lsof unavailable): ${lock/#$CALLER_USER_HOME/\~}"; continue; fi
+    if _sp="$(oc_protected_reason "$lock" nolsof)"; then  # live-work guard
+      echo "  keeping ($_sp): ${lock/#$CALLER_USER_HOME/\~}"; continue
+    fi
     del "$lock"; removed=$((removed + 1))
   done < <(find "$base" -maxdepth 1 -name 'uv-*.lock' -mmin "+$((SHORT_SCRATCH_STALE_HOURS * 60))" 2>/dev/null)
   _ss_total_removed=$((_ss_total_removed + removed))
@@ -1804,6 +1906,8 @@ sweep_ad_hoc_postgres_dirs() {
       dir_has_open_handles "$pgdir"; handles_rc=$?
       if [ "$handles_rc" -eq 2 ]; then
         echo "  keeping (cannot verify open handles; lsof unavailable): ${pgdir/#$CALLER_USER_HOME/\~}"
+      elif [ "$handles_rc" -eq 1 ] && _sp="$(oc_path_protected "$pgdir" nolsof)"; then
+        echo "  keeping ($_sp): ${pgdir/#$CALLER_USER_HOME/\~}"   # live-work guard
       elif [ "$handles_rc" -eq 1 ]; then
         if [ "$DRY_RUN" = "1" ]; then echo "  would remove (postgres data dir, idle >${PG_SCRATCH_STALE_HOURS}h): ${pgdir/#$CALLER_USER_HOME/\~}"
         else echo "  removing (postgres data dir, idle >${PG_SCRATCH_STALE_HOURS}h): ${pgdir/#$CALLER_USER_HOME/\~}"; del "$pgdir"; fi
@@ -1917,15 +2021,21 @@ echo "   $n_repos repos, $n_wt worktrees, $n_found artifact dirs"
 # for in the notes in one batch: the owning trees, the parents of artifacts
 # outside any tree, and the entries of the opencode scratch roots.
 echo "📝 checking which trees the operators' notes name"
+# Every path component of every tree and artifact parent (the guard also
+# checks the trees above a tree, up to the nearest broad root), plus the
+# entries of the opencode scratch roots.
+NAMES_FILE="$(mktemp /tmp/clean-names.XXXXXX)"
 {
-  awk -F'\t' '$1=="repo"||$1=="worktree"{n=$2; sub(/.*\//,"",n); print n}' "$DISCOVERY_FILE"
-  awk -F'\t' '$1=="FOUND"{p=$4; sub(/\/[^\/]*$/,"",p); sub(/.*\//,"",p); print p}' "$DISCOVERY_FILE"
+  awk -F'\t' '$1=="repo"||$1=="worktree"{print $2} $1=="FOUND"{print $4}' "$DISCOVERY_FILE" \
+    | awk -F/ '{for (i = 1; i <= NF; i++) print $i}'
   if [ -z "$TARGET_PATH" ]; then
-    for _ocd in "$OC_SHARE_DIR/tmp/opencode" "$OC_SHARE_DIR/worktree" "$OC_SHARE_DIR"; do
+    for _ocd in "$OC_SHARE_DIR/tmp/opencode" "$OC_SHARE_DIR/worktree" "$OC_SHARE_DIR" "$VAR_FOLDERS_ROOT"/*/*/T/opencode; do
       [ -d "$_ocd" ] && ls -A "$_ocd" 2>/dev/null
     done
   fi
-} | oc_prepare_named
+} >"$NAMES_FILE"
+oc_prepare_named "$NAMES_FILE"
+rm -f "$NAMES_FILE"
 
 # Is a repo/worktree safe to prune artifacts from? Two independent gates.
 #
@@ -2127,7 +2237,7 @@ artifact_owner() {
 # protects everything in <tree>, or to empty. Cached per tree.
 unit_protection() {
   if ! idle_cache_get "prot:$1"; then
-    idle_cache_set "prot:$1" "$(oc_protected_reason "$1" nolsof)"
+    idle_cache_set "prot:$1" "$(oc_path_protected "$1" nolsof)"
     idle_cache_get "prot:$1"
   fi
   UNIT_PROT="$IDLE_CACHE_VALUE"
@@ -2161,7 +2271,15 @@ while IFS=$'\t' read -r tag reason status path; do
           idle_cache_get "$owner_repo"
         fi
         if [ "$IDLE_CACHE_VALUE" = "idle" ]; then
-          del_and_stub "$path"; PRUNED=$((PRUNED + 1))
+          # Idle tree, but a process may still hold this artifact (a dev
+          # server's .venv touches nothing for days): keep it then, and when
+          # lsof cannot answer.
+          dir_has_open_handles "$path"; _art_rc=$?
+          if [ "$_art_rc" -eq 1 ]; then
+            del_and_stub "$path"; PRUNED=$((PRUNED + 1))
+          else
+            mark_dir "$path"
+          fi
         elif artifact_is_prunable "$path"; then
           # Repo is dirty or recently touched, but THIS artifact (not source)
           # is independently stale and nothing has it open: uncommitted work
@@ -2181,7 +2299,9 @@ while IFS=$'\t' read -r tag reason status path; do
           else idle_cache_set "$parent" active; fi
           idle_cache_get "$parent"
         fi
-        if [ "$IDLE_CACHE_VALUE" = "idle" ]; then
+        _art_rc=0
+        [ "$IDLE_CACHE_VALUE" = "idle" ] && { dir_has_open_handles "$path"; _art_rc=$?; }
+        if [ "$IDLE_CACHE_VALUE" = "idle" ] && [ "$_art_rc" -eq 1 ]; then
           del_and_stub "$path"; PRUNED=$((PRUNED + 1)); NONGIT=$((NONGIT + 1))
         else
           mark_dir "$path"
@@ -2243,8 +2363,13 @@ sweep_repo_postgres_dirs() {
       fresh_probe repo-postgres "$_pgdir" "$_pgdir" -type f -not -name "$SPOTLIGHT_MARKER" -mmin "-$((PG_SCRATCH_STALE_HOURS * 60))" -print -quit || continue  # freshness unverifiable (#2286): keep
       if [ -z "$FRESH_PROBE_RESULT" ]; then
         dir_has_open_handles "$_pgdir"; _handles_rc=$?
+        # The innermost tree holding the cluster may be a protected nested
+        # repo inside this unprotected one.
+        artifact_owner "$_pgdir"; unit_protection "${ARTIFACT_OWNER:-$_owner}"
         if [ "$_handles_rc" -eq 2 ]; then
           echo "  keeping (cannot verify open handles; lsof unavailable): ${_pgdir/#$CALLER_USER_HOME/\~}"
+        elif [ -n "$UNIT_PROT" ]; then
+          echo "  keeping ($UNIT_PROT): ${_pgdir/#$CALLER_USER_HOME/\~}"   # live-work guard
         elif [ "$_handles_rc" -eq 1 ]; then
           if [ "$DRY_RUN" = "1" ]; then echo "  would remove (postgres data dir in repo, idle >${PG_SCRATCH_STALE_HOURS}h): ${_pgdir/#$CALLER_USER_HOME/\~}"
           else echo "  removing (postgres data dir in repo, idle >${PG_SCRATCH_STALE_HOURS}h): ${_pgdir/#$CALLER_USER_HOME/\~}"; del "$_pgdir"; fi
@@ -2435,6 +2560,9 @@ if [ -z "$TARGET_PATH" ]; then
     info "opencode/ root scratch skipped (pass --opencode-root-scratch to sweep it, --dry-run first recommended)"
   fi
 fi
+# Every name above should have been settled by the one batched search; a
+# nonzero count means each of those names cost its own scan of the notes.
+info "notes check: $(LC_ALL=C sort -u "$OC_ONE_BY_ONE_LOG" 2>/dev/null | awk 'END { print NR }') names searched one by one"
 
 
 # Recovery only: caller-repository maintenance runs as CALLER_USER, so this
@@ -2521,6 +2649,10 @@ repair_git_ownership() {
 repo_tree_group_is_idle() {
   local repo="$1" wt wt_list
   repo_is_idle "$repo" || return 1
+  # A repo, or a worktree of it, that the live-work guard protects (a
+  # session uses it, it is locked or the notes name it) never gets the
+  # grace-free `gc --prune=now`: downgrade, exactly as for an active one.
+  unit_protection "$repo"; [ -z "$UNIT_PROT" ] || return 1
   # Fail closed on a failed worktree list (#2250): the process-
   # substitution feed used to drop git's exit status, so a failed
   # list read as "no worktrees" and the group read as idle even when
@@ -2535,6 +2667,7 @@ repo_tree_group_is_idle() {
     [ -d "$wt" ] || continue          # registered but swept: nothing to check
     [ "$wt" = "$repo" ] && continue
     repo_is_idle "$wt" || return 1
+    unit_protection "$wt"; [ -z "$UNIT_PROT" ] || return 1
   done < <(printf '%s\n' "$wt_list" |
              awk '/^worktree /{p=substr($0,10)} /^prunable/{p=""} /^$/{if(p!="")print p; p=""} END{if(p!="")print p}')
   return 0

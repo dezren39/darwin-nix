@@ -197,7 +197,12 @@ if [ -x /bin/bash ] && /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ]' 2>/dev/nul
       sed -i "1s|^#!.*bash.*$|#!/bin/bash|" "$f"
     fi
   done
-  env PATH="$work/test-bin:$PATH" HOME="$work/real-home" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/real-home/Applications" \
+  # The failing expansion sits on the discovery path for an actual repo, so
+  # this home holds one (an empty home never reaches it: the leg passed
+  # against the broken git-discover-repos until the repo was added).
+  mkdir -p "$work/home32/.local/share/opencode/tmp/opencode" "$work/home32/Applications" "$work/home32/git/r1"
+  git -C "$work/home32/git/r1" init -q
+  env PATH="$work/test-bin:$PATH" HOME="$work/home32" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/home32/Applications" \
     /bin/bash "$work/store-tools-32/clean.sh" --dry-run --no-git-maintenance > "$work/real32.out" 2>&1
   rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -207,6 +212,8 @@ if [ -x /bin/bash ] && /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ]' 2>/dev/nul
   [ "$rc" -eq 0 ]; check "report shape exits 0 under /bin/bash 3" "$?"
   grep -q 'opencode scratch dirs' "$work/real32.out"
   check "report shape reaches the opencode scratch section under /bin/bash 3" "$?"
+  grep -q '1 repos, 0 worktrees' "$work/real32.out"
+  check "discovery under /bin/bash 3 found the fixture repo" "$?"
 else
   echo "skip: no Bash 3 at /bin/bash here (the macOS-only leg)"
 fi

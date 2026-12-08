@@ -170,8 +170,15 @@ fi
 exec "$@"
 SUDO
 chmod +x "$work/test-bin/sudo"
+# clean.sh runs commands directly when it is not root (no sudo at all), so
+# the cask probe would reach the runner's real Homebrew, whose casks the
+# sandbox cannot query. Point it at a brew stub with an empty cask list
+# (CLEAN_BREW, a test seam like CLEAN_APPS_DIR).
+printf '#!%s\ncase "$*" in --prefix) echo "%s" ;; "list --cask") : ;; *) exit 0 ;; esac\n' \
+  "$(command -v bash)" "$work/test-brew" > "$work/test-bin/brew-stub"
+chmod +x "$work/test-bin/brew-stub"
 env PATH="$work/test-bin:$PATH" HOME="$work/real-home" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/real-home/Applications" \
-  bash "$work/store-tools/clean.sh" --dry-run --no-git-maintenance > "$work/real.out" 2>&1
+  CLEAN_BREW="$work/test-bin/brew-stub" bash "$work/store-tools/clean.sh" --dry-run --no-git-maintenance > "$work/real.out" 2>&1
 rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "real clean.sh output (exit $rc):" >&2
@@ -206,7 +213,7 @@ if [ -x /bin/bash ] && /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ]' 2>/dev/nul
   mkdir -p "$work/home32/.local/share/opencode/tmp/opencode" "$work/home32/Applications" "$work/home32/git/r1"
   git -C "$work/home32/git/r1" init -q
   env PATH="$work/test-bin:$PATH" HOME="$work/home32" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/home32/Applications" \
-    /bin/bash "$work/store-tools-32/clean.sh" --dry-run --no-git-maintenance > "$work/real32.out" 2>&1
+    CLEAN_BREW="$work/test-bin/brew-stub" /bin/bash "$work/store-tools-32/clean.sh" --dry-run --no-git-maintenance > "$work/real32.out" 2>&1
   rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "clean.sh under /bin/bash 3 (exit $rc):" >&2

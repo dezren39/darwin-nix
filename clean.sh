@@ -418,6 +418,9 @@ get_free_bytes() { df -k / | awk 'NR==2 {print $4 * 1024}'; }
 # the prefix with the most casks rather than trusting PATH.
 real_brew() {
   local best="" bestn=-1 p n
+  # CLEAN_BREW is a test seam (same pattern as CLEAN_APPS_DIR below):
+  # production leaves it unset and the search below picks the prefix.
+  if [ -n "${CLEAN_BREW:-}" ]; then printf '%s' "$CLEAN_BREW"; return; fi
   for p in /opt/homebrew/bin/brew /usr/local/bin/brew "$(command -v brew 2>/dev/null)"; do
     [ -x "$p" ] || continue
     n=$(ls "$("$p" --prefix 2>/dev/null)/Caskroom" 2>/dev/null | wc -l | tr -d ' ')
@@ -554,13 +557,21 @@ dir_has_open_handles() {
   # (One function, and ${LSOF_SNAPSHOT:-}, for the same reason: the tests
   # extract it alone and run it under `set -u`.)
   command -v lsof >/dev/null 2>&1 || return 2
+  # lsof names physical paths; compare the path as given and resolved (for
+  # a file, through its parent directory).
+  phys=""
+  if [ -d "$path" ]; then
+    phys="$(cd -P "$path" 2>/dev/null && pwd -P)"
+  elif [ -d "${path%/*}" ]; then
+    phys="$(cd -P "${path%/*}" 2>/dev/null && pwd -P)/${path##*/}"
+  fi
   # lsof escapes bytes outside printable ASCII (\xc3\xa9) unless the locale
-  # says otherwise, so a path with such bytes would never match the
-  # snapshot: ask lsof about that one path directly (the old, slow way).
-  if (LC_ALL=C; case "$path" in *[!\ -~]*) exit 0 ;; esac; exit 1); then
+  # says otherwise, so a path (given or resolved) with such bytes would
+  # never match the snapshot: ask lsof about it directly (the old, slow way).
+  if (LC_ALL=C; case "$path$phys" in *[!\ -~]*) exit 0 ;; esac; exit 1); then
     err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)" || return 2
-    if [ -d "$path" ]; then out="$(lsof +D "$path" 2>"$err_file")"; rc=$?
-    else out="$(lsof -- "$path" 2>"$err_file")"; rc=$?; fi
+    if [ -d "$path" ]; then out="$(lsof +D "${phys:-$path}" 2>"$err_file")"; rc=$?
+    else out="$(lsof -- "${phys:-$path}" 2>"$err_file")"; rc=$?; fi
     [ -s "$err_file" ] && rc=2
     rm -f "$err_file"
     [ -n "$out" ] && return 0
@@ -592,14 +603,6 @@ dir_has_open_handles() {
     hdr="$(head -1 "$LSOF_SNAPSHOT" 2>/dev/null)"
   fi
   [ "${hdr%% *}" = "#ok" ] || return 2
-  # lsof names physical paths; compare the path as given and resolved (for
-  # a file, through its parent directory).
-  phys=""
-  if [ -d "$path" ]; then
-    phys="$(cd -P "$path" 2>/dev/null && pwd -P)"
-  elif [ -d "${path%/*}" ]; then
-    phys="$(cd -P "${path%/*}" 2>/dev/null && pwd -P)/${path##*/}"
-  fi
   for cand in "$path" "$phys"; do
     [ -n "$cand" ] || continue
     if grep -qxF -- "$cand" "$LSOF_SNAPSHOT" || grep -qF -- "$cand/" "$LSOF_SNAPSHOT"; then
@@ -1173,6 +1176,7 @@ if [ "$ONLY_UNKNOWN_SCRATCH" = "1" ]; then
   else
     print_unknown_scratch_report
   fi
+  [ -n "$OC_ONE_BY_ONE_LOG" ] && info "notes check: $(LC_ALL=C sort -u "$OC_ONE_BY_ONE_LOG" 2>/dev/null | awk 'END { print NR }') names kept without a batched search"
   exit 0
 fi
 
@@ -2721,7 +2725,7 @@ repair_git_ownership() {
       # Read the pointer, do not run git: as root git would touch the
       # caller's repo, and as the caller it cannot read a root-owned 0600
       # pointer -- the very case this repair exists for.
-      git_dir="$(sed -n 's/^gitdir: //p' "$path/.git" 2>/dev/null | head -1)"
+      git_dir="$(tr -d '\r' <"$path/.git" 2>/dev/null | sed -n 's/^gitdir: //p' | head -1)"
       case "$git_dir" in ''|/*) ;; *) git_dir="$path/$git_dir" ;; esac
       [ -n "$git_dir" ] && git_dir="$(cd -P "$git_dir" 2>/dev/null && pwd -P)"
       [ -n "$git_dir" ] || { warn "could not resolve gitdir for $path"; continue; }

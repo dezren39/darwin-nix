@@ -849,6 +849,8 @@ dh() { # <PATH prefix dir> <path> -> prints the guard's status
 [ "$(dh "$DH_DIR/bin" "$DH_DIR/link")" = 0 ] && echo "ok: snapshot: a tree given through a symlink is matched resolved" || fail "snapshot: missed a holder through a symlinked tree"
 [ "$(dh "$DH_DIR/bin" "$DH_DIR/link/lock")" = 0 ] && echo "ok: snapshot: a file under a symlinked parent is matched resolved" || fail "snapshot: missed a held file under a symlinked parent"
 [ "$(dh "$DH_DIR/bin" "$DH_DIR/café")" = 0 ] && echo "ok: snapshot: a non-ASCII tree is asked about directly" || fail "snapshot: missed the holder of a non-ASCII tree"
+ln -s "$DH_DIR/café" "$DH_DIR/asciilink"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/asciilink")" = 0 ] && echo "ok: snapshot: an ASCII symlink to a non-ASCII tree is asked about directly" || fail "snapshot: missed the holder of a non-ASCII tree behind an ASCII symlink"
 rm -f "$DH_DIR/snap"
 [ "$(dh "$DH_DIR/bin-warn" "$DH_DIR/free")" = 2 ] && echo "ok: snapshot: lsof diagnostics on stderr read as unknown (keep)" || fail "snapshot: an lsof diagnostic was read as a complete snapshot"
 rm -rf "$DH_DIR"

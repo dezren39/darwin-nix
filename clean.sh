@@ -777,27 +777,31 @@ oc_protected_reason() {
 # every directory between it and the nearest broad root, so a tree inside a
 # named or locked tree (a nested repo, a review copy's src/) is covered too.
 # The session rule already covers ancestors; this adds locks and names.
-# The walk stays inside the caller's home (the notes cite trees there; a
-# walk through /private/var/folders or /tmp would meet names like "T" and
-# "tmp" and keep everything), stops at the broad roots and at an
+# Locks are checked all the way up. Names only inside the caller's home
+# (the notes cite trees there; outside it a walk through
+# /private/var/folders or /tmp meets names like "T" and "tmp" and would
+# keep everything) and only of 3+ characters (~/go would otherwise protect
+# every tree below it). The walk stops at the broad roots and at an
 # OpenChamber project-ID directory (worktree/<id>/, which the notes cite as
-# a whole), and judges only names of 3+ characters (shorter ones, such as
-# ~/go, would otherwise count as named and protect every tree below them).
+# a whole) -- but not at a flat worktree directly under worktree/, whose
+# own lock and name still protect the repos nested in it. (In a `case`
+# pattern `*` also matches `/`, hence the explicit .git test.)
 oc_path_protected() {
-  local path="${1%/}" mode="${2:-}" a stop name
+  local path="${1%/}" mode="${2:-}" a stop name in_home=0
   oc_protected_reason "$path" "$mode" && return 0
-  case "$path" in "$CALLER_USER_HOME"/*) ;; *) return 1 ;; esac
+  a="$(oc_resolve_dir "$path" 2>/dev/null)" || a="$path"
+  case "$a" in "$CALLER_USER_HOME"/*) in_home=1 ;; esac
   stop=" $CALLER_USER_HOME $CALLER_USER_HOME/git $OC_SHARE_DIR $OC_SHARE_DIR/tmp $OC_SHARE_DIR/tmp/opencode $OC_SHARE_DIR/worktree / "
-  a="$path"
   while :; do
     a="${a%/*}"
     [ -n "$a" ] || return 1
     case "$stop" in *" $a "*) return 1 ;; esac
     case "$a" in
       "$OC_SHARE_DIR/worktree"/*/*) ;;
-      "$OC_SHARE_DIR/worktree"/*) return 1 ;;
+      "$OC_SHARE_DIR/worktree"/*) [ -e "$a/.git" ] || return 1 ;;
     esac
     if oc_worktree_locked "$a"; then echo "it is inside a locked git worktree ($a)"; return 0; fi
+    [ "$in_home" = "1" ] || continue
     name="${a##*/}"
     [ "${#name}" -ge 3 ] || continue
     if oc_named_in_notes "$name"; then echo "it is inside a tree the notes name ($a)"; return 0; fi

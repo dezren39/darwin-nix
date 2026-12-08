@@ -558,7 +558,9 @@ unset VAR_FOLDERS_ROOT
 #            sessabove/inner/.venv (a session directory ABOVE the tree),
 #            tmp/opencode/viasymlink (a session recorded through the
 #            var-folders T/opencode symlink), git/named-proj/sub/nested/.venv
-#            (a repo nested in a tree the notes name), tmp/opencode/program
+#            (a repo nested in a tree the notes name), wt-named/sub/nest/.venv
+#            and wt-locked/sub/nest/.venv (repos nested in a flat named or
+#            locked worktree), tmp/opencode/program
 #            (a notes folder, though no note says "program"), wt-held
 #            (+ .venv; lsof reports a holder)
 #   removed: wt-free (clean, pushed, idle, unprotected -- although a session
@@ -586,7 +588,7 @@ lw_git() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t G
   HOME="$LW_HOME" git -c init.defaultBranch=main "$@"; }
 lw_git init -q --bare "$LW_REMOTE" || fail "live-work fixture: bare init failed"
 lw_git init -q "$LW_HOME/git/main" || fail "live-work fixture: init failed"
-printf '.venv/\n' > "$LW_HOME/git/main/.gitignore"
+printf '.venv/\nsub/\n' > "$LW_HOME/git/main/.gitignore"
 echo src > "$LW_HOME/git/main/src.txt"
 lw_git -C "$LW_HOME/git/main" add .gitignore src.txt
 lw_git -C "$LW_HOME/git/main" commit -qm init || fail "live-work fixture: commit failed"
@@ -610,6 +612,16 @@ for r in named-proj named-proj/sub/nested; do
   lw_git -C "$LW_HOME/git/$r" add .gitignore
   lw_git -C "$LW_HOME/git/$r" commit -qm init || fail "live-work fixture: commit $r failed"
   mkdir -p "$LW_HOME/git/$r/.venv/lib"; echo x > "$LW_HOME/git/$r/.venv/lib/mod.py"
+done
+# Repos nested in a flat named worktree and in a flat locked one: the
+# worktree's own name and lock must protect them too.
+for r in wt-named/sub/nest wt-locked/sub/nest; do
+  mkdir -p "$LW_WT/$r"
+  lw_git init -q "$LW_WT/$r" || fail "live-work fixture: init $r failed"
+  printf '.venv/\n' > "$LW_WT/$r/.gitignore"
+  lw_git -C "$LW_WT/$r" add .gitignore
+  lw_git -C "$LW_WT/$r" commit -qm init || fail "live-work fixture: commit $r failed"
+  mkdir -p "$LW_WT/$r/.venv/lib"; echo x > "$LW_WT/$r/.venv/lib/mod.py"
 done
 # The var-folders T/opencode symlink a session was recorded through.
 mkdir -p "$LW_ROOT/vf/aa/bb/T" "$LW_OC/tmp/opencode/viasymlink" "$LW_OC/tmp/opencode/program"
@@ -651,8 +663,8 @@ if command -v sqlite3 >/dev/null 2>&1; then
   unset VAR_FOLDERS_ROOT
   [ "$STATUS" -eq 0 ] || fail "live-work run exited $STATUS (want 0, stderr: $ERR)"
   case "$OUT" in
-    *"3 repos, 10 worktrees"*) echo "ok: live-work run discovery stayed inside the fixture HOME" ;;
-    *) fail "live-work run discovery was not the fixture's 3 repos and 10 worktrees (got: $OUT)" ;;
+    *"5 repos, 10 worktrees"*) echo "ok: live-work run discovery stayed inside the fixture HOME" ;;
+    *) fail "live-work run discovery was not the fixture's 5 repos and 10 worktrees (got: $OUT)" ;;
   esac
   for k in wt-session wt-locked wt-named wt-sessinside sessabove/inner wt-held; do
     [ -d "$LW_WT/$k/.venv" ] && echo "ok: $k keeps its .venv" || fail "$k lost its .venv (live-work guard)"
@@ -662,6 +674,10 @@ if command -v sqlite3 >/dev/null 2>&1; then
   done
   [ -d "$LW_HOME/git/named-proj/sub/nested/.venv" ] && echo "ok: a repo nested in a named tree keeps its .venv" \
     || fail "a repo nested in a tree the notes name lost its .venv"
+  for k in wt-named wt-locked; do
+    [ -d "$LW_WT/$k/sub/nest/.venv" ] && echo "ok: a repo nested in the flat worktree $k keeps its .venv" \
+      || fail "a repo nested in the flat worktree $k lost its .venv"
+  done
   [ -d "$LW_OC/tmp/opencode/viasymlink" ] && echo "ok: a session recorded through the T/opencode symlink keeps its dir" \
     || fail "a session recorded through the T/opencode symlink lost its dir"
   [ -f "$LW_OC/tmp/opencode/program/status.md" ] && echo "ok: the program notes folder is kept" \

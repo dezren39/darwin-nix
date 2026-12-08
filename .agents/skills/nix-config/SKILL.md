@@ -38,7 +38,7 @@ switch`), fixes repo ownership, commits empty markers (hostname + build store
   is untested until a switch and what the user should check afterwards.
 - `just fmt` — treefmt (nixfmt + rustfmt, via `nix fmt`) + flake-tidy (run before finishing nix edits).
 - `nix fmt` — treefmt (nixfmt + rustfmt).
-- `./clean` — aggressive disk cleanup (nix GC, docker prune, caches). Destructive.
+- `./clean` — disk cleanup (nix GC, docker image prune, named caches, idle scratch). Deletes; run `./clean --dry-run` first. It skips anything an OpenCode session, a worktree lock or the operators' notes protect; Trash and package caches are opt-in (`--empty-trash`, `--package-caches`).
 
 ## Module wiring (important — non-standard)
 

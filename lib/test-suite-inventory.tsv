@@ -10,7 +10,6 @@ clean.test.sh	harness	bash suite sources the shared test harness
 code-install-extensions.test.sh	harness	bash suite sources the shared test harness
 context7-login.test.sh	harness	bash suite sources the shared test harness
 deploy-services.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-full-clean.test.sh	harness	bash suite sources the shared test harness
 gc-root-activation.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 git-discover-repos.test.sh	harness	bash suite sources the shared test harness
 git-identity.test.sh	harness	bash suite sources the shared test harness

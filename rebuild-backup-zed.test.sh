@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the rebuild.sh / backup-zed.sh argument guards (#1190):
 #   PR #1169 added the same no-argument guard to three scripts
-#   (#1167), but full-clean.test.sh pins only the bash script. The
+#   (#1167), but full-clean.test.sh (removed 2026-12-08) pinned only the bash script. The
 #   two zsh scripts' copies of the guard had no test at all, so a
 #   future edit (or a zsh parsing quirk) could silently restore the
 #   #1167 behaviour: --help / a typo'd flag runs the rebuild or the

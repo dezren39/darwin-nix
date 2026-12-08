@@ -103,6 +103,10 @@ check "failure is reported in the log" "$(grep -q 'report complete (rc=1)' "$wor
 check "StartCalendarInterval defined" "$(grep -q 'StartCalendarInterval' opencode-prune-report.nix; echo $?)"
 check "RunAtLoad is false" "$(grep -q 'RunAtLoad = false;' opencode-prune-report.nix; echo $?)"
 check "report log under Library/Logs" "$(grep -q 'Library/Logs/opencode-prune-report.log' opencode-prune-report.nix; echo $?)"
+# launchd's default PATH (/usr/bin:/bin:/usr/sbin:/sbin) made every tool
+# probe read "not installed" and resolved `#!/usr/bin/env bash` to macOS's
+# Bash 3.2: the job must set its own PATH, with nix bash first.
+check "job sets PATH with nix bash first" "$(grep -q 'PATH = "${pkgs.bash}/bin:' opencode-prune-report.nix; echo $?)"
 # Comment lines legitimately mention --apply; only executable lines matter.
 check "extracted report never passes --apply" "$(! grep -v '^[[:space:]]*#' "$work/report.sh" | grep -q -- '--apply'; echo $?)"
 
@@ -176,6 +180,36 @@ fi
 [ "$rc" -eq 0 ]; check "real store-copied clean.sh exits 0 in the report shape" "$?"
 grep -q 'opencode scratch dirs' "$work/real.out"
 check "real clean.sh reaches the opencode scratch section" "$?"
+
+# --- the same report under macOS's own Bash 3.2 ------------------------------
+# From 2026-12-03 to 2026-12-07 every scheduled report died at
+# git-discover-repos ("bare_depth_args[@]: unbound variable": an empty
+# array under `set -u`, which Bash 3.2 rejects) because the job's
+# `#!/usr/bin/env bash` resolved to /bin/bash. Run the store copies with
+# /bin/bash -- clean.sh as the interpreter's argument and git-discover-repos
+# through a /bin/bash shebang -- where that is Bash 3 (macOS). Elsewhere, or
+# when the sandbox hides /bin/bash, the leg is skipped and says so.
+if [ -x /bin/bash ] && /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ]' 2>/dev/null; then
+  mkdir -p "$work/store-tools-32"
+  cp -R "$work/store-tools/." "$work/store-tools-32/"
+  for f in "$work/store-tools-32"/*; do
+    if [ -f "$f" ] && head -1 "$f" | grep -q '^#!'; then
+      sed -i "1s|^#!.*bash.*$|#!/bin/bash|" "$f"
+    fi
+  done
+  env PATH="$work/test-bin:$PATH" HOME="$work/real-home" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/real-home/Applications" \
+    /bin/bash "$work/store-tools-32/clean.sh" --dry-run --no-git-maintenance > "$work/real32.out" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "clean.sh under /bin/bash 3 (exit $rc):" >&2
+    sed 's/^/  /' "$work/real32.out" >&2
+  fi
+  [ "$rc" -eq 0 ]; check "report shape exits 0 under /bin/bash 3" "$?"
+  grep -q 'opencode scratch dirs' "$work/real32.out"
+  check "report shape reaches the opencode scratch section under /bin/bash 3" "$?"
+else
+  echo "skip: no Bash 3 at /bin/bash here (the macOS-only leg)"
+fi
 
 echo
 if [ "$failures" -eq 0 ]; then

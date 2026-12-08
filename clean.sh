@@ -21,6 +21,12 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SELF_DIR/lib/common.sh"
 ARG_PROGRAM="clean.sh"
 outcome_init "$ARG_PROGRAM"
+# Every idle probe runs `git status` in repositories and worktrees that live
+# agent sessions are using. Without this, each status refreshes the index
+# under index.lock, and a session's own `git add`/`commit` that lands in the
+# same instant fails with "index.lock: File exists". Read-only probes must
+# not take that lock (2026-12-08 review).
+export GIT_OPTIONAL_LOCKS=0
 
 # ---------------------------------------------------------------------------
 # Flags. Vocabulary matches git-maintain-repos and spotlight-exclude-artifacts.
@@ -47,8 +53,7 @@ MAINT_DEPTH="--deep"
 REPO_FLAGS_USED=""
 USE_SUDO=""          # empty = decide from --dry-run
 CLEAN_TMPDIR="${CLEAN_TMPDIR:-0}"   # opt-in: wipe /private/var/folders
-VAR_FOLDERS_ROOT="${VAR_FOLDERS_ROOT:-/private/var/folders}" # var-folders root for the --tmpdir sweep AND the opencode scratch tidy/discovery roots below (env seam so tests can point it at a fixture, #1346)
-TIDY_MOVE_FAILURES=0   # incremented by tidy_file_to_bucket/tidy_dir_to_bucket when an archive move fails (#1337)
+VAR_FOLDERS_ROOT="${VAR_FOLDERS_ROOT:-/private/var/folders}" # var-folders root for the --tmpdir sweep AND the opencode scratch sweep/discovery roots below (env seam so tests can point it at a fixture, #1346)
 BREW_DRIFT_FAILURES=0  # incremented by brew_cask_drift_check when `brew list --cask` fails (#1918)
 MAS_DRIFT_FAILURES=0   # incremented by mas_app_drift_check when `mas list` fails (#2018)
 EVAL_CACHE_FAILURES=0  # incremented by sweep_eval_caches when the Tier-3 freshness `find` fails (#2167)
@@ -70,6 +75,16 @@ ONLY_UNKNOWN_SCRATCH="${ONLY_UNKNOWN_SCRATCH:-0}"
 # maintenance first -- a plain `--system --tmpdir` test run would do
 # real host cleanup outside any fixture before reaching the sweep.
 ONLY_TMPDIR="${ONLY_TMPDIR:-0}"
+# Opt-in: each of these destroys something the user, a running agent
+# session or a test run may still depend on, so none runs by default.
+# --empty-trash: ~/.Trash once held a 24 GiB database copy the user had not
+# decided on. --package-caches: package-manager caches (bun, uv, npm, go,
+# yarn, pip, ...). Venvs and node_modules are APFS clones of these caches,
+# so a clean while agents run frees ~30% of it and they re-download all of
+# it (measured 2026-12-08: `uv cache clean` freed 0.34 of 1.2 GiB, and the
+# cache held 0.81 GiB again 20 minutes later).
+EMPTY_TRASH=0
+PACKAGE_CACHES=0
 # Collects every name-blind catch-all hit (flagged or, with
 # --prune-unknown-scratch, deleted) for the report printed at the very end.
 # A plain array, not a file: this runs once per invocation, in one process,
@@ -113,16 +128,16 @@ MAINTENANCE
   --quick           Run maintenance at --quick instead of --deep.
   --dry-run         Print what would happen; deletes nothing.
 
-OPT-IN DESTRUCTION (both off by default; measured as not worth their risk)
+OPT-IN DESTRUCTION (all off by default)
   --tmpdir          Also wipe /private/var/folders, the live per-user temp
                     directory. ~350 MB here, and it takes $TMPDIR out from
                     under processes that are running right now. The OS sweeps
                     this path on its own anyway.
-  --docker-age N    Age-scoped docker cleanup: remove containers, images and
-                    dangling volumes unused for more than N days, and never
-                    touch the colima VM itself. Without it, docker cleanup is
-                    all-or-nothing (`system prune --all --volumes`) and the VM
-                    may be recreated when it looks empty.
+  --docker-age N    Age-scoped docker cleanup: remove images and build cache
+                    unused for more than N days, and anonymous dangling
+                    volumes older than that. Without it: unused images and
+                    build cache, plus anonymous dangling volumes. Containers,
+                    named volumes and the colima VM are never touched.
   --expire-reflog   Force `git reflog expire` during --deep maintenance.
                     Measured 0 MB of reclaim across the largest repos here:
                     almost nothing is held by reflog alone. Without it, gc
@@ -159,6 +174,22 @@ OPT-IN DESTRUCTION (both off by default; measured as not worth their risk)
                     is skipped. The isolated form of --tmpdir: no HALF 1
                     system cleanup runs first, so it is safe to point at
                     a fixture (see VAR_FOLDERS_ROOT) from tests.
+  --empty-trash     Also empty ~/.Trash (and root's). Off by default: the
+                    Trash is where the user parks things they have not
+                    decided to lose yet.
+  --package-caches  Also clear package-manager caches: bun, uv (prune), npm,
+                    pnpm, yarn, go (build and module caches), cargo, pip,
+                    deno, composer, nuget, and the language-cache dirs under
+                    ~. Off by default: venvs and node_modules are APFS clones
+                    of these caches, so a clean while agents run frees ~30%
+                    and they re-download 100% (measured 2026-12-08). Even
+                    with it, bun/go are skipped while a bun/go/gopls runs.
+
+NEVER, IN ANY MODE
+  Anything inside a tree an OpenCode session uses (live or archived), a
+  locked git worktree, or a tree whose name the operators' notes mention
+  (~/.local/share/opencode/lead, tmp/opencode/program); ~/Library/Caches or
+  ~/Library/Logs wholesale; a docker container or named volume; a colima VM.
 
 TUNABLES (environment)
   (validated at startup: a non-integer value — or 0 where 0 is not
@@ -167,11 +198,6 @@ TUNABLES (environment)
                                         are removed (paired with a clean-tree check)
   HOME_ARTIFACT_STALE_DAYS  default 7   same, for artifact dirs directly in ~, where
                                         no repository gate applies
-  COLIMA_STOPPED_STALE_DAYS default 10  a STOPPED, non-default colima profile
-                                        whose disk file hasn't been written to in
-                                        this long is deleted on mtime alone (no
-                                        live daemon to verify emptiness); `default`
-                                        is never considered regardless of age
   OPENCODE_TMP_STALE_DAYS       default 7   age gate for loose entries in
                                         ~/.local/share/opencode/tmp/opencode,
                                         git-gated like HOME_ARTIFACT_STALE_DAYS
@@ -181,16 +207,6 @@ TUNABLES (environment)
                                         directly in ~/.local/share/opencode
                                         (app's own files/dirs are protected;
                                         requires --opencode-root-scratch)
-  OPENCODE_TIDY_PROTECT_DAYS    default 1   tmp/opencode tidy pass: a dir with
-                                        any file modified within this window
-                                        (anywhere in its subtree) is entirely
-                                        skipped, never partially reorganised
-  OPENCODE_TIDY_LARGE_MB        default 200 tmp/opencode tidy pass: postgres
-                                        data dirs (by PG_VERSION marker) and
-                                        anything at or above this size inside
-                                        an eligible leaf dir are deleted
-                                        outright before the remainder is
-                                        archived into _loose/<year>/<month>/
   CACHE_STALE_DAYS     default 3   age gate for nix caches / flake GC roots
   LOG_STALE_DAYS       default 0   0 = drop all logs, N = keep last N days
   SHORT_SCRATCH_STALE_HOURS default 8   age gate (hours) for tool-prefixed
@@ -251,6 +267,8 @@ while [ $# -gt 0 ]; do
     --prune-unknown-scratch) PRUNE_UNKNOWN_SCRATCH=1 ;;
     --only-unknown-scratch) ONLY_UNKNOWN_SCRATCH=1 ;;
     --only-tmpdir)    ONLY_TMPDIR=1 ;;
+    --empty-trash)    EMPTY_TRASH=1 ;;
+    --package-caches) PACKAGE_CACHES=1 ;;
     --no-sudo)        USE_SUDO=0 ;;
     --no-git-maintenance|--no-maintenance|--no-git) { DO_MAINTENANCE=0; arg_used REPO_FLAGS_USED "$1"; } ;;
     --quick)          { MAINT_DEPTH="--quick"; arg_used REPO_FLAGS_USED --quick; } ;;
@@ -314,7 +332,7 @@ fi
 # and skips the check: the later
 # ${VAR:-default} assignments supply a known-good literal, and an empty
 # env value takes that default the same way.
-_clean_positive_vars="ARTIFACT_STALE_DAYS HOME_ARTIFACT_STALE_DAYS CACHE_STALE_DAYS COLIMA_STOPPED_STALE_DAYS OPENCODE_TMP_STALE_DAYS OPENCODE_WORKTREE_STALE_DAYS OPENCODE_ROOT_STALE_DAYS OPENCODE_TIDY_PROTECT_DAYS OPENCODE_TIDY_LARGE_MB SHORT_SCRATCH_STALE_HOURS PG_SCRATCH_STALE_HOURS ACTIVE_ARTIFACT_STALE_HOURS PYTEST_KEEP_HOURS UNKNOWN_SCRATCH_MIN_MB UNKNOWN_SCRATCH_STALE_DAYS"
+_clean_positive_vars="ARTIFACT_STALE_DAYS HOME_ARTIFACT_STALE_DAYS CACHE_STALE_DAYS OPENCODE_TMP_STALE_DAYS OPENCODE_WORKTREE_STALE_DAYS OPENCODE_ROOT_STALE_DAYS SHORT_SCRATCH_STALE_HOURS PG_SCRATCH_STALE_HOURS ACTIVE_ARTIFACT_STALE_HOURS PYTEST_KEEP_HOURS UNKNOWN_SCRATCH_MIN_MB UNKNOWN_SCRATCH_STALE_DAYS"
 for _v in $_clean_positive_vars; do
   _val="${!_v:-}"
   [ -n "$_val" ] || continue
@@ -525,12 +543,196 @@ dir_has_open_handles() {
   # into harnesses whose TMPDIR can point at an already-removed scratch
   # dir, and a bare mktemp failure there would misread idle as unknown.
   err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)" || return 2
-  out="$(lsof +D "$path" 2>"$err_file")"; rc=$?
+  if [ -d "$path" ]; then
+    out="$(lsof +D "$path" 2>"$err_file")"; rc=$?
+  else
+    # A regular file: `lsof +D <file>` prints "not a directory" and exits 1,
+    # which the stderr rule below reads as unknown, so every file was kept
+    # forever -- 634 stale uv-*.lock files on 2026-12-08. Ask lsof about the
+    # file itself (exit 1 with empty stderr when nothing holds it).
+    out="$(lsof -- "$path" 2>"$err_file")"; rc=$?
+  fi
   err="$(cat "$err_file" 2>/dev/null)"; rm -f "$err_file"
   [ -n "$out" ] && return 0
   if [ "$rc" -eq 1 ] && [ -n "$err" ]; then return 2; fi
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then return 1; fi
   return 2
+}
+
+# --- live-work guard ---------------------------------------------------------
+# This machine runs 20-30 agent sessions at once, each in a worktree under
+# ~/.local/share/opencode/worktree with its own .venv and node_modules, and
+# keeps its operators' notes in ~/.local/share/opencode/lead and
+# tmp/opencode/program. Idle-by-mtime and clean-by-git do not mean unused
+# there: a session between turns touches nothing for hours. So no step
+# deletes anything in or under a tree when (2026-12-08 review):
+#   * an OpenCode session's directory (live or archived: archived sessions
+#     are unarchived to resume) is that tree, inside it, or above it --
+#     except the broad roots ($HOME, ~/git, the opencode share, tmp,
+#     tmp/opencode, worktree), which hold everything;
+#   * the tree is a locked git worktree;
+#   * the tree's name appears in the notes (paths the operators cite);
+#   * a process holds something under it open (callers that delete).
+# Every check fails closed: when one cannot answer, the tree is kept.
+OC_SHARE_DIR="" # set once CALLER_USER_HOME is known (oc_load_session_dirs)
+OC_SESSION_DIRS_FILE=""      # session directories, minus the broad roots
+OC_SESSION_ANCESTORS_FILE="" # every session directory and all its ancestors
+OC_SESSION_DIRS_OK=0
+OC_NAMED_ASKED=""            # names already searched for in the notes
+OC_NAMED_HITS=""             # those of them the notes mention
+OC_NOTES_ROOTS=()
+oc_load_session_dirs() {
+  local db d a broad
+  [ -n "$OC_SESSION_DIRS_FILE" ] && return 0
+  OC_SHARE_DIR="$CALLER_USER_HOME/.local/share/opencode"
+  db="$OC_SHARE_DIR/opencode.db"
+  OC_NOTES_ROOTS=()
+  [ -d "$OC_SHARE_DIR/lead" ] && OC_NOTES_ROOTS+=("$OC_SHARE_DIR/lead")
+  [ -d "$OC_SHARE_DIR/tmp/opencode/program" ] && OC_NOTES_ROOTS+=("$OC_SHARE_DIR/tmp/opencode/program")
+  OC_SESSION_DIRS_FILE="$(mktemp /tmp/clean-session-dirs.XXXXXX)" || return 1
+  OC_SESSION_ANCESTORS_FILE="$(mktemp /tmp/clean-session-ancestors.XXXXXX)" || return 1
+  if [ -f "$db" ]; then
+    if ! have sqlite3; then
+      warn "sqlite3 not found: OpenCode session directories unknown, keeping every candidate"
+      return 1
+    fi
+    # Read-only (mode=ro): the database is live and must never be written.
+    # OpenCode keeps sessions in `session` and/or `session_v2` depending on
+    # its version; read whichever exist, and fail closed when neither does.
+    local tables t query=""
+    if ! tables="$(sqlite3 -readonly "file:$db?mode=ro" \
+        "select name from sqlite_master where type='table' and name in ('session','session_v2');" 2>/dev/null)" \
+      || [ -z "$tables" ]; then
+      warn "could not find OpenCode's session table in $db: keeping every candidate"
+      return 1
+    fi
+    for t in $tables; do query="${query:+$query union }select directory from $t"; done
+    if ! sqlite3 -readonly "file:$db?mode=ro" "$query;" >"$OC_SESSION_DIRS_FILE.raw" 2>/dev/null; then
+      rm -f "$OC_SESSION_DIRS_FILE.raw"
+      warn "could not read session directories from $db: keeping every candidate"
+      return 1
+    fi
+  else
+    : >"$OC_SESSION_DIRS_FILE.raw"
+  fi
+  broad=" $CALLER_USER_HOME $CALLER_USER_HOME/git $OC_SHARE_DIR $OC_SHARE_DIR/tmp $OC_SHARE_DIR/tmp/opencode $OC_SHARE_DIR/worktree / "
+  while IFS= read -r d; do
+    d="${d%/}"
+    [ -n "$d" ] || continue
+    case "$broad" in *" $d "*) ;; *) printf '%s\n' "$d" >>"$OC_SESSION_DIRS_FILE" ;; esac
+    a="$d"
+    while [ -n "$a" ]; do printf '%s\n' "$a"; a="${a%/*}"; done >>"$OC_SESSION_ANCESTORS_FILE"
+  done <"$OC_SESSION_DIRS_FILE.raw"
+  rm -f "$OC_SESSION_DIRS_FILE.raw"
+  OC_SESSION_DIRS_OK=1
+}
+oc_worktree_locked() { # <path> -> 0 when <path> is a locked linked worktree
+  local gd
+  [ -f "$1/.git" ] || return 1
+  gd="$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null)"
+  [ -n "$gd" ] || return 1
+  case "$gd" in /*) ;; *) gd="$1/$gd" ;; esac
+  [ -e "$gd/locked" ]
+}
+# oc_notes_search <patterns-file> -- every literal pattern occurrence in the
+# notes, one per line (status 0 found, 1 none, >1 failed). lead/worktrees,
+# lead/inventory and lead/backup list every tree on the machine, so they are
+# left out, as the operators' own name check does. The `**/` form matters:
+# rg's `-g '!backup/**'` does not exclude a nested lead/backup.
+oc_notes_search() {
+  if have rg; then
+    rg -o -N --no-filename -F --no-ignore --hidden \
+      -g '!**/worktrees/**' -g '!**/inventory/**' -g '!**/backup/**' \
+      -f "$1" -- "${OC_NOTES_ROOTS[@]}" 2>/dev/null
+  else
+    grep -rhoF --exclude-dir=worktrees --exclude-dir=inventory --exclude-dir=backup \
+      -f "$1" -- "${OC_NOTES_ROOTS[@]}" 2>/dev/null
+  fi
+}
+# oc_prepare_named -- candidate names on stdin. Searches the notes for all
+# of them at once instead of one ~9 s scan per name (measured: 10,425 names
+# in 4 passes, 41 s). One pass with -o can hide a name that overlaps an
+# earlier match ("abc" in "abcd" when "abcd"'s prefix matched first), so
+# found names are dropped and the rest searched again until a pass finds
+# none -- at which point no remaining name occurs anywhere. Names shorter
+# than 3 characters are not searched; oc_named_in_notes treats them as named.
+oc_prepare_named() {
+  local todo hits all rc
+  [ "${#OC_NOTES_ROOTS[@]}" -gt 0 ] || { cat >/dev/null; return 0; }
+  if [ -z "$OC_NAMED_ASKED" ]; then
+    OC_NAMED_ASKED="$(mktemp /tmp/clean-named-asked.XXXXXX)" || return 0
+    OC_NAMED_HITS="$(mktemp /tmp/clean-named-hits.XXXXXX)" || return 0
+  fi
+  all="$(mktemp /tmp/clean-named-all.XXXXXX)" || return 0
+  todo="$(mktemp /tmp/clean-named-todo.XXXXXX)" || { rm -f "$all"; return 0; }
+  hits="$(mktemp /tmp/clean-named-pass.XXXXXX)" || { rm -f "$all" "$todo"; return 0; }
+  awk 'length($0) >= 3' | LC_ALL=C sort -u >"$all"
+  LC_ALL=C comm -23 "$all" <(LC_ALL=C sort -u "$OC_NAMED_ASKED") >"$todo"
+  cp "$todo" "$all"
+  while [ -s "$todo" ]; do
+    oc_notes_search "$todo" | awk '!seen[$0]++' | LC_ALL=C sort >"$hits"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -gt 1 ]; then
+      # The search failed: leave these names unasked, so each one is judged
+      # by oc_named_in_notes's own search (which fails closed).
+      rm -f "$all" "$todo" "$hits"
+      return 0
+    fi
+    [ -s "$hits" ] || break
+    cat "$hits" >>"$OC_NAMED_HITS"
+    LC_ALL=C comm -23 "$todo" "$hits" >"$todo.next" && mv "$todo.next" "$todo"
+  done
+  cat "$all" >>"$OC_NAMED_ASKED"
+  rm -f "$all" "$todo" "$hits"
+}
+oc_named_in_notes() { # <name> -> 0 when named (or unverifiable), 1 when not
+  local rc
+  [ "${#OC_NOTES_ROOTS[@]}" -gt 0 ] || return 1
+  [ "${#1}" -ge 3 ] || return 0
+  case "$1" in *$'\n'*) return 0 ;; esac
+  if [ -n "$OC_NAMED_ASKED" ] && grep -qxF -- "$1" "$OC_NAMED_ASKED" 2>/dev/null; then
+    grep -qxF -- "$1" "$OC_NAMED_HITS" 2>/dev/null; rc=$?
+    [ "$rc" -eq 1 ] && return 1
+    return 0
+  fi
+  if have rg; then
+    rg -q -F --no-ignore --hidden -g '!**/worktrees/**' -g '!**/inventory/**' -g '!**/backup/**' \
+      -- "$1" "${OC_NOTES_ROOTS[@]}" 2>/dev/null; rc=$?
+  else
+    grep -rqF --exclude-dir=worktrees --exclude-dir=inventory --exclude-dir=backup \
+      -- "$1" "${OC_NOTES_ROOTS[@]}" 2>/dev/null; rc=$?
+  fi
+  [ "$rc" -eq 1 ] && return 1
+  return 0
+}
+# oc_protected_reason <path> [nolsof] -- prints why nothing in or under
+# <path> may be deleted and returns 0, or returns 1 when no rule applies.
+# nolsof skips the open-handle check, for callers that run their own.
+oc_protected_reason() {
+  local path="${1%/}" mode="${2:-}" a handles_rc
+  local -a ancs=()
+  if [ "$OC_SESSION_DIRS_OK" != "1" ]; then echo "session directories could not be read"; return 0; fi
+  # A session directory at or inside <path>: <path> is one of its ancestors.
+  if grep -qxF -- "$path" "$OC_SESSION_ANCESTORS_FILE" 2>/dev/null; then
+    echo "an OpenCode session uses it or a directory inside it"; return 0
+  fi
+  # A session directory above <path> (broad roots excluded).
+  a="$path"
+  while :; do a="${a%/*}"; [ -n "$a" ] || break; ancs+=("$a"); done
+  if [ "${#ancs[@]}" -gt 0 ] && [ -s "$OC_SESSION_DIRS_FILE" ] \
+    && printf '%s\n' "${ancs[@]}" | grep -qxFf - "$OC_SESSION_DIRS_FILE" 2>/dev/null; then
+    echo "it is inside an OpenCode session's directory"; return 0
+  fi
+  if oc_worktree_locked "$path"; then echo "it is a locked git worktree"; return 0; fi
+  if oc_named_in_notes "${path##*/}"; then echo "its name appears in the lead or program notes"; return 0; fi
+  [ "$mode" = "nolsof" ] && return 1
+  dir_has_open_handles "$path"; handles_rc=$?
+  [ "$handles_rc" -eq 0 ] && { echo "a process has it open"; return 0; }
+  [ "$handles_rc" -eq 2 ] && { echo "open handles cannot be verified"; return 0; }
+  return 1
+}
+oc_cleanup_tmpfiles() {
+  rm -f "$OC_SESSION_DIRS_FILE" "$OC_SESSION_ANCESTORS_FILE" "$OC_NAMED_ASKED" "$OC_NAMED_HITS"
 }
 
 # ---------------------------------------------------------------------------
@@ -560,12 +762,9 @@ if [ "$EUID" -ne 0 ]; then
       ARTIFACT_STALE_DAYS="${ARTIFACT_STALE_DAYS:-1}" LOG_STALE_DAYS="${LOG_STALE_DAYS:-0}" \
       CACHE_STALE_DAYS="${CACHE_STALE_DAYS:-3}" \
       HOME_ARTIFACT_STALE_DAYS="${HOME_ARTIFACT_STALE_DAYS:-7}" \
-      COLIMA_STOPPED_STALE_DAYS="${COLIMA_STOPPED_STALE_DAYS:-10}" \
       OPENCODE_TMP_STALE_DAYS="${OPENCODE_TMP_STALE_DAYS:-7}" \
       OPENCODE_WORKTREE_STALE_DAYS="${OPENCODE_WORKTREE_STALE_DAYS:-7}" \
       OPENCODE_ROOT_STALE_DAYS="${OPENCODE_ROOT_STALE_DAYS:-7}" \
-      OPENCODE_TIDY_PROTECT_DAYS="${OPENCODE_TIDY_PROTECT_DAYS:-1}" \
-      OPENCODE_TIDY_LARGE_MB="${OPENCODE_TIDY_LARGE_MB:-200}" \
       NIX_KEEP_DAYS="${NIX_KEEP_DAYS:-7}" NIX_KEEP_GENS="${NIX_KEEP_GENS:-5}" \
       SHORT_SCRATCH_STALE_HOURS="${SHORT_SCRATCH_STALE_HOURS:-8}" \
       PG_SCRATCH_STALE_HOURS="${PG_SCRATCH_STALE_HOURS:-8}" \
@@ -576,7 +775,7 @@ if [ "$EUID" -ne 0 ]; then
       VSCODE_PRUNE_HEAVY="${VSCODE_PRUNE_HEAVY:-0}" \
       CLEAN_TMPDIR="$CLEAN_TMPDIR" EXPIRE_REFLOG="$EXPIRE_REFLOG" DOCKER_AGE_DAYS="$DOCKER_AGE_DAYS" ONLY_TMPDIR="$ONLY_TMPDIR" PRUNE_UNKNOWN_SCRATCH="$PRUNE_UNKNOWN_SCRATCH" ONLY_UNKNOWN_SCRATCH="$ONLY_UNKNOWN_SCRATCH" \
       CLEAN_OPENCODE_ROOT="$CLEAN_OPENCODE_ROOT" VAR_FOLDERS_ROOT="$VAR_FOLDERS_ROOT" \
-      sudo --preserve-env=CALLER_USER_HOME,DISK_FREE_START,ARTIFACT_STALE_DAYS,LOG_STALE_DAYS,CACHE_STALE_DAYS,HOME_ARTIFACT_STALE_DAYS,COLIMA_STOPPED_STALE_DAYS,OPENCODE_TMP_STALE_DAYS,OPENCODE_WORKTREE_STALE_DAYS,OPENCODE_ROOT_STALE_DAYS,OPENCODE_TIDY_PROTECT_DAYS,OPENCODE_TIDY_LARGE_MB,CLEAN_TMPDIR,EXPIRE_REFLOG,DOCKER_AGE_DAYS,CLEAN_OPENCODE_ROOT,VAR_FOLDERS_ROOT,ONLY_TMPDIR,PRUNE_UNKNOWN_SCRATCH,ONLY_UNKNOWN_SCRATCH,NIX_KEEP_DAYS,NIX_KEEP_GENS,SHORT_SCRATCH_STALE_HOURS,PG_SCRATCH_STALE_HOURS,ACTIVE_ARTIFACT_STALE_HOURS,PYTEST_KEEP_HOURS,UNKNOWN_SCRATCH_MIN_MB,UNKNOWN_SCRATCH_STALE_DAYS,VSCODE_PRUNE_HEAVY \
+      sudo --preserve-env=CALLER_USER_HOME,DISK_FREE_START,ARTIFACT_STALE_DAYS,LOG_STALE_DAYS,CACHE_STALE_DAYS,HOME_ARTIFACT_STALE_DAYS,OPENCODE_TMP_STALE_DAYS,OPENCODE_WORKTREE_STALE_DAYS,OPENCODE_ROOT_STALE_DAYS,CLEAN_TMPDIR,EXPIRE_REFLOG,DOCKER_AGE_DAYS,CLEAN_OPENCODE_ROOT,VAR_FOLDERS_ROOT,ONLY_TMPDIR,PRUNE_UNKNOWN_SCRATCH,ONLY_UNKNOWN_SCRATCH,NIX_KEEP_DAYS,NIX_KEEP_GENS,SHORT_SCRATCH_STALE_HOURS,PG_SCRATCH_STALE_HOURS,ACTIVE_ARTIFACT_STALE_HOURS,PYTEST_KEEP_HOURS,UNKNOWN_SCRATCH_MIN_MB,UNKNOWN_SCRATCH_STALE_DAYS,VSCODE_PRUNE_HEAVY \
         "$0" "${ORIGINAL_ARGS[@]}"
     exit $?
   fi
@@ -600,8 +799,17 @@ CALLER_USER="${SUDO_USER:-$(basename "$CALLER_USER_HOME")}"
 
 # Anything that CREATES files must run as the caller. A previous root run left
 # ~330 MB of root-owned files in ~/.cache that the user could not delete.
-as_user() { sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" "$@"; }
-as_user_have() { sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" sh -c "command -v $1 >/dev/null 2>&1"; }
+as_user() {
+  # Already the caller (--dry-run, --no-sudo, the scheduled report): run
+  # directly. `sudo -u <self>` needs a password or a tty that launchd does
+  # not have, and a failed probe read as "tool not installed".
+  if [ "$(id -un)" = "$CALLER_USER" ]; then env HOME="$CALLER_USER_HOME" "$@"; return; fi
+  sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" "$@"
+}
+as_user_have() {
+  if [ "$(id -un)" = "$CALLER_USER" ]; then command -v "$1" >/dev/null 2>&1; return; fi
+  sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" sh -c "command -v $1 >/dev/null 2>&1"
+}
 
 # 1 day, not 7: the clean-working-tree gate in repo_is_idle now carries the
 # "someone is mid-task" signal, so mtime only has to catch a tree edited very
@@ -719,7 +927,7 @@ sweep_unknown_large_scratch() {
   for entry in "$base"/*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="${entry##*/}"
-    [ "$name" = "opencode" ] && continue   # owned by the git-aware tidy pass, not this
+    [ "$name" = "opencode" ] && continue   # owned by the guarded opencode scratch sweep, not this
     unknown_scratch_is_known "$name" && continue
     size_kb=$(du -sk "$entry" 2>/dev/null | cut -f1); size_kb=${size_kb:-0}
     size_mb=$((size_kb / 1024))
@@ -805,72 +1013,64 @@ fi
 #############################################################################
 if [ "$DO_CACHES" = "1" ]; then
 
+# The live-work guard (oc_protected_reason) needs the session directories.
+oc_load_session_dirs
+trap oc_cleanup_tmpfiles EXIT
+
 echo "🐳 docker"
+# Images and build cache, plus ANONYMOUS dangling volumes -- nothing else.
+# Never `container prune`: it removes a stopped project container, such as
+# the local test Postgres (`op-postgres`) while it is down. Never
+# `system prune --volumes`, and never a NAMED volume: a named volume with no
+# container is a stopped project's data (ops_operations-portal-postgres-17,
+# 8.2 GB, on 2026-12-08). `image prune --all` keeps every image any
+# container, stopped or running, still uses. All of this frees space inside
+# the colima VM; the VM's sparse disk file on the host does not shrink.
+docker_anonymous_volume() { # <name> -> 0 for an anonymous (64-hex) volume
+  case "$1" in *[!0-9a-f]*) return 1 ;; esac
+  [ "${#1}" -eq 64 ]
+}
 if have docker; then
   if ! docker info >/dev/null 2>&1; then
-    info "docker daemon not reachable -- every prune below would silently no-op, skipping"
-    info "        (\`colima start\` first if you want container/image/volume space back)"
-  elif [ -n "$DOCKER_AGE_DAYS" ]; then
-    # Age-scoped mode: reclaim inside the VM without destroying it. `until` is
-    # a native filter for containers/images; volumes have no such filter, so
-    # they are inspected individually. --volumes is deliberately NOT passed to
-    # `system prune` here -- that ignores age entirely and would take live data.
-    _h=$((DOCKER_AGE_DAYS * 24))
-    echo "   age-scoped: removing containers/images unused for >${DOCKER_AGE_DAYS}d"
-    run docker container prune --force --filter "until=${_h}h" || warn "container prune failed"
-    run docker image prune --all --force --filter "until=${_h}h" || warn "image prune failed"
-    run docker builder prune --force --filter "until=${_h}h"     || warn "builder prune failed"
-    # Dangling volumes only, and only those old enough. A volume still attached
-    # to any container is never listed by `-f dangling=true`.
-    _cut=$(( $(date +%s) - DOCKER_AGE_DAYS * 86400 ))
-    while IFS= read -r v; do
-      [ -n "$v" ] || continue
-      _c=$(docker volume inspect "$v" --format '{{.CreatedAt}}' 2>/dev/null)
-      _ts=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${_c%%Z*}" +%s 2>/dev/null || echo 0)
-      [ "${_ts:-0}" -gt 0 ] && [ "$_ts" -lt "$_cut" ] && run docker volume rm "$v" >/dev/null
-    done < <(docker volume ls -q -f dangling=true 2>/dev/null)
+    info "docker daemon not reachable -- skipping docker prune"
   else
-    run docker container prune --force || warn "docker container prune failed"
-    run docker builder prune --force   || warn "docker builder prune failed"
-    run docker system prune --force --all --volumes || warn "docker system prune failed"
-    # Belt and suspenders on the volume side: measured here, `system prune
-    # --volumes` (and even a standalone `docker volume prune --force`) left a
-    # compose-labeled, zero-container, zero-byte volume in place while
-    # reporting "Total reclaimed space: 0B" -- a `docker volume rm` on the
-    # same volume name succeeded immediately. Whatever `dangling=true` the
-    # prune commands use internally, it isn't catching every volume `docker
-    # volume ls -f dangling=true` itself lists. This also matters beyond the
-    # volume's own bytes: the colima recreate check below requires zero
-    # volumes, and one leftover (however small) was blocking a 100 GB+ sparse
-    # VM disk from ever being offered for recreation. Not run in the
-    # age-scoped branch above: that one already removes dangling volumes
-    # directly, but filtered by age -- doing it again here unconditionally
-    # would defeat --docker-age's whole point for volumes specifically.
+    _vol_cut=0
+    if [ -n "$DOCKER_AGE_DAYS" ]; then
+      _h=$((DOCKER_AGE_DAYS * 24))
+      echo "   age-scoped: images and build cache unused for >${DOCKER_AGE_DAYS}d"
+      run docker image prune --all --force --filter "until=${_h}h" || warn "image prune failed"
+      run docker builder prune --force --filter "until=${_h}h"     || warn "builder prune failed"
+      _vol_cut=$(( $(date +%s) - DOCKER_AGE_DAYS * 86400 ))
+    else
+      run docker image prune --all --force || warn "docker image prune failed"
+      run docker builder prune --force     || warn "docker builder prune failed"
+    fi
     _dangling_removed=0
     while IFS= read -r _v; do
       [ -n "$_v" ] || continue
-      run docker volume rm "$_v" >/dev/null 2>&1 && _dangling_removed=$((_dangling_removed + 1))
+      docker_anonymous_volume "$_v" || continue
+      if [ "$_vol_cut" -gt 0 ]; then
+        _c=$(docker volume inspect "$_v" --format '{{.CreatedAt}}' 2>/dev/null)
+        _ts=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${_c%%Z*}" +%s 2>/dev/null || echo 0)
+        { [ "${_ts:-0}" -gt 0 ] && [ "$_ts" -lt "$_vol_cut" ]; } || continue
+      fi
+      if [ "$DRY_RUN" = "1" ]; then echo "  would run: docker volume rm $_v"
+      elif docker volume rm "$_v" >/dev/null 2>&1; then _dangling_removed=$((_dangling_removed + 1))
+      fi
     done < <(docker volume ls -q -f dangling=true 2>/dev/null)
-    [ "$_dangling_removed" -gt 0 ] && info "docker: removed $_dangling_removed dangling volume(s) system prune left behind"
+    [ "$_dangling_removed" -gt 0 ] && info "docker: removed $_dangling_removed anonymous dangling volume(s)"
   fi
 else
   info "docker not installed, skipping"
 fi
 
 # --- colima -----------------------------------------------------------------
-# The VM's sparse disks never shrink: `docker system prune -a` frees blocks
-# inside the guest, but the host-side file keeps them allocated. Measured 4.5 GB
-# of disk images against 0 images / 0 containers / 0 volumes. There is no
-# compaction command (`colima prune` only drops cached downloaded assets), so
-# recreating the VM is the only way to reclaim it. Guarded on the VM being
-# genuinely empty.
-#
-# EVERY profile is handled, not just `default`. colima supports `-p NAME`, and
-# each profile is an independent VM with its own disk, socket and containers.
-# Summing `du ~/.colima` across all of them while only ever running
-# `colima delete -f` (which targets `default`) meant a second profile's size
-# could trigger deletion of the FIRST profile's VM. Each is now sized, probed
-# and deleted by name.
+# Report only. The VM's sparse disk never shrinks, and the only way to
+# reclaim it is to delete and recreate the VM, which takes the local test
+# database and every session's containers with it. That is a person's
+# decision, not a cleanup step: the size is printed so they can make it.
+# (An earlier version recreated a VM that listed 0 containers and 0 volumes,
+# and deleted stopped non-default profiles on disk age alone.)
 #   profile `default` -> lima instance `colima`,     disk _lima/_disks/colima
 #   profile `foo`     -> lima instance `colima-foo`, disk _lima/_disks/colima-foo
 colima_profiles() {
@@ -883,88 +1083,18 @@ colima_profiles() {
   done
 }
 
-if have colima && have docker; then
+if have colima; then
   _any_profile=0
   while IFS= read -r prof; do
     [ -n "$prof" ] || continue
     _any_profile=1
     if [ "$prof" = "default" ]; then inst="colima"; else inst="colima-$prof"; fi
-    sock="$CALLER_USER_HOME/.colima/$prof/docker.sock"
     disk="$CALLER_USER_HOME/.colima/_lima/_disks/$inst"
     [ -d "$disk" ] || disk="$CALLER_USER_HOME/.colima/_lima/$inst"
     size_kb="$(du -sk "$disk" 2>/dev/null | cut -f1)"; size_kb="${size_kb:-0}"
-
-    # The container/volume counts are only trustworthy when the daemon actually
-    # answers. A stopped VM makes `docker ps -q` print nothing, wc -l reports 0,
-    # and that reads as "empty" -- the `${x:-1}` fallbacks cannot save us,
-    # because the variable holds the literal string "0", not empty. So a stopped
-    # VM full of real containers and volumes looked exactly like an empty one,
-    # and got deleted without verification. Probe that profile's socket first.
-    if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then
-      listing_ok=1
-      if container_listing="$(DOCKER_HOST="unix://$sock" docker ps -q 2>/dev/null)"; then
-        nc="$(printf '%s\n' "$container_listing" | awk 'NF { n++ } END { print n+0 }')"
-      else
-        listing_status=$?
-        nc=""
-        listing_ok=0
-        info "colima[$prof]: docker ps -q failed (status $listing_status) -- cannot verify containers"
-      fi
-      if volume_listing="$(DOCKER_HOST="unix://$sock" docker volume ls -q 2>/dev/null)"; then
-        nv="$(printf '%s\n' "$volume_listing" | awk 'NF { n++ } END { print n+0 }')"
-      else
-        listing_status=$?
-        nv=""
-        listing_ok=0
-        info "colima[$prof]: docker volume ls -q failed (status $listing_status) -- cannot verify volumes"
-      fi
-      reachable=1
-    else
-      nc=""; nv=""; listing_ok=0; reachable=0
-    fi
-
-    if [ "$reachable" = "0" ]; then
-      # Can't verify emptiness without starting the VM -- but a STOPPED,
-      # non-default profile whose disk has not been written to in
-      # COLIMA_STOPPED_STALE_DAYS is unambiguous: nothing has run inside it
-      # (writes touch the disk file) in that whole window, verified or not.
-      # `default` is never considered here regardless of age -- it is the
-      # one profile virtually everything assumes exists.
-      disk_mtime="$(date -r "$disk" +%s 2>/dev/null || echo 0)"
-      cutoff=$(( $(date +%s) - COLIMA_STOPPED_STALE_DAYS * 86400 ))
-      if [ "$prof" != "default" ] && [ "$disk_mtime" -gt 0 ] && [ "$disk_mtime" -lt "$cutoff" ]; then
-        echo "🐳 colima[$prof]: stopped, disk untouched >${COLIMA_STOPPED_STALE_DAYS}d ($(human_size $((size_kb * 1024)))) — deleting"
-        run as_user colima delete -f -p "$prof" || warn "colima delete -p $prof failed"
-      else
-        info "colima[$prof]: daemon not reachable -- cannot verify it is empty, leaving it alone"
-        info "              (\`colima start -p $prof\` if you want this VM reclaimed)"
-      fi
-    elif [ "$listing_ok" = "1" ] && [ "${nc:-1}" = "0" ] && [ "${nv:-1}" = "0" ] && [ "$size_kb" -gt 1048576 ]; then
-      echo "🐳 colima[$prof]: $(human_size $((size_kb * 1024))) of disk, 0 containers, 0 volumes — recreating"
-      run as_user colima stop -p "$prof"      || warn "colima stop -p $prof failed"
-      run as_user colima delete -f -p "$prof" || warn "colima delete -p $prof failed"
-      if [ "$DRY_RUN" = "1" ]; then echo "  would run: colima start -p $prof (detached)"
-      else
-        # Never a fixed /tmp name: this shell runs as root, and a planted symlink at a
-        # guessable path would make the redirect truncate an arbitrary file (#2416).
-        # The log is an mktemp file (0600) the caller creates in their own ~/Library/Logs.
-        as_user mkdir -p "$CALLER_USER_HOME/Library/Logs"
-        colima_log="$(as_user mktemp "$CALLER_USER_HOME/Library/Logs/colima-clean-start-$prof.XXXXXX.log" 2>/dev/null || true)"
-        if [ -n "$colima_log" ]; then
-          as_user nohup colima start -p "$prof" >"$colima_log" 2>&1 &
-          disown 2>/dev/null || true
-          info "colima start -p $prof running detached (log: $colima_log)"
-        else
-          warn "colima start -p $prof skipped: could not create a private log file under ~/Library/Logs"
-        fi
-      fi
-    else
-      info "colima[$prof]: ${nc} containers, ${nv} volumes, $(human_size $((size_kb * 1024))) — leaving VM alone"
-    fi
+    info "colima[$prof]: disk $(human_size $((size_kb * 1024))) -- left alone (clean.sh never stops, deletes or recreates a VM)"
   done < <(colima_profiles)
-  [ "$_any_profile" = "0" ] && info "colima: no profiles provisioned, nothing to reclaim"
-else
-  info "colima/docker not both present, skipping VM recreate"
+  [ "$_any_profile" = "0" ] && info "colima: no profiles provisioned"
 fi
 
 # --- Tier 1: purely derived, no network state -------------------------------
@@ -984,15 +1114,60 @@ del "$CALLER_USER_HOME/.m2"
 del "$CALLER_USER_HOME/.copilot/pkg" "$CALLER_USER_HOME/.copilot/logs"
 del "$CALLER_USER_HOME/.codedb/projects"
 del "$CALLER_USER_HOME/Library/Application Support/rancher-desktop"
-del "$CALLER_USER_HOME/Library/Caches" "$CALLER_USER_HOME/Library/Logs"
-del "$ROOT_HOME/Library/Caches" "$ROOT_HOME/Library/Logs"
-del /Library/Caches/Homebrew
-del /var/vm/sleepimage
+# ~/Library/Caches is NOT one cache: it holds the Playwright browsers that
+# running E2E suites launch (ms-playwright), package-manager caches that
+# venvs and node_modules clone from, and the live caches of running apps.
+# Deleting the directory wholesale broke all of them (2026-12-08 review), so
+# only the NAMED caches below go, each one only when nothing holds a file in
+# it open (lsof; kept when lsof cannot answer). All of them refill.
+#   browsers:  net.imput.helium (1.15 GiB), zen (0.91 GiB) -- kept while running
+#   linters:   golangci-lint, staticcheck
+#   downloads: electron, node-gyp, typescript, JetBrains
+# Package-manager caches in here (pip, Yarn, deno, pnpm, bun, go-build) are
+# --package-caches only, below.
+LIBRARY_CACHES_NAMED=(net.imput.helium zen golangci-lint staticcheck electron node-gyp typescript JetBrains)
+LIBRARY_CACHES_PACKAGES=(pip Yarn deno pnpm)
+sweep_named_library_caches() { # <Library/Caches dir> <name>...
+  local dir="$1" name entry handles_rc
+  shift
+  [ -d "$dir" ] || return 0
+  for name in "$@"; do
+    entry="$dir/$name"
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    dir_has_open_handles "$entry"; handles_rc=$?
+    if [ "$handles_rc" -ne 1 ]; then
+      info "kept ${entry/#$CALLER_USER_HOME/\~}: $([ "$handles_rc" -eq 0 ] && echo "a process has it open" || echo "open handles cannot be verified")"
+      continue
+    fi
+    del "$entry"
+  done
+}
+sweep_named_library_caches "$CALLER_USER_HOME/Library/Caches" "${LIBRARY_CACHES_NAMED[@]}"
+# ~/Library/Logs: never wholesale. It holds logs launchd agents are writing
+# and logs the operators read (OpenChamber/main.log, DiagnosticReports).
+# Only the named log dirs below lose files older than a week.
+LIBRARY_LOG_DIRS=(OneDrive)
+LIBRARY_LOG_STALE_DAYS=7
+for _ld in "${LIBRARY_LOG_DIRS[@]}"; do
+  _ld="$CALLER_USER_HOME/Library/Logs/$_ld"
+  [ -d "$_ld" ] || continue
+  if [ "$DRY_RUN" = "1" ]; then
+    find "$_ld" -type f -mtime "+${LIBRARY_LOG_STALE_DAYS}" -print 2>/dev/null | sed "s|^$CALLER_USER_HOME|~|; s|^|  would delete: |"
+  else
+    find "$_ld" -type f -mtime "+${LIBRARY_LOG_STALE_DAYS}" -delete 2>/dev/null
+  fi
+done
+# Not here on purpose: /var/vm/sleepimage (macOS writes it again at the next
+# sleep, so deleting it frees nothing that lasts) and /Library/Caches/Homebrew
+# (brew cleanup below prunes it).
 
-# --- Tier 2: native prune, never rm -rf --------------------------------------
-# These know which entries are still referenced. Blanket removal would force a
-# full redownload and, for pnpm, break hardlinked node_modules already on disk.
-echo "🧽 Tier 2 caches (native prune)"
+# --- Tier 2: package-manager caches (--package-caches only) ------------------
+# Venvs and node_modules are APFS clones of these caches: clearing one while
+# agents run frees ~30% of it, and the agents then re-download all of it
+# (2026-12-08: `uv cache clean` freed 0.34 of 1.2 GiB; 20 minutes later the
+# cache held 0.81 GiB again; `uv cache prune` freed 896 KiB of `df`). So
+# none of this runs unless asked. Native prune commands, never rm -rf:
+# blanket removal would, for pnpm, break hardlinked node_modules on disk.
 prune_with() {
   local label="$1"; shift
   local bin="$1"
@@ -1002,54 +1177,71 @@ prune_with() {
     info "$label not installed, skipping"
   fi
 }
-prune_with npm   npm cache verify
-# uv: bounded wait for the cache lock. Every `uv run` holds a shared lock on
-# ~/.cache/uv for as long as its program runs, and `uv cache prune` waits for
-# all of them -- so one long-lived `uv run python main.py` (seen 2026-10-02,
-# running since 02:43) stalled clean indefinitely at "Cache is currently
-# in-use, waiting for other uv processes to finish". UV_LOCK_TIMEOUT makes uv
-# give up instead (verified: exits 2 after the timeout with "Timeout (3s) when
-# waiting for lock"). Not --force: that prunes without the lock, underneath
-# whatever is running.
-if as_user_have uv; then
-  run as_user env UV_LOCK_TIMEOUT=30 uv cache prune ||
-    warn "uv prune skipped: cache still locked after 30s by a running uv process (pgrep -fl 'uv run')"
+user_runs() { # <name>... -> 0 when the caller runs a process with any of these names
+  local n
+  for n in "$@"; do pgrep -u "$CALLER_USER" -x "$n" >/dev/null 2>&1 && return 0; done
+  return 1
+}
+if [ "$PACKAGE_CACHES" != "1" ]; then
+  echo "🧽 package-manager caches: kept (pass --package-caches to clear them)"
 else
-  info "uv not installed, skipping"
+  echo "🧽 package-manager caches (--package-caches)"
+  prune_with npm   npm cache verify
+  # uv: bounded wait for the cache lock. Every `uv run` holds a shared lock
+  # on ~/.cache/uv for as long as its program runs, and `uv cache prune`
+  # waits for all of them. UV_LOCK_TIMEOUT makes uv give up instead
+  # (verified: exits 2 after the timeout). Not --force: that prunes without
+  # the lock, underneath whatever is running.
+  if as_user_have uv; then
+    run as_user env UV_LOCK_TIMEOUT=30 uv cache prune ||
+      warn "uv prune skipped: cache still locked after 30s by a running uv process (pgrep -fl 'uv run')"
+  else
+    info "uv not installed, skipping"
+  fi
+  prune_with pnpm  pnpm store prune      # NEVER rm -rf: breaks hardlinked node_modules in place
+  prune_with yarn  yarn cache clean
+  # Go: build and module caches, only while no go/gopls of the caller runs
+  # (a _nixbld builder's go uses its own cache).
+  if ! as_user_have go; then
+    info "go not installed, skipping"
+  elif user_runs go gopls; then
+    info "go: a go/gopls process is running -- caches kept"
+  else
+    run as_user go clean -cache    || warn "go clean -cache failed"
+    run as_user go clean -modcache || warn "go clean -modcache failed"
+  fi
+  prune_with cargo-cache cargo cache -r all   # consider --autoclean-expensive for a gentler pass
+  prune_with pip   pip cache purge
+  prune_with pip3  pip3 cache purge
+  prune_with deno  deno clean
+  prune_with composer composer clear-cache
+  prune_with nuget dotnet nuget locals all --clear
+  sweep_named_library_caches "$CALLER_USER_HOME/Library/Caches" "${LIBRARY_CACHES_PACKAGES[@]}"
+  # bun refuses to run outside a project, so hand it a throwaway one.
+  if user_runs bun; then
+    info "bun: a bun process is running -- cache kept"
+  elif as_user_have bun; then
+    if [ "$DRY_RUN" = "1" ]; then echo "  would run: bun pm cache rm"
+    else
+      BUN_TMP="$(mktemp -d)"; chown "$CALLER_USER" "$BUN_TMP"
+      as_user sh -c "cd '$BUN_TMP' && printf '{\"name\":\"t\",\"version\":\"1.0.0\"}' > package.json && bun pm cache rm" \
+        || warn "bun cache prune failed"
+      rm -rf "$BUN_TMP"
+    fi
+  else
+    info "bun not installed, skipping"
+  fi
 fi
-prune_with pnpm  pnpm store prune      # NEVER rm -rf: breaks hardlinked node_modules in place
-prune_with yarn  yarn cache clean
-prune_with go    go clean -modcache
-prune_with cargo-cache cargo cache -r all   # consider --autoclean-expensive for a gentler pass
-prune_with pip   pip cache purge
-prune_with pip3  pip3 cache purge
-prune_with pipx  pipx uninstall-all --help  # probe only; destructive variants left out
-prune_with deno  deno clean
-prune_with composer composer clear-cache
-prune_with gem   gem cleanup
-prune_with nuget dotnet nuget locals all --clear
-prune_with gradle_stop gradle --stop
 
-# Both homebrew prefixes: nix-homebrew with enableRosetta=true provisions an
-# arm64 prefix (/opt/homebrew) AND an x86_64 Rosetta prefix (/usr/local). Only
-# cleaning whichever one PATH happens to resolve leaves the other untouched.
+# Old Homebrew versions (kegs) and downloads: they stay freed, and nothing
+# running uses a superseded keg. Both prefixes: nix-homebrew with
+# enableRosetta=true provisions an arm64 prefix (/opt/homebrew) AND an
+# x86_64 Rosetta prefix (/usr/local).
 for _bp in /opt/homebrew/bin/brew /usr/local/bin/brew; do
   [ -x "$_bp" ] || continue
   echo "🍺 brew cleanup: $("$_bp" --prefix 2>/dev/null)"
   run as_user "$_bp" cleanup --prune=all || warn "brew cleanup failed for $_bp"
 done
-# bun refuses to run outside a project, so hand it a throwaway one.
-if as_user_have bun; then
-  if [ "$DRY_RUN" = "1" ]; then echo "  would run: bun pm cache rm"
-  else
-    BUN_TMP="$(mktemp -d)"; chown "$CALLER_USER" "$BUN_TMP"
-    as_user sh -c "cd '$BUN_TMP' && printf '{\"name\":\"t\",\"version\":\"1.0.0\"}' > package.json && bun pm cache rm" \
-      || warn "bun cache prune failed"
-    rm -rf "$BUN_TMP"
-  fi
-else
-  info "bun not installed, skipping"
-fi
 
 # --- VS Code extensions -----------------------------------------------------
 # There is no `code --prune`: the CLI only offers --list/--install/--uninstall,
@@ -1209,22 +1401,25 @@ mas_app_drift_check() {
 }
 mas_app_drift_check
 
-# --- Other language/tool caches, user + system ------------------------------
+# --- Other language/tool caches (--package-caches only) ----------------------
 # Present-but-unlisted tools get cleaned; absent ones are informational only.
-echo "🧽 Language/tool caches"
-for _rel in \
-  .gradle/caches .nuget/packages .dotnet .gem .bundle .cache/pip .ivy2/cache \
-  .sbt .stack-work .cocoapods/repos .pub-cache .deno .cache/yarn .cache/Homebrew \
-  .rustup/toolchains/.tmp .cache/ms-playwright .cache/puppeteer .cache/electron \
-  .cache/node-gyp .cache/typescript .cache/deno .cache/prisma .cache/JetBrains
-do
-  for _base in "$CALLER_USER_HOME" "$ROOT_HOME"; do
-    [ -d "$_base/$_rel" ] && del "$_base/$_rel"
+# Not here on purpose: ~/.cache/ms-playwright and ~/.cache/puppeteer (browser
+# builds test runs launch) and /Library/Caches as a whole (every system
+# daemon's cache).
+if [ "$PACKAGE_CACHES" = "1" ]; then
+  echo "🧽 Language/tool caches"
+  for _rel in \
+    .gradle/caches .nuget/packages .dotnet .gem .bundle .cache/pip .ivy2/cache \
+    .sbt .stack-work .cocoapods/repos .pub-cache .deno .cache/yarn .cache/Homebrew \
+    .rustup/toolchains/.tmp .cache/electron \
+    .cache/node-gyp .cache/typescript .cache/deno .cache/prisma .cache/JetBrains
+  do
+    for _base in "$CALLER_USER_HOME" "$ROOT_HOME"; do
+      [ -d "$_base/$_rel" ] && del "$_base/$_rel"
+    done
   done
-done
-for _sys in /Library/Caches/com.apple.dt.Xcode /System/Volumes/Data/Library/Caches; do
-  [ -d "$_sys" ] && del "$_sys"
-done
+fi
+[ -d /Library/Caches/com.apple.dt.Xcode ] && del /Library/Caches/com.apple.dt.Xcode
 
 # --- Tier 3: stale-gated nix caches -----------------------------------------
 # nix-collect-garbage manages /nix/store only; it never touches ~/.cache/nix,
@@ -1260,28 +1455,11 @@ sweep_eval_caches() {
 }
 sweep_eval_caches
 
-# tarball-cache is a BARE GIT REPO of fetched flake inputs. `gc --prune` alone
-# reclaims almost nothing, because nix writes a ref per input and refs keep
-# objects reachable forever -- regardless of whether any flake.lock still points
-# at them. To actually age it out the stale REFS must go first; then
-# git-maintain-repos --deep does the repack and prune.
-# Safe: if a flake.lock still pins an expired input, nix simply refetches it.
-TARBALL_CACHE="$CALLER_USER_HOME/.cache/nix/tarball-cache"
-if [ -d "$TARBALL_CACHE" ]; then
-  cutoff=$(( $(date +%s) - CACHE_STALE_DAYS * 86400 ))
-  expired=0
-  while IFS=' ' read -r ref ts; do
-    [ -n "$ref" ] || continue
-    if [ "${ts:-0}" -lt "$cutoff" ]; then
-      if [ "$DRY_RUN" = "1" ]; then echo "  would expire ref: $ref"
-      else as_user git -C "$TARBALL_CACHE" update-ref -d "$ref" 2>/dev/null && expired=$((expired + 1)); fi
-    fi
-  done < <(as_user git -C "$TARBALL_CACHE" for-each-ref \
-             --format='%(refname) %(committerdate:unix)' 2>/dev/null)
-  info "tarball-cache: expired $expired refs older than ${CACHE_STALE_DAYS}d"
-  run "$SELF_DIR/git-maintain-repos" --path "$TARBALL_CACHE" --no-recursive --no-system --deep --no-register \
-    || warn "tarball-cache maintenance failed"
-fi
+# (A tarball-cache step used to run here: it expired refs in
+# ~/.cache/nix/tarball-cache, then repacked it. Current nix writes
+# tarball-cache-v2 instead, which keeps no refs at all -- measured 2026-12-08:
+# 0 refs, 449 packs, 583 MiB -- so the step freed nothing, and pointing it at
+# v2 would make `gc --prune=now` drop every object. Removed.)
 
 # Stale flake GC roots: a `nix build` result symlink or direnv profile in a
 # directory nobody has touched pins its whole closure in /nix/store. Dropping
@@ -1428,8 +1606,14 @@ echo "🧻 logs"
 # is additionally always kept, so `pytest-current` never dangles.
 PYTEST_KEEP_HOURS="${PYTEST_KEEP_HOURS:-4}"
 _pt_removed=0
+_pt_seen=" "
 for _ptbase in "$CALLER_USER_HOME/.local/share/opencode/tmp" "${TMPDIR:-/tmp}" /tmp "$VAR_FOLDERS_ROOT"/*/*/T; do
   [ -d "$_ptbase" ] || continue
+  # $TMPDIR is often one of the other bases (here it is opencode's tmp), and
+  # visiting a base twice counted and listed its runs twice.
+  _pt_real="$(cd "$_ptbase" 2>/dev/null && pwd -P)" || continue
+  case "$_pt_seen" in *" $_pt_real "*) continue ;; esac
+  _pt_seen="$_pt_seen$_pt_real "
   for _ptdir in "$_ptbase"/pytest-of-*; do
     [ -d "$_ptdir" ] || continue
     # Newest real run (ignore the pytest-current symlink) is always preserved.
@@ -1451,7 +1635,7 @@ for _ptbase in "$CALLER_USER_HOME/.local/share/opencode/tmp" "${TMPDIR:-/tmp}" /
                -mmin "+$((PYTEST_KEEP_HOURS * 60))" 2>/dev/null)
     # A pytest-current symlink whose target we just removed is dead weight.
     [ -L "$_ptdir/pytest-current" ] && [ ! -e "$_ptdir/pytest-current" ] && del "$_ptdir/pytest-current"
-    rmdir "$_ptdir" 2>/dev/null   # only succeeds if it is now empty
+    [ "$DRY_RUN" = "1" ] || rmdir "$_ptdir" 2>/dev/null   # only succeeds if it is now empty; never in --dry-run
   done
 done
 [ "$_pt_removed" -gt 0 ] && info "pytest: removed $_pt_removed run dirs older than ${PYTEST_KEEP_HOURS}h"
@@ -1461,6 +1645,8 @@ done
 OSERIES_DIR="$CALLER_USER_HOME/git/oseries"
 if _oseries_reason="$(git_checkout_keep_reason "$OSERIES_DIR")"; then
   warn "keeping ${OSERIES_DIR/#$HOME/\~}: $_oseries_reason"
+elif [ -d "$OSERIES_DIR" ] && _oseries_reason="$(oc_protected_reason "$OSERIES_DIR")"; then
+  warn "keeping ${OSERIES_DIR/#$HOME/\~}: $_oseries_reason"   # live-work rule
 else
   del "$OSERIES_DIR"
 fi
@@ -1593,7 +1779,7 @@ done
 [ "${#UNKNOWN_SCRATCH_HITS[@]}" -gt 0 ] && info "unknown-scratch catch-all: ${#UNKNOWN_SCRATCH_HITS[@]} entries >=${UNKNOWN_SCRATCH_MIN_MB}MB and >${UNKNOWN_SCRATCH_STALE_DAYS}d old (see report at the end)$([ "$PRUNE_UNKNOWN_SCRATCH" != "1" ] && echo " -- flagged only, pass --prune-unknown-scratch to delete")"
 
 # Ad hoc postgres data dirs (by PG_VERSION marker -- same signal
-# tidy_purge_postgres_dirs uses for tmp/opencode) landing directly in either
+# the per-repo sweep below uses) landing directly in either
 # scratch root above, e.g. a stray `heron-once-pg`. Same 8h window as the
 # test fixtures above, by request -- not left at a longer "idle overnight"
 # default, on the theory that a RUNNING postgres keeps this safe regardless:
@@ -1612,7 +1798,7 @@ sweep_ad_hoc_postgres_dirs() {
   [ -d "$base" ] || return 0
   while IFS= read -r marker; do
     pgdir="$(dirname "$marker")"
-    case "$pgdir" in "$base/opencode"/*) continue ;; esac # owned by the tidy pass, not here
+    case "$pgdir" in "$base/opencode"/*) continue ;; esac # owned by the guarded opencode scratch sweep, not here
     fresh_probe ad-hoc-postgres "$pgdir" "$pgdir" -type f -not -name "$SPOTLIGHT_MARKER" -mmin "-$((PG_SCRATCH_STALE_HOURS * 60))" -print -quit || continue  # freshness unverifiable (#2286): keep
     if [ -z "$FRESH_PROBE_RESULT" ]; then
       dir_has_open_handles "$pgdir"; handles_rc=$?
@@ -1651,7 +1837,11 @@ else
   run_tmpdir_sweep
 fi
 
-del "$CALLER_USER_HOME/.Trash/"* "$ROOT_HOME/.Trash/"*
+if [ "$EMPTY_TRASH" = "1" ]; then
+  del "$CALLER_USER_HOME/.Trash/"* "$ROOT_HOME/.Trash/"*
+else
+  info "Trash kept (pass --empty-trash to empty it)"
+fi
 
 fi  # DO_CACHES
 
@@ -1689,7 +1879,8 @@ DISCOVERY_FILE="$(mktemp)"
 REPOS_ONLY_FILE="$(mktemp)"
 OWNERS_FILE="$(mktemp)"
 DISCOVER_ERR="$(mktemp)"
-trap 'rm -f "$DISCOVERY_FILE" "$REPOS_ONLY_FILE" "$OWNERS_FILE" "$DISCOVER_ERR"' EXIT
+oc_load_session_dirs
+trap 'rm -f "$DISCOVERY_FILE" "$REPOS_ONLY_FILE" "$OWNERS_FILE" "$DISCOVER_ERR"; oc_cleanup_tmpfiles' EXIT
 
 # ONE discovery pass feeds everything below: .trash removal, artifact pruning,
 # Spotlight markers and the maintenance repo list.
@@ -1721,6 +1912,20 @@ n_repos=$(wc -l < "$REPOS_ONLY_FILE" | tr -d ' ')
 n_wt=$(awk -F'\t' '$1=="worktree"' "$DISCOVERY_FILE" | wc -l | tr -d ' ')
 n_found=$(awk -F'\t' '$1=="FOUND"' "$DISCOVERY_FILE" | wc -l | tr -d ' ')
 echo "   $n_repos repos, $n_wt worktrees, $n_found artifact dirs"
+
+# Every name the live-work guard may be asked about in this half, searched
+# for in the notes in one batch: the owning trees, the parents of artifacts
+# outside any tree, and the entries of the opencode scratch roots.
+echo "📝 checking which trees the operators' notes name"
+{
+  awk -F'\t' '$1=="repo"||$1=="worktree"{n=$2; sub(/.*\//,"",n); print n}' "$DISCOVERY_FILE"
+  awk -F'\t' '$1=="FOUND"{p=$4; sub(/\/[^\/]*$/,"",p); sub(/.*\//,"",p); print p}' "$DISCOVERY_FILE"
+  if [ -z "$TARGET_PATH" ]; then
+    for _ocd in "$OC_SHARE_DIR/tmp/opencode" "$OC_SHARE_DIR/worktree" "$OC_SHARE_DIR"; do
+      [ -d "$_ocd" ] && ls -A "$_ocd" 2>/dev/null
+    done
+  fi
+} | oc_prepare_named
 
 # Is a repo/worktree safe to prune artifacts from? Two independent gates.
 #
@@ -1877,7 +2082,7 @@ del_and_stub() {
   mark_dir "$1"
 }
 
-MARKED=0; TRASHED=0; PRUNED=0; SKIPPED_TRACKED=0; NONGIT=0
+MARKED=0; TRASHED=0; PRUNED=0; SKIPPED_TRACKED=0; NONGIT=0; PROTECTED=0
 # IDLE_CACHE maps a repo/parent path to its idle verdict (idle|active).
 # Parallel indexed arrays rather than an associative array: that
 # declaration needs Bash 4+, but the supported entrypoints (./clean.sh via its
@@ -1909,23 +2114,48 @@ idle_cache_set() { # idle_cache_set <path> <idle|active>
   IDLE_CACHE_VALUES+=("$2")
 }
 
+# artifact_owner <path> -- sets ARTIFACT_OWNER to the longest repo or
+# worktree that contains <path> (empty when none does).
+artifact_owner() {
+  local r
+  ARTIFACT_OWNER=""
+  while IFS= read -r r; do
+    case "$1" in "$r"/*) [ ${#r} -gt ${#ARTIFACT_OWNER} ] && ARTIFACT_OWNER="$r" ;; esac
+  done < "$OWNERS_FILE"
+}
+# unit_protection <tree> -- sets UNIT_PROT to the live-work reason that
+# protects everything in <tree>, or to empty. Cached per tree.
+unit_protection() {
+  if ! idle_cache_get "prot:$1"; then
+    idle_cache_set "prot:$1" "$(oc_protected_reason "$1" nolsof)"
+    idle_cache_get "prot:$1"
+  fi
+  UNIT_PROT="$IDLE_CACHE_VALUE"
+}
+
 echo "🗑  .trash, artifacts, Spotlight markers"
 while IFS=$'\t' read -r tag reason status path; do
   [ "$tag" = "FOUND" ] || continue
+  artifact_owner "$path"
+  owner_repo="$ARTIFACT_OWNER"
+  # Live-work rule first (see oc_protected_reason): nothing is deleted in a
+  # tree a session uses, a locked worktree or a tree the notes name. With no
+  # owning repo/worktree, the artifact's parent directory is the tree.
+  if [ -n "$owner_repo" ]; then unit_protection "$owner_repo"; else unit_protection "$(dirname "$path")"; fi
+  _prot="$UNIT_PROT"
   case "$reason" in
     trash)
-      # Discard piles go unconditionally, staleness irrelevant.
-      del "$path"; TRASHED=$((TRASHED + 1))
+      # Discard piles go regardless of staleness -- but not in a protected tree.
+      if [ -n "$_prot" ]; then
+        PROTECTED=$((PROTECTED + 1))
+      else
+        del "$path"; TRASHED=$((TRASHED + 1))
+      fi
       ;;
     cache)
-      owner="${path}"; owner_repo=""
-      # Longest matching repo OR worktree prefix wins, so an artifact inside a
-      # worktree is judged against that worktree rather than falling through to
-      # mark-only.
-      while IFS= read -r r; do
-        case "$path" in "$r"/*) [ ${#r} -gt ${#owner_repo} ] && owner_repo="$r" ;; esac
-      done < "$OWNERS_FILE"
-      if [ -n "$owner_repo" ]; then
+      if [ -n "$_prot" ]; then
+        mark_dir "$path"; PROTECTED=$((PROTECTED + 1))  # protected tree: mark, never delete
+      elif [ -n "$owner_repo" ]; then
         if ! idle_cache_get "$owner_repo"; then
           if repo_is_idle "$owner_repo"; then idle_cache_set "$owner_repo" idle; else idle_cache_set "$owner_repo" active; fi
           idle_cache_get "$owner_repo"
@@ -1942,9 +2172,7 @@ while IFS=$'\t' read -r tag reason status path; do
         fi
       else
         # No owning repo/worktree: a plain directory tree. There is no git
-        # state to consult, so mtime is the only evidence available -- but that
-        # is no reason to never prune. Previously these were marked and kept
-        # forever, so a .venv outside a repo could not be reclaimed at all.
+        # state to consult, so mtime is the only evidence available.
         # Judged against its own parent, using the same staleness window.
         parent="$(dirname "$path")"
         if ! idle_cache_get "$parent"; then
@@ -1966,6 +2194,8 @@ while IFS=$'\t' read -r tag reason status path; do
       # would show up in every `git status`.
       if [ "$status" = "tracked" ] || [ "$status" = "staged" ]; then
         SKIPPED_TRACKED=$((SKIPPED_TRACKED + 1))
+      elif [ -n "$_prot" ]; then
+        mark_dir "$path"; PROTECTED=$((PROTECTED + 1))  # protected tree: its build output stays
       elif [ "$status" = "ignored" ]; then
         del_and_stub "$path"; PRUNED=$((PRUNED + 1))
       else
@@ -1980,7 +2210,7 @@ while IFS=$'\t' read -r kind path; do
   case "$kind" in repo|worktree) mark_dir "$path/.git" ;; esac
 done < <(awk -F'\t' '$1=="repo"||$1=="worktree"{print $1"\t"$2}' "$DISCOVERY_FILE")
 
-echo "   $TRASHED .trash removed, $PRUNED artifact dirs pruned ($NONGIT outside any repo), $MARKED marked, $SKIPPED_TRACKED tracked skipped"
+echo "   $TRASHED .trash removed, $PRUNED artifact dirs pruned ($NONGIT outside any repo), $PROTECTED kept in protected trees, $MARKED marked, $SKIPPED_TRACKED tracked skipped"
 
 # Ad hoc postgres data dirs INSIDE a discovered repo or worktree (by
 # PG_VERSION marker, same signal as the top-level scratch sweep above). Not
@@ -2005,6 +2235,8 @@ sweep_repo_postgres_dirs() {
   local _owner _marker _pgdir _handles_rc
   while IFS= read -r _owner; do
     [ -d "$_owner" ] || continue
+    unit_protection "$_owner"
+    [ -z "$UNIT_PROT" ] || continue   # live-work rule: a protected tree keeps its clusters
     while IFS= read -r _marker; do
       _pgdir="$(dirname "$_marker")"
       [ -d "$_pgdir" ] || continue
@@ -2072,22 +2304,21 @@ OPENCODE_TMP_STALE_DAYS="${OPENCODE_TMP_STALE_DAYS:-7}"
 OPENCODE_WORKTREE_STALE_DAYS="${OPENCODE_WORKTREE_STALE_DAYS:-7}"
 
 opencode_entry_is_idle() {
-  local path="$1" days="$2" up unpushed
+  local path="$1" days="$2" unpushed
   if [ -e "$path/.git" ]; then
     git_tree_is_clean "$path" || return 1
-    up="$(as_user git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
-    if [ -n "$up" ]; then
-      # Fail closed on a failed unpushed scan (#2250): empty output
-      # used to read as "nothing unpushed" even when git log itself
-      # failed. (Plain assignment, not local: local would mask the
-      # substitution's exit status.)
-      unpushed="$(as_user git -C "$path" log '@{u}..HEAD' --oneline 2>/dev/null)"
-      if [ $? -ne 0 ]; then
-        echo "  warning: git log @{u}..HEAD failed for $path; treating entry as not idle (fail closed)" >&2
-        return 1
-      fi
-      [ -z "$unpushed" ] || return 1
+    # Commits reachable from HEAD that no remote has, with or without an
+    # upstream. The old `@{u}..HEAD` form skipped the check whenever the
+    # branch had no upstream -- every agent branch before its first push,
+    # and every detached HEAD -- and read a failed as_user call as "no
+    # upstream" too. (Plain assignment, not local: local would mask the
+    # substitution's exit status.)
+    unpushed="$(as_user git -C "$path" rev-list -n 1 HEAD --not --remotes 2>/dev/null)"
+    if [ $? -ne 0 ]; then
+      echo "  warning: git rev-list HEAD --not --remotes failed for $path; treating entry as not idle (fail closed)" >&2
+      return 1
     fi
+    [ -z "$unpushed" ] || return 1
   fi
   if [ -d "$path" ]; then
     fresh_probe opencode-idle "$path" "$path" -mindepth 1 \( "${CACHE_EXPR[@]}" -o "${RISK_EXPR[@]}" -o -name .git \) -prune -o \
@@ -2113,6 +2344,19 @@ clean_opencode_scratch_dir() {
   for entry in "$base"/*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     if opencode_entry_is_idle "$entry" "$days"; then
+      # A plain directory holding worktrees (OpenChamber's <project id>/
+      # layout) would otherwise be judged by mtime alone, skipping every
+      # git check for the trees inside it. Keep it; judge its trees with
+      # --path or by hand.
+      if [ -d "$entry" ] && [ ! -e "$entry/.git" ] \
+        && [ -n "$(find "$entry" -mindepth 2 -maxdepth 3 -name .git -print -quit 2>/dev/null)" ]; then
+        echo "  keeping (holds git worktrees): ${entry/#$CALLER_USER_HOME/\~}"
+        continue
+      fi
+      if _prot="$(oc_protected_reason "$entry")"; then
+        echo "  keeping ($_prot): ${entry/#$CALLER_USER_HOME/\~}"
+        continue
+      fi
       k="$(du -sk "$entry" 2>/dev/null | cut -f1)"
       if [ "$DRY_RUN" = "1" ]; then echo "  would remove: ${entry/#$CALLER_USER_HOME/\~} ($(( ${k:-0} / 1024 )) MB)"
       else echo "  removing: ${entry/#$CALLER_USER_HOME/\~} ($(( ${k:-0} / 1024 )) MB)"; del "$entry"; fi
@@ -2145,6 +2389,10 @@ clean_opencode_root_scratch() {
     for p in "${OPENCODE_ROOT_PROTECTED[@]}"; do [ "$name" = "$p" ] && skip=1 && break; done
     [ "$skip" = "1" ] && continue
     if opencode_entry_is_idle "$entry" "$days"; then
+      if _prot="$(oc_protected_reason "$entry")"; then
+        echo "  keeping ($_prot): ${entry/#$CALLER_USER_HOME/\~}"
+        continue
+      fi
       k="$(du -sk "$entry" 2>/dev/null | cut -f1)"
       if [ "$DRY_RUN" = "1" ]; then echo "  would remove: ${entry/#$CALLER_USER_HOME/\~} ($(( ${k:-0} / 1024 )) MB)"
       else echo "  removing: ${entry/#$CALLER_USER_HOME/\~} ($(( ${k:-0} / 1024 )) MB)"; del "$entry"; fi
@@ -2154,248 +2402,29 @@ clean_opencode_root_scratch() {
   info "opencode/ root: removed $n stray entries older than ${days}d ($((freed_kb / 1024)) MB)"
 }
 
-# Tidy only, never a deletion decision in the git-gated sense -- but unlike a
-# plain rename, this DOES delete the heaviest content outright (postgres data
-# dirs, anything oversized) before archiving what's left, so it still needs
-# the same "nothing touched recently, nowhere" guarantee repo_is_idle relies
-# on elsewhere.
-#
-# tmp/opencode is a flat mix of real scratch directories (worktree-like
-# checkouts, projects someone is mid-task in) and loose plain files (probe
-# scripts, .out/.log/.png captures, patches) scattered at every depth, not
-# just the top level. Three rules, in order:
-#
-#   1. A directory that IS a git repo/worktree (has .git at its own root) is
-#      never touched by tidy at all -- it is left for the existing idle +
-#      age gate in clean_opencode_scratch_dir to judge on its own schedule.
-#   2. Otherwise, if ANY file anywhere in its subtree was modified within
-#      OPENCODE_TIDY_PROTECT_DAYS, the WHOLE directory is skipped -- an
-#      active task's directory is never partially reorganised.
-#   3. Otherwise, any worktree buried somewhere inside is judged by
-#      OPENCODE_WORKTREE_STALE_DAYS -- the same gate the top-level worktree/
-#      sweep uses -- not the (much shorter) tidy window above, since a
-#      worktree someone is still using can easily outlast it. If that
-#      worktree is still kept (dirty, unpushed, or inside its own stale
-#      window), it protects the WHOLE containing directory: nothing here is
-#      purged or archived. If every nested worktree found is idle by that
-#      same rule, it is removed outright (same as an idle top-level
-#      worktree) and the directory proceeds as a normal leaf.
-#   4. A leaf with no kept worktree inside it is true scratch: oversized/
-#      postgres content is deleted from it outright, then the (now much
-#      smaller) remainder is archived as a single unit into
-#      _loose/<year>/<month>/.
-#
-# Loose plain files sitting directly in tmp/opencode's own root are filed
-# into _loose/<year>/<month>/ the same way, individually.
-#
-# Bucketing never changes when something becomes eligible for deletion: the
-# age gate elsewhere keys off each file's own mtime recursively, never a
-# container directory's, and `date -r` (used throughout here) reads a FILE's
-# own mtime -- never today's date -- so re-running this never reshuffles
-# anything already filed and an archived leaf still ages out normally.
-OPENCODE_TIDY_PROTECT_DAYS="${OPENCODE_TIDY_PROTECT_DAYS:-1}"
-OPENCODE_TIDY_LARGE_MB="${OPENCODE_TIDY_LARGE_MB:-200}"
-
-tidy_dir_has_recent_file() {
-  local recent_file
-  # .git internals are excluded: `git status` (run by opencode_entry_is_idle,
-  # by clean.sh's own repo maintenance, by anything) touches .git/index's
-  # mtime on every invocation, read-only or not. Counting that would make any
-  # directory holding a repo look "recently modified" indefinitely, on a
-  # timer reset by code that has nothing to do with this directory's own
-  # content.
-  if recent_file="$(find "$1" -mindepth 1 -name .git -prune -o -type f -mtime "-${OPENCODE_TIDY_PROTECT_DAYS}" -print -quit 2>/dev/null)"; then
-    [ -n "$recent_file" ]
-  else
-    return 2
-  fi
-}
-
-# initdb always writes PG_VERSION at a postgres data dir's root, regardless
-# of what the dir is named (pgdata, pgm2, heron-once-pg's data dir, ...) or
-# how big it got -- a much more reliable signal than name or size alone.
-tidy_purge_postgres_dirs() {
-  local root="$1" marker pgdir handles_rc
-  while IFS= read -r marker; do
-    [ -n "$marker" ] || continue
-    pgdir="$(dirname "$marker")"
-    [ -d "$pgdir" ] || continue   # already removed as part of an enclosing cluster this pass
-    # Same in-use guard as the sibling postgres sweeps: the caller's
-    # recent-file gate does not protect an idle-but-running server, which
-    # can write nothing for >OPENCODE_TIDY_PROTECT_DAYS while still
-    # holding its data dir open.
-    dir_has_open_handles "$pgdir"; handles_rc=$?
-    if [ "$handles_rc" -eq 0 ]; then
-      echo "  keeping (postgres data dir in use): ${pgdir/#$CALLER_USER_HOME/\~}"
-      continue
-    fi
-    if [ "$handles_rc" -eq 2 ]; then
-      echo "  keeping (cannot verify open handles; lsof unavailable): ${pgdir/#$CALLER_USER_HOME/\~}"
-      continue
-    fi
-    if [ "$DRY_RUN" = "1" ]; then echo "  would remove (postgres data dir): ${pgdir/#$CALLER_USER_HOME/\~}"
-    else echo "  removing (postgres data dir): ${pgdir/#$CALLER_USER_HOME/\~}"; del "$pgdir"; fi
-    # (the find below prunes .git/node_modules/.worktrees, mirroring the
-    # per-repo sweep's prune set from #411: repo internals, dependency
-    # trees and linked worktrees are not scratch this pass owns)
-  done < <(find "$root" \( -type d \( -name .git -o -name node_modules -o -name .worktrees \) -prune \) -o -name PG_VERSION -type f -print 2>/dev/null)
-}
-# One level deep only, deliberately: venvs/build caches/binary dumps are
-# almost always the scratch dir's direct children, and a full recursive du
-# over everything already-kept would be O(n^2) for no real benefit here.
-tidy_purge_large_entries() {
-  local root="$1" limit_kb=$(( OPENCODE_TIDY_LARGE_MB * 1024 )) entry k
-  for entry in "$root"/*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    k="$(du -sk "$entry" 2>/dev/null | cut -f1)"
-    if [ "${k:-0}" -ge "$limit_kb" ]; then
-      if [ "$DRY_RUN" = "1" ]; then echo "  would remove (>${OPENCODE_TIDY_LARGE_MB}MB): ${entry/#$CALLER_USER_HOME/\~} ($(( k / 1024 )) MB)"
-      else echo "  removing (>${OPENCODE_TIDY_LARGE_MB}MB): ${entry/#$CALLER_USER_HOME/\~} ($(( k / 1024 )) MB)"; del "$entry"; fi
-    fi
-  done
-}
-
-tidy_newest_file_in() {
-  local f newest="" newest_t=0 t
-  while IFS= read -r -d '' f; do
-    t="$(date -r "$f" +%s 2>/dev/null)" || continue
-    if [ "${t:-0}" -gt "$newest_t" ]; then newest_t="$t"; newest="$f"; fi
-  done < <(find "$1" -type f -print0 2>/dev/null)
-  printf '%s' "$newest"
-}
-
-tidy_file_to_bucket() {
-  local entry="$1" bucket_root="$2" year month dest
-  year="$(date -r "$entry" +%Y 2>/dev/null || echo unknown)"
-  month="$(date -r "$entry" +%m 2>/dev/null || echo unknown)"
-  dest="$bucket_root/$year/$month"
-  if [ "$DRY_RUN" = "1" ]; then
-    echo "  would file away: ${entry/#$CALLER_USER_HOME/\~} -> ${dest/#$CALLER_USER_HOME/\~}/"
-  elif ! mkdir -p "$dest"; then
-    warn "could not create tidy bucket $dest for $entry"
-    TIDY_MOVE_FAILURES=$((TIDY_MOVE_FAILURES + 1))
-  elif ! mv "$entry" "$dest/" 2>/dev/null; then
-    warn "could not file away $entry -> $dest/"
-    TIDY_MOVE_FAILURES=$((TIDY_MOVE_FAILURES + 1))
-  fi
-}
-tidy_dir_to_bucket() {
-  local dir="$1" bucket_root="$2" ref year month dest
-  ref="$(tidy_newest_file_in "$dir")"
-  [ -z "$ref" ] && ref="$dir"   # nothing left inside after purging: use its own mtime
-  year="$(date -r "$ref" +%Y 2>/dev/null || echo unknown)"
-  month="$(date -r "$ref" +%m 2>/dev/null || echo unknown)"
-  dest="$bucket_root/$year/$month"
-  if [ "$DRY_RUN" = "1" ]; then
-    echo "  would archive: ${dir/#$CALLER_USER_HOME/\~} -> ${dest/#$CALLER_USER_HOME/\~}/$(basename "$dir")/"
-  elif ! mkdir -p "$dest"; then
-    warn "could not create tidy bucket $dest for $dir"
-    TIDY_MOVE_FAILURES=$((TIDY_MOVE_FAILURES + 1))
-  elif ! mv "$dir" "$dest/" 2>/dev/null; then
-    warn "could not archive $dir -> $dest/"
-    TIDY_MOVE_FAILURES=$((TIDY_MOVE_FAILURES + 1))
-  fi
-}
-
-tidy_classify_and_place() {
-  local dir="$1" bucket_root="$2" g wt kept_worktree="" idle_worktrees=() inventory freshness_rc
-  if tidy_dir_has_recent_file "$dir"; then
-    return 0   # rule 2, tidy's own protect window
-  else
-    freshness_rc=$?
-  fi
-  if [ "$freshness_rc" -gt 1 ]; then
-    warn "tidy: freshness scan failed for $dir; skipping purge/archive for safety"
-    return 0
-  fi
-
-  # The nested-worktree inventory decides whether anything below may be
-  # purged or archived, so its failure must be observable (#1863): a find
-  # that fails -- wholly or partially -- is NOT an empty inventory. On
-  # failure, warn and skip every purge/removal/archive action for this
-  # directory; an undiscovered worktree must never be treated as scratch.
-  if ! inventory="$(find "$dir" -mindepth 1 -name .git -print 2>/dev/null)"; then
-    warn "tidy: nested-worktree discovery failed for $dir; skipping purge/archive for safety"
-    return 0
-  fi
-
-  # Rule 3, worktree-bearing case: a nested worktree's own kept/idle status
-  # is judged by OPENCODE_WORKTREE_STALE_DAYS (the same gate the top-level
-  # worktree/ sweep uses), not OPENCODE_TIDY_PROTECT_DAYS -- a worktree
-  # someone is still using can easily be older than the tidy window without
-  # being done. If ANY nested worktree is still kept (dirty, unpushed, or
-  # not yet past its own stale window), it protects this WHOLE directory --
-  # nothing here is purged, archived, or otherwise reorganised.
-  while IFS= read -r g; do
-    [ -n "$g" ] || continue
-    wt="${g%/.git}"
-    if opencode_entry_is_idle "$wt" "$OPENCODE_WORKTREE_STALE_DAYS"; then
-      idle_worktrees+=("$wt")
-    else
-      kept_worktree="$wt"; break
-    fi
-  done <<< "$inventory"
-
-  if [ -n "$kept_worktree" ]; then
-    return 0   # a kept worktree inside: leave this entire directory alone
-  fi
-  # Every nested worktree found (if any) is idle by its own rules -- it is no
-  # longer protecting anything, so it is removed the same way an idle
-  # top-level worktree would be, and this directory proceeds as a normal leaf.
-  for wt in "${idle_worktrees[@]}"; do
-    if [ "$DRY_RUN" = "1" ]; then echo "  would remove (idle nested worktree): ${wt/#$CALLER_USER_HOME/\~}"
-    else echo "  removing (idle nested worktree): ${wt/#$CALLER_USER_HOME/\~}"; del "$wt"; fi
-  done
-
-  # rule 3, plain leaf: purge the heavy stuff, archive the rest as one unit
-  tidy_purge_postgres_dirs "$dir"
-  tidy_purge_large_entries "$dir"
-  tidy_dir_to_bucket "$dir" "$bucket_root"
-}
-
-tidy_opencode_loose_files() {
-  local base="$1" bucket_root="$2" entry name
-  [ -d "$base" ] || return 0
-  for entry in "$base"/*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    [ "$entry" = "$bucket_root" ] && continue
-    name="$(basename "$entry")"
-    if [ -f "$entry" ]; then
-      [ "$name" = "$SPOTLIGHT_MARKER" ] && continue
-      tidy_file_to_bucket "$entry" "$bucket_root"
-    elif [ -d "$entry" ]; then
-      [ -e "$entry/.git" ] && continue           # rule 1
-      tidy_classify_and_place "$entry" "$bucket_root"
-    elif [ -L "$entry" ]; then
-      # Dangling symlink (#1915): [ -f ] and [ -d ] are both false for
-      # one, so without this branch it was neither filed away nor
-      # removed. File it away like a loose file (mv keeps the link).
-      tidy_file_to_bucket "$entry" "$bucket_root"
-    fi
-  done
-}
+# (A "tidy" pass used to run here: it moved every loose file in
+# tmp/opencode -- with no age gate -- and every idle directory into
+# _loose/<year>/<month>/, deleting their large children first. Moving frees
+# nothing, and it broke the paths sessions were writing and the operators'
+# notes cite. Removed 2026-12-08; the sweep above is the only deletion.)
 
 if [ -z "$TARGET_PATH" ]; then
   echo "🗂  opencode scratch dirs (tmp/opencode >${OPENCODE_TMP_STALE_DAYS}d, worktree >${OPENCODE_WORKTREE_STALE_DAYS}d)"
   OC_SHARE="$CALLER_USER_HOME/.local/share/opencode"
-  tidy_opencode_loose_files "$OC_SHARE/tmp/opencode" "$OC_SHARE/tmp/opencode/_loose"
   clean_opencode_scratch_dir "$OC_SHARE/tmp/opencode" "$OPENCODE_TMP_STALE_DAYS" "tmp/opencode"
   clean_opencode_scratch_dir "$OC_SHARE/worktree" "$OPENCODE_WORKTREE_STALE_DAYS" "worktree"
 
   # Second junk drawer: some sandboxed contexts default opencode's scratch
   # root to $TMPDIR instead of ~/.local/share/opencode, so the SAME pattern --
   # loose probe scripts, patches, dumped JSON, and live git worktrees -- piles
-  # up again at /private/var/folders/*/*/T/opencode, untouched by anything
-  # above or by --tmpdir (which wipes the whole var/folders tree rather than
-  # reasoning about what's inside it). Found here holding real worktrees from
-  # `git worktree list` (mainwt, remove-sqlite/...) alongside ~900 loose
-  # files, so it gets the identical worktree-aware tidy pass, not a blind
-  # sweep: tidy_opencode_loose_files skips anything with its own .git, and
-  # clean_opencode_scratch_dir's idle check (clean tree, nothing unpushed,
-  # past the age window) is what actually decides a worktree's fate.
+  # up again at /private/var/folders/*/*/T/opencode. It gets the same guarded
+  # sweep: clean_opencode_scratch_dir's idle check (clean tree, nothing
+  # unpushed, past the age window) plus the live-work guard decide.
   for _vf_oc in "$VAR_FOLDERS_ROOT"/*/*/T/opencode; do
+    # opencode-tmp-guard makes this a symlink to tmp/opencode above; [ -d ]
+    # follows it, so the same tree was swept a second time.
+    [ -L "$_vf_oc" ] && continue
     [ -d "$_vf_oc" ] || continue
-    tidy_opencode_loose_files "$_vf_oc" "$_vf_oc/_loose"
     clean_opencode_scratch_dir "$_vf_oc" "$OPENCODE_TMP_STALE_DAYS" "/private/var/folders T/opencode"
   done
 
@@ -2540,7 +2569,7 @@ if [ "$DO_MAINTENANCE" = "1" ] && [ "$n_repos" -gt 0 ]; then
       info "${repo/#$CALLER_USER_HOME/\~}: active repo or worktree -- --deep downgraded to --safe"
     fi
     run as_user "$SELF_DIR/git-maintain-repos" --path "$repo" --no-recursive --no-system \
-      "$depth" --clean-orphans "${MAINT_EXTRA[@]+"${MAINT_EXTRA[@]}"}" || warn "maintenance failed for $repo"
+      "$depth" "${MAINT_EXTRA[@]+"${MAINT_EXTRA[@]}"}" || warn "maintenance failed for $repo"
   done < "$REPOS_ONLY_FILE"
   [ "$DOWNGRADED" -gt 0 ] && echo "   $DOWNGRADED repos downgraded to --safe (shared object store in use)"
 fi
@@ -2570,7 +2599,8 @@ echo ""
 echo "📏 Free disk before clean: $(human_size "${DISK_FREE_START:-0}")"
 echo "📏 Free disk after clean:  $(human_size "$DISK_FREE_END")"
 RECLAIMED=$(( DISK_FREE_END - ${DISK_FREE_START:-0} ))
-if (( RECLAIMED > 0 )); then echo "✅ Reclaimed: $(human_size "$RECLAIMED")"
+if [ "$DRY_RUN" = "1" ]; then echo "ℹ️  dry run: nothing was deleted, so any change above is other activity on the disk"
+elif (( RECLAIMED > 0 )); then echo "✅ Reclaimed: $(human_size "$RECLAIMED")"
 else echo "⚠️  No net disk reclaimed ($(human_size $(( -RECLAIMED ))) more used)"; fi
 
 # --- Unknown-scratch catch-all report, always last -------------------------
@@ -2590,14 +2620,6 @@ if outcome_has_failures; then
   warn "/private/var/folders sweep failed -- clean.sh exiting non-zero"
 fi
 
-# Failed tidy archive moves fail the run (#1337): tidy_file_to_bucket /
-# tidy_dir_to_bucket counted every failed mkdir/mv above (and warned per
-# entry at the time), so a tidy pass that filed nothing away no longer
-# ends at exit 0 looking exactly like success.
-if [ "$TIDY_MOVE_FAILURES" -gt 0 ]; then
-  warn "opencode tidy: $TIDY_MOVE_FAILURES archive move(s) failed -- clean.sh exiting non-zero"
-  exit 1
-fi
 
 # A failed brew cask enumeration fails the run (#1918): the drift checks
 # recorded it in BREW_DRIFT_FAILURES at the call site above, so a broken

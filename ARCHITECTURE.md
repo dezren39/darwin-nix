@@ -277,7 +277,7 @@ opencode-db-backup` (APFS clone), `opencode-db-check`, `opencode-db-pending`.
 - **Format:** `just fmt` (nixfmt + flake-tidy); treefmt via `nix fmt`.
 - **Flake input hygiene:** `just tidy` / `tidy-dry` / `tidy-check` (flake-tidy);
   tests via `just tidy-test`.
-- **Cleanup:** `./clean` (nix GC, docker prune, cache wipe, trash).
+- **Cleanup:** `./clean` (nix GC, docker image/build-cache prune, named caches, idle scratch and worktrees). It never deletes in a tree an OpenCode session uses, a locked worktree or a tree the operators' notes name; the Trash, package-manager caches and `/private/var/folders` only on `--empty-trash` / `--package-caches` / `--tmpdir`. `./clean --dry-run` first.
 - **Symlinks:** `just link-git` (symlinker.sh). **.opencode sharing:** `just share`
   / `unshare` / `share-status`.
 - **MCP:** every server runs under mcpx (launchd agent `org.nixos.mcpx`).

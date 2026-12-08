@@ -707,6 +707,40 @@ else
   fail "live-work guard test needs sqlite3 (the guard reads session directories from opencode.db)"
 fi
 
+# ─── Live-work guard: a home reached through a symlink ─────────────────
+# oc_path_protected resolves the candidate (pwd -P) before walking up it,
+# so it must compare against the resolved home too: with the home given
+# through a symlink (a root run's ~user, a fixture under /tmp), the walk
+# otherwise never knew it was inside the home, skipped every notes check,
+# and climbed past the broad roots. Drive the real extracted function with
+# the other rules stubbed: a tree nested in a tree the notes name ("proj")
+# is protected; its unnamed twin ("other") is not.
+HL_DIR="$TMP_ROOT/home-symlink"
+mkdir -p "$HL_DIR/h/proj/nested" "$HL_DIR/h/other/nested"
+ln -s "$HL_DIR/h" "$HL_DIR/hlink"
+{ sed -n '/^oc_resolve_dir() {/,/^}/p' "$SCRIPT"
+  sed -n '/^oc_path_protected() {/,/^}/p' "$SCRIPT"; } > "$HL_DIR/fn.sh"
+grep -q 'oc_path_protected' "$HL_DIR/fn.sh" || fail "could not extract oc_path_protected"
+HL_OUT="$(
+  # shellcheck disable=SC2034 # read by the sourced oc_path_protected
+  CALLER_USER_HOME="$HL_DIR/hlink"; OC_SHARE_DIR="$HL_DIR/hlink/.local/share/opencode"; OC_HOME_PHYS=""
+  oc_protected_reason() { return 1; }
+  oc_worktree_locked() { return 1; }
+  oc_named_in_notes() { [ "$1" = proj ]; }
+  . "$HL_DIR/fn.sh"
+  oc_path_protected "$HL_DIR/h/proj/nested" nolsof && echo "named-case=protected" || echo "named-case=free"
+  oc_path_protected "$HL_DIR/h/other/nested" nolsof && echo "control=protected" || echo "control=free"
+)"
+case "$HL_OUT" in
+  *"named-case=protected"*) echo "ok: a tree nested in a named tree stays protected when the home is a symlink" ;;
+  *) fail "with the home given through a symlink, a tree nested in a named tree was not protected (got: $HL_OUT)" ;;
+esac
+case "$HL_OUT" in
+  *"control=free"*) echo "ok: control: its unnamed twin is not protected" ;;
+  *) fail "control: an unnamed tree was protected (got: $HL_OUT)" ;;
+esac
+rm -rf "$HL_DIR"
+
 # ─── opencode scratch roots follow VAR_FOLDERS_ROOT (#1346) ──
 # Positive pin: a fixture var-folders root holding an idle loose file must
 # be swept, and a git repo under it must be discovered -- proving both

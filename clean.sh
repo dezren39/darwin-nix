@@ -579,6 +579,7 @@ dir_has_open_handles() {
 #   * a process holds something under it open (callers that delete).
 # Every check fails closed: when one cannot answer, the tree is kept.
 OC_SHARE_DIR="" # set once CALLER_USER_HOME is known (oc_load_session_dirs)
+OC_HOME_PHYS=""  # CALLER_USER_HOME with symlinks resolved (oc_path_protected)
 OC_SESSION_DIRS_FILE=""      # session directories, minus the broad roots
 OC_SESSION_ANCESTORS_FILE="" # every session directory and all its ancestors
 OC_SESSION_DIRS_OK=0
@@ -596,6 +597,7 @@ oc_load_session_dirs() {
   local db d r a broad found_db=0 tables t query
   [ -n "$OC_SESSION_DIRS_FILE" ] && return 0
   OC_SHARE_DIR="$CALLER_USER_HOME/.local/share/opencode"
+  OC_HOME_PHYS="$(oc_resolve_dir "$CALLER_USER_HOME" 2>/dev/null)" || OC_HOME_PHYS="$CALLER_USER_HOME"
   OC_NOTES_ROOTS=()
   [ -d "$OC_SHARE_DIR/lead" ] && OC_NOTES_ROOTS+=("$OC_SHARE_DIR/lead")
   [ -d "$OC_SHARE_DIR/tmp/opencode/program" ] && OC_NOTES_ROOTS+=("$OC_SHARE_DIR/tmp/opencode/program")
@@ -787,19 +789,29 @@ oc_protected_reason() {
 # own lock and name still protect the repos nested in it. (In a `case`
 # pattern `*` also matches `/`, hence the explicit .git test.)
 oc_path_protected() {
-  local path="${1%/}" mode="${2:-}" a stop name in_home=0
+  local path="${1%/}" mode="${2:-}" a stop name in_home=0 h hs
   oc_protected_reason "$path" "$mode" && return 0
+  # The candidate is compared resolved, so the home and the opencode share
+  # are too: a home reached through a symlink (a root run's ~user, a fixture
+  # under /tmp) would otherwise match nothing below.
+  [ -n "$OC_HOME_PHYS" ] || OC_HOME_PHYS="$(oc_resolve_dir "$CALLER_USER_HOME" 2>/dev/null)" || OC_HOME_PHYS="$CALLER_USER_HOME"
   a="$(oc_resolve_dir "$path" 2>/dev/null)" || a="$path"
-  case "$a" in "$CALLER_USER_HOME"/*) in_home=1 ;; esac
-  stop=" $CALLER_USER_HOME $CALLER_USER_HOME/git $OC_SHARE_DIR $OC_SHARE_DIR/tmp $OC_SHARE_DIR/tmp/opencode $OC_SHARE_DIR/worktree / "
+  stop=" / "
+  for h in "$CALLER_USER_HOME" "$OC_HOME_PHYS"; do
+    case "$a" in "$h"/*) in_home=1 ;; esac
+    hs="$h/.local/share/opencode"
+    stop="$stop$h $h/git $hs $hs/tmp $hs/tmp/opencode $hs/worktree "
+  done
   while :; do
     a="${a%/*}"
     [ -n "$a" ] || return 1
     case "$stop" in *" $a "*) return 1 ;; esac
-    case "$a" in
-      "$OC_SHARE_DIR/worktree"/*/*) ;;
-      "$OC_SHARE_DIR/worktree"/*) [ -e "$a/.git" ] || return 1 ;;
-    esac
+    for h in "$CALLER_USER_HOME" "$OC_HOME_PHYS"; do
+      case "$a" in
+        "$h/.local/share/opencode/worktree"/*/*) ;;
+        "$h/.local/share/opencode/worktree"/*) [ -e "$a/.git" ] || return 1 ;;
+      esac
+    done
     if oc_worktree_locked "$a"; then echo "it is inside a locked git worktree ($a)"; return 0; fi
     [ "$in_home" = "1" ] || continue
     name="${a##*/}"

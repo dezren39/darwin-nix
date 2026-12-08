@@ -547,25 +547,42 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # incomplete -- that is unknown, not "not held".
 LSOF_SNAPSHOT=""
 dir_has_open_handles() {
-  local path="${1%/}" cand phys lp hdr rc err_file
+  local path="${1%/}" cand phys lp hdr rc err_file maxage out
   # Explicit /tmp templates, never bare mktemp: this helper is extracted
   # into harnesses whose TMPDIR can point at an already-removed scratch
   # dir, and a bare mktemp failure there would misread idle as unknown.
   # (One function, and ${LSOF_SNAPSHOT:-}, for the same reason: the tests
   # extract it alone and run it under `set -u`.)
+  command -v lsof >/dev/null 2>&1 || return 2
+  # lsof escapes bytes outside printable ASCII (\xc3\xa9) unless the locale
+  # says otherwise, so a path with such bytes would never match the
+  # snapshot: ask lsof about that one path directly (the old, slow way).
+  if (LC_ALL=C; case "$path" in *[!\ -~]*) exit 0 ;; esac; exit 1); then
+    err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)" || return 2
+    if [ -d "$path" ]; then out="$(lsof +D "$path" 2>"$err_file")"; rc=$?
+    else out="$(lsof -- "$path" 2>"$err_file")"; rc=$?; fi
+    [ -s "$err_file" ] && rc=2
+    rm -f "$err_file"
+    [ -n "$out" ] && return 0
+    [ "$rc" -le 1 ] && return 1
+    return 2
+  fi
   if [ -z "${LSOF_SNAPSHOT:-}" ]; then LSOF_SNAPSHOT="$(mktemp /tmp/clean-lsof-snap.XXXXXX)" || return 2; fi
   # The first line records the outcome and which lsof took it ("#ok <path>"
-  # or "#unknown <path>"): a different lsof on PATH retakes it.
+  # or "#unknown <path>"): a different lsof on PATH retakes it. A dry run
+  # reuses it for 5 minutes; a run that deletes, for 1 (a holder that starts
+  # after the snapshot is missed until the retake).
+  maxage=1; [ "${DRY_RUN:-0}" = "1" ] && maxage=5
   lp="$(command -v lsof 2>/dev/null)"
   hdr="$(head -1 "$LSOF_SNAPSHOT" 2>/dev/null)"
-  if [ "${hdr#* }" != "${lp:--}" ] || [ -z "$(find "$LSOF_SNAPSHOT" -mmin -5 2>/dev/null)" ]; then
-    if [ -z "$lp" ]; then
-      printf '#unknown -\n' >"$LSOF_SNAPSHOT"
-    elif ! err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)"; then
+  if [ "${hdr#* }" != "$lp" ] || [ -z "$(find "$LSOF_SNAPSHOT" -mmin "-$maxage" 2>/dev/null)" ]; then
+    if ! err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)"; then
       printf '#unknown %s\n' "$lp" >"$LSOF_SNAPSHOT"
     else
       "$lp" -nP -Fn >"$LSOF_SNAPSHOT.raw" 2>"$err_file"; rc=$?
-      if [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ ! -s "$err_file" ]; }; then
+      # Complete only when lsof said nothing on stderr: a diagnostic, with
+      # exit 0 or 1, means some process or file was not read (#2236).
+      if { [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; } && [ ! -s "$err_file" ]; then
         { printf '#ok %s\n' "$lp"; sed -n 's/^n//p' "$LSOF_SNAPSHOT.raw"; } >"$LSOF_SNAPSHOT"
       else
         printf '#unknown %s\n' "$lp" >"$LSOF_SNAPSHOT"
@@ -575,9 +592,14 @@ dir_has_open_handles() {
     hdr="$(head -1 "$LSOF_SNAPSHOT" 2>/dev/null)"
   fi
   [ "${hdr%% *}" = "#ok" ] || return 2
-  # lsof names physical paths; compare the path as given and resolved.
+  # lsof names physical paths; compare the path as given and resolved (for
+  # a file, through its parent directory).
   phys=""
-  [ -d "$path" ] && phys="$(cd -P "$path" 2>/dev/null && pwd -P)"
+  if [ -d "$path" ]; then
+    phys="$(cd -P "$path" 2>/dev/null && pwd -P)"
+  elif [ -d "${path%/*}" ]; then
+    phys="$(cd -P "${path%/*}" 2>/dev/null && pwd -P)/${path##*/}"
+  fi
   for cand in "$path" "$phys"; do
     [ -n "$cand" ] || continue
     if grep -qxF -- "$cand" "$LSOF_SNAPSHOT" || grep -qF -- "$cand/" "$LSOF_SNAPSHOT"; then
@@ -1057,7 +1079,10 @@ sweep_unknown_large_scratch() {
     if [ "$handles_rc" -eq 2 ]; then echo "  keeping (cannot verify open handles; lsof unavailable): ${entry/#$CALLER_USER_HOME/\~}"; continue; fi
     created="$(stat_birth_time "$entry")"
     modified="$(stat_mtime_time "$entry")"
-    if [ "$PRUNE_UNKNOWN_SCRATCH" = "1" ]; then
+    if [ "$PRUNE_UNKNOWN_SCRATCH" = "1" ] && _sp="$(oc_protected_reason "$entry" nolsof)"; then
+      echo "  keeping ($_sp): ${entry/#$CALLER_USER_HOME/\~}"   # live-work guard
+      status="kept: $_sp"
+    elif [ "$PRUNE_UNKNOWN_SCRATCH" = "1" ]; then
       status="deleted"
       if [ "$DRY_RUN" = "1" ]; then echo "  would remove (unknown, ${size_mb} MB, >${UNKNOWN_SCRATCH_STALE_DAYS}d): ${entry/#$CALLER_USER_HOME/\~}"; status="would delete"
       else del "$entry"; fi
@@ -1128,8 +1153,16 @@ run_tmpdir_sweep() {
 }
 
 if [ "$ONLY_UNKNOWN_SCRATCH" = "1" ]; then
-  trap 'rm -f "$LSOF_SNAPSHOT"' EXIT
   echo "🗒️  --only-unknown-scratch: running just the name-blind catch-all"
+  # The live-work guard (with --prune-unknown-scratch) needs the session
+  # directories and the entries' names, searched in one batch.
+  oc_load_session_dirs
+  NAMES_FILE="$(mktemp /tmp/clean-names.XXXXXX)"
+  { ls -A "$CALLER_USER_HOME/.local/share/opencode/tmp" 2>/dev/null
+    for _vf_t in "$VAR_FOLDERS_ROOT"/*/*/T; do [ -d "$_vf_t" ] && ls -A "$_vf_t" 2>/dev/null; done
+  } >"$NAMES_FILE"
+  oc_prepare_named "$NAMES_FILE"
+  rm -f "$NAMES_FILE"
   sweep_unknown_large_scratch "$CALLER_USER_HOME/.local/share/opencode/tmp"
   for _vf_t in "$VAR_FOLDERS_ROOT"/*/*/T; do
     [ -d "$_vf_t" ] || continue
@@ -2683,11 +2716,12 @@ repair_git_ownership() {
       git_dir="$path"
     elif [ -f "$path/.git" ]; then
       pointer="$path/.git"
-      if [ "${#GIT_TRUSTED_C_ARGS[@]}" -gt 0 ]; then
-        git_dir="$(as_user git "${GIT_TRUSTED_C_ARGS[@]}" -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
-      else
-        git_dir="$(as_user git -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
-      fi
+      # Read the pointer, do not run git: as root git would touch the
+      # caller's repo, and as the caller it cannot read a root-owned 0600
+      # pointer -- the very case this repair exists for.
+      git_dir="$(sed -n 's/^gitdir: //p' "$path/.git" 2>/dev/null | head -1)"
+      case "$git_dir" in ''|/*) ;; *) git_dir="$path/$git_dir" ;; esac
+      [ -n "$git_dir" ] && git_dir="$(cd -P "$git_dir" 2>/dev/null && pwd -P)"
       [ -n "$git_dir" ] || { warn "could not resolve gitdir for $path"; continue; }
     elif [ -d "$path/.git" ]; then
       git_dir="$path/.git"

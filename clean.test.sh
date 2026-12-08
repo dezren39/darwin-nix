@@ -34,6 +34,11 @@ SCRIPT="$SELF_DIR/clean.sh"
 
 harness_init
 TMP_ROOT="$HARNESS_ROOT"
+# dir_has_open_handles, extracted into the sections below, keeps its lsof
+# snapshot in $LSOF_SNAPSHOT (else a fresh /tmp file per subshell, left
+# behind). Keep it inside the harness; it is retaken whenever a section puts
+# a different lsof stub on PATH.
+LSOF_SNAPSHOT="$TMP_ROOT/lsof-snapshot"
 # The control sweeps $HOME/.local/share/opencode/tmp; keep it absent so
 # the sweep is a no-op regardless of the caller's real home.
 unset DOCKER_AGE_DAYS DEPTH_LIMIT
@@ -304,6 +309,23 @@ ERR="$(cat "$TMP_ROOT/err")"
 [ -d "$VF_ENTRY" ] && fail "vf-root prune (#1865): eligible entry under the configured root survived" || echo "ok: vf-root prune (#1865): eligible entry under the configured root deleted"
 [ -d "$VF_OTHER_ENTRY" ] || fail "vf-root prune (#1865): entry under an UNCONFIGURED root was deleted"
 echo "ok: vf-root prune (#1865): unconfigured root untouched"
+# The live-work guard covers --prune-unknown-scratch too: an eligible entry
+# an OpenCode session works in is kept (and reported as kept).
+mkdir -p "$VF_ENTRY"
+dd if=/dev/zero of="$VF_ENTRY/blob" bs=1024 count=1536 2>/dev/null
+touch -d '2020-01-02 03:04:05' "$VF_ENTRY"
+pu_home="$TMP_ROOT/prune-unknown-home"
+mkdir -p "$pu_home/.local/share/opencode"
+sqlite3 "$pu_home/.local/share/opencode/opencode.db" \
+  "create table session(directory text); insert into session values ('$VF_ENTRY');" || fail "prune-unknown fixture: sqlite3 failed"
+OUT="$(HOME="$pu_home" PATH="$LSOF_STUB_DIR:$PATH" VAR_FOLDERS_ROOT="$VF_ROOT" UNKNOWN_SCRATCH_MIN_MB=1 UNKNOWN_SCRATCH_STALE_DAYS=1 bash "$SCRIPT" --only-unknown-scratch --prune-unknown-scratch 2>"$TMP_ROOT/err")"; STATUS=$?
+[ "$STATUS" -eq 0 ] || fail "prune-unknown guard: exited $STATUS (stderr: $(cat "$TMP_ROOT/err"))"
+[ -d "$VF_ENTRY" ] && echo "ok: --prune-unknown-scratch keeps an entry a session works in" \
+  || fail "--prune-unknown-scratch deleted an entry a session works in"
+case "$OUT" in
+  *"keeping (an OpenCode session"*) echo "ok: the prune-unknown keep names its reason" ;;
+  *) fail "the prune-unknown keep did not name its reason (got: $OUT)" ;;
+esac
 
 # ─── Short-lived / ad-hoc-postgres / pytest sweeps honor VAR_FOLDERS_ROOT (#1977) ───
 # Three more var/folders legs still iterated the literal
@@ -733,9 +755,11 @@ exec "$AU_REAL_ID" "$@"
 STUB
 } > "$AU_BIN/id"
 { printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+# Like real sudo, keep almost nothing of the caller's environment: what
+# the command needs must be passed on its command line (as_user's env).
 [ "${1:-}" = "-u" ] && shift 2
-export CLEAN_AS_USER=1
-exec "$@"
+exec env -i PATH="$PATH" CLEAN_AS_USER=1 AU_LOG="$AU_LOG" AU_COUNT="$AU_COUNT" \
+  AU_REAL_GIT="$AU_REAL_GIT" AU_REAL_ID="$AU_REAL_ID" "$@"
 STUB
 } > "$AU_BIN/sudo"
 { printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
@@ -747,6 +771,7 @@ while [ "$i" -lt "${GIT_CONFIG_COUNT:-0}" ]; do
 done
 [ -n "${CLEAN_AS_USER:-}" ] || echo "not-as-user: $PWD git $*" >> "$AU_LOG"
 [ "$fsm" = 1 ] || echo "fsmonitor-not-off: $PWD git $*" >> "$AU_LOG"
+[ "${GIT_OPTIONAL_LOCKS:-}" = 0 ] || echo "optional-locks-not-off: $PWD git $*" >> "$AU_LOG"
 echo x >> "$AU_COUNT"
 exec "$AU_REAL_GIT" "$@"
 STUB
@@ -769,7 +794,7 @@ esac
 if [ -s "$AU_LOG" ]; then
   fail "git ran as root or with fsmonitor on: $(head -3 "$AU_LOG")"
 else
-  echo "ok: every git call went through as_user with core.fsmonitor=false"
+  echo "ok: every git call went through as_user with core.fsmonitor=false and GIT_OPTIONAL_LOCKS=0"
 fi
 # The oseries guard runs in the system half; pin its git calls statically.
 if sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space:]]*#' \
@@ -778,7 +803,81 @@ if sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space
 else
   echo "ok: git_checkout_keep_reason runs git only through as_user"
 fi
+# repair_git_ownership runs as root on purpose (it chowns) and must not run
+# git at all: it reads a worktree's .git pointer instead.
+if sed -n '/^repair_git_ownership() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space:]]*#' \
+  | grep -qE '(^|[^_[:alnum:]-])git (-C|-c|rev-parse|"\$)'; then
+  fail "repair_git_ownership runs git"
+else
+  echo "ok: repair_git_ownership runs no git"
+fi
 unset AU_REAL_GIT AU_REAL_ID AU_LOG AU_COUNT
+
+# ─── dir_has_open_handles: one lsof snapshot, matched safely ──────────
+# One `lsof -nP -Fn` snapshot replaced a per-candidate lsof walk. Pin that
+# it still finds holders the way the per-path lsof did, and fails closed.
+# The stub lsof prints the snapshot format (p<pid>, n<path>) for -nP -Fn,
+# and answers per-path queries (+D / --) only for the non-ASCII directory,
+# whose name lsof escapes in the snapshot (\xNN) under the C locale.
+DH_DIR="$TMP_ROOT/dh-snapshot"
+mkdir -p "$DH_DIR/bin" "$DH_DIR/bin-warn" "$DH_DIR/held/sub" "$DH_DIR/free" "$DH_DIR/real" "$DH_DIR/café"
+ln -s "$DH_DIR/real" "$DH_DIR/link"
+echo x > "$DH_DIR/real/lock"
+DH_PHYS="$(cd -P "$DH_DIR" && pwd -P)"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<STUB
+case "\$*" in
+  "-nP -Fn") printf 'p1\nn%s\np2\nn%s\nn%s\n' "$DH_PHYS/held/sub/f.py" "$DH_PHYS/real/lock" "$DH_PHYS/caf\\\\xc3\\\\xa9/x" ; exit 0 ;;
+  *café*) echo "python 7 u cwd DIR 1,5 0 0 $DH_DIR/café"; exit 0 ;;
+esac
+exit 1
+STUB
+} > "$DH_DIR/bin/lsof"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+echo "lsof: WARNING: can't stat() smbfs file system /Volumes/x" >&2
+exit 0
+STUB
+} > "$DH_DIR/bin-warn/lsof"
+chmod +x "$DH_DIR/bin/lsof" "$DH_DIR/bin-warn/lsof"
+sed -n '/^dir_has_open_handles() {/,/^}/p' "$SCRIPT" > "$DH_DIR/fn.sh"
+grep -q 'dir_has_open_handles' "$DH_DIR/fn.sh" || fail "could not extract dir_has_open_handles"
+dh() { # <PATH prefix dir> <path> -> prints the guard's status
+  ( PATH="$1:$PATH"; LSOF_SNAPSHOT="$DH_DIR/snap"; DRY_RUN=1; . "$DH_DIR/fn.sh"
+    dir_has_open_handles "$2"; echo $? )
+}
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/held")" = 0 ] && echo "ok: snapshot: a file open under a tree holds the tree" || fail "snapshot: missed a file open under the tree"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/free")" = 1 ] && echo "ok: snapshot: a tree nothing holds is free" || fail "snapshot: a free tree was not reported free"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/link")" = 0 ] && echo "ok: snapshot: a tree given through a symlink is matched resolved" || fail "snapshot: missed a holder through a symlinked tree"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/link/lock")" = 0 ] && echo "ok: snapshot: a file under a symlinked parent is matched resolved" || fail "snapshot: missed a held file under a symlinked parent"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/café")" = 0 ] && echo "ok: snapshot: a non-ASCII tree is asked about directly" || fail "snapshot: missed the holder of a non-ASCII tree"
+rm -f "$DH_DIR/snap"
+[ "$(dh "$DH_DIR/bin-warn" "$DH_DIR/free")" = 2 ] && echo "ok: snapshot: lsof diagnostics on stderr read as unknown (keep)" || fail "snapshot: an lsof diagnostic was read as a complete snapshot"
+rm -rf "$DH_DIR"
+
+# ─── oc_named_in_notes keeps a name the batch did not settle ───────────
+# A name the batched search never saw must count as named (keep) and be
+# logged, never scanned on its own; a settled name is judged by the batch.
+NN_DIR="$TMP_ROOT/named-notes"
+mkdir -p "$NN_DIR/notes"
+echo "cites alpha-tree only" > "$NN_DIR/notes/n.md"
+printf 'alpha-tree\nbeta-tree\n' > "$NN_DIR/names"
+for _f in have oc_notes_search oc_prepare_named oc_named_in_notes; do
+  sed -n "/^$_f() {/,/^}/p" "$SCRIPT"
+done > "$NN_DIR/fn.sh"
+NN_OUT="$(
+  OC_NOTES_ROOTS=("$NN_DIR/notes"); OC_NAMED_ASKED=""; OC_NAMED_HITS=""; OC_ONE_BY_ONE_LOG="$NN_DIR/unsettled"
+  : > "$OC_ONE_BY_ONE_LOG"
+  . "$NN_DIR/fn.sh"
+  oc_prepare_named "$NN_DIR/names"
+  for n in alpha-tree beta-tree gamma-tree; do oc_named_in_notes "$n" && echo "$n=named" || echo "$n=free"; done
+  echo "unsettled=$(cat "$OC_ONE_BY_ONE_LOG")"
+  rm -f "$OC_NAMED_ASKED" "$OC_NAMED_HITS"
+)"
+case "$NN_OUT" in
+  *"alpha-tree=named"*"beta-tree=free"*"gamma-tree=named"*"unsettled=gamma-tree"*)
+    echo "ok: batched names are judged by the batch; an unsettled name is kept and logged" ;;
+  *) fail "oc_named_in_notes did not keep/log an unsettled name or misjudged a settled one (got: $NN_OUT)" ;;
+esac
+rm -rf "$NN_DIR"
 
 # ─── Live-work guard: a home reached through a symlink ─────────────────
 # oc_path_protected resolves the candidate (pwd -P) before walking up it,

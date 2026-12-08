@@ -420,6 +420,7 @@ outcome_finish() {
 git_env_no_fsmonitor() {
   local _n="${GIT_CONFIG_COUNT:-0}" _i _k _v
   case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  _n=$((10#$_n))   # "08" is octal to $(( )) and "01" names KEY_01, not KEY_1
   _i=0
   while [ "$_i" -lt "$_n" ]; do
     eval "_k=\${GIT_CONFIG_KEY_$_i:-}; _v=\${GIT_CONFIG_VALUE_$_i:-}"

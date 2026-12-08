@@ -1289,7 +1289,7 @@ rec {
               src = inputs.self;
             }
             ''
-              cp $src/git-discover-repos $src/git-maintain-repos $src/spotlight-exclude-artifacts $src/search.sh $src/patch-vscode-insiders.sh $src/install-vscode-patch-agent.sh $src/var-folders-clean.sh $src/backup-zed.sh $src/code-install-extensions.sh $src/full-clean.sh $src/clean.sh $src/symlinker.sh $src/opencode-db-backup-prune.sh $src/opencode-db-prune.sh $src/opencode-db-vacuum.sh $src/help-extra-args.test.sh ./
+              cp $src/git-discover-repos $src/git-maintain-repos $src/spotlight-exclude-artifacts $src/search.sh $src/patch-vscode-insiders.sh $src/install-vscode-patch-agent.sh $src/var-folders-clean.sh $src/backup-zed.sh $src/code-install-extensions.sh $src/clean.sh $src/symlinker.sh $src/opencode-db-backup-prune.sh $src/opencode-db-prune.sh $src/opencode-db-vacuum.sh $src/help-extra-args.test.sh ./
               mkdir -p lib pkgs/brew-repair pkgs/adopt
               cp $src/lib/common.sh $src/lib/arg-probe.sh $src/lib/git-trusted-roots.sh $src/lib/test-harness.sh lib/
               cp $src/pkgs/brew-repair/brew-repair.sh pkgs/brew-repair/
@@ -1301,39 +1301,10 @@ rec {
               bash ./help-extra-args.test.sh
               touch $out
             '';
-        # #1167: full-clean.test.sh drives the real full-clean.sh
-        # with its steps (./s, prune, vacuum) and PATH commands
-        # (sudo, nix-collect-garbage, nix, df) stubbed to log every
-        # call -- the script has no argument parser, so --help,
-        # --bogus and --dry-run used to run the full destructive
-        # sequence and exit 0. The suite pins those three (no stub
-        # called, correct exits, argument named) plus a no-argument
-        # control that runs the whole stubbed sequence.
-        full-clean-tests =
-          pkgs.runCommandLocal "full-clean-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.coreutils
-                pkgs.gnugrep
-              ];
-              src = inputs.self;
-            }
-            ''
-              cp $src/full-clean.sh $src/full-clean.test.sh ./
-              mkdir -p lib
-              cp $src/lib/test-harness.sh lib/
-              chmod u+w ./full-clean.sh ./full-clean.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./full-clean.test.sh
-              touch $out
-            '';
         # #1190: rebuild-backup-zed.test.sh drives the real
         # rebuild.sh and backup-zed.sh under zsh (their interpreter)
         # -- PR #1169 added their no-argument guards alongside
-        # full-clean.sh's, but only the bash script got a test. The
+        # full-clean.sh's (removed 2026-12-08), but only the bash script got a test. The
         # suite stubs git/nix/simple-rebuild.sh for rebuild.sh and
         # uses a fixture HOME for backup-zed.sh, pinning --help/-h
         # (exit 0, usage, no side effects), unknown arguments
@@ -1443,6 +1414,7 @@ rec {
               nativeBuildInputs = [
                 pkgs.bash
                 pkgs.git
+                pkgs.sqlite
               ];
               src = inputs.self;
             }

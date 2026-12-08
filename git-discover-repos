@@ -45,6 +45,7 @@ _self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 . "$_self_dir/lib/common.sh"
 ARG_PROGRAM="git-discover-repos"
+git_env_no_fsmonitor   # read-only scans must not start fsmonitor daemons
 
 usage() {
   cat <<'EOF'
@@ -385,7 +386,7 @@ fi
   candidate_status_file="$(mktemp)"
   candidate_stderr_file="$(mktemp)"
   outcome_enumerate "$candidate_status_file" "$candidate_stderr_file" -- \
-    find -H "$1" "${bare_depth_args[@]}" \
+    find -H "$1" ${bare_depth_args[@]+"${bare_depth_args[@]}"} \
       \( "${PRUNE_EXPR[@]}" \) -prune -o \
       \( -name objects -exec sh -c "$bare_candidate_probe" sh {} "$BARE_CANDIDATES_FILE" \; \) -prune
   rm -f "$candidate_status_file" "$candidate_stderr_file"
@@ -402,7 +403,7 @@ fi
   status_file="$(mktemp)"
   stderr_file="$(mktemp)"
   outcome_enumerate "$status_file" "$stderr_file" -- \
-    find -H "$1" "${DEPTH_ARGS[@]}" \
+    find -H "$1" ${DEPTH_ARGS[@]+"${DEPTH_ARGS[@]}"} \
       \( "${PRUNE_EXPR[@]}" \) -prune -print -o \
       -type d -print -o \
       -name .git -print > "$hits_file"
@@ -445,8 +446,8 @@ fi
         for root in "${bare_roots[@]}"; do
           [[ "$hit" < "${root}0" ]] && open+=("$root")
         done
-        bare_roots=("${open[@]}")
-        for root in "${bare_roots[@]}"; do
+        bare_roots=(${open[@]+"${open[@]}"})
+        for root in ${bare_roots[@]+"${bare_roots[@]}"}; do
           case "$hit" in "$root"/*) continue 2 ;; esac
         done
       fi
@@ -869,7 +870,7 @@ if [ -n "$FIND_SPEC" ]; then
   while IFS=$'\t' read -r _kind loc; do
     [ -d "$loc" ] || continue
     hits_file="$(mktemp)"; find_err_file="$(mktemp)"
-    find "$loc" "${DEPTH_ARGS[@]}" \( -name .git -o -name .worktrees \) -prune -o \
+    find "$loc" ${DEPTH_ARGS[@]+"${DEPTH_ARGS[@]}"} \( -name .git -o -name .worktrees \) -prune -o \
                -type d \( "${FIND_EXPR[@]}" \) -prune -print 2>"$find_err_file" > "$hits_file"
     sweep_status=$?
     if [ "$sweep_status" -ne 0 ]; then

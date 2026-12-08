@@ -34,6 +34,11 @@ SCRIPT="$SELF_DIR/clean.sh"
 
 harness_init
 TMP_ROOT="$HARNESS_ROOT"
+# dir_has_open_handles, extracted into the sections below, keeps its lsof
+# snapshot in $LSOF_SNAPSHOT (else a fresh /tmp file per subshell, left
+# behind). Keep it inside the harness; it is retaken whenever a section puts
+# a different lsof stub on PATH.
+LSOF_SNAPSHOT="$TMP_ROOT/lsof-snapshot"
 # The control sweeps $HOME/.local/share/opencode/tmp; keep it absent so
 # the sweep is a no-op regardless of the caller's real home.
 unset DOCKER_AGE_DAYS DEPTH_LIMIT
@@ -304,10 +309,27 @@ ERR="$(cat "$TMP_ROOT/err")"
 [ -d "$VF_ENTRY" ] && fail "vf-root prune (#1865): eligible entry under the configured root survived" || echo "ok: vf-root prune (#1865): eligible entry under the configured root deleted"
 [ -d "$VF_OTHER_ENTRY" ] || fail "vf-root prune (#1865): entry under an UNCONFIGURED root was deleted"
 echo "ok: vf-root prune (#1865): unconfigured root untouched"
+# The live-work guard covers --prune-unknown-scratch too: an eligible entry
+# an OpenCode session works in is kept (and reported as kept).
+mkdir -p "$VF_ENTRY"
+dd if=/dev/zero of="$VF_ENTRY/blob" bs=1024 count=1536 2>/dev/null
+touch -d '2020-01-02 03:04:05' "$VF_ENTRY"
+pu_home="$TMP_ROOT/prune-unknown-home"
+mkdir -p "$pu_home/.local/share/opencode"
+sqlite3 "$pu_home/.local/share/opencode/opencode.db" \
+  "create table session(directory text); insert into session values ('$VF_ENTRY');" || fail "prune-unknown fixture: sqlite3 failed"
+OUT="$(HOME="$pu_home" PATH="$LSOF_STUB_DIR:$PATH" VAR_FOLDERS_ROOT="$VF_ROOT" UNKNOWN_SCRATCH_MIN_MB=1 UNKNOWN_SCRATCH_STALE_DAYS=1 bash "$SCRIPT" --only-unknown-scratch --prune-unknown-scratch 2>"$TMP_ROOT/err")"; STATUS=$?
+[ "$STATUS" -eq 0 ] || fail "prune-unknown guard: exited $STATUS (stderr: $(cat "$TMP_ROOT/err"))"
+[ -d "$VF_ENTRY" ] && echo "ok: --prune-unknown-scratch keeps an entry a session works in" \
+  || fail "--prune-unknown-scratch deleted an entry a session works in"
+case "$OUT" in
+  *"keeping (an OpenCode session"*) echo "ok: the prune-unknown keep names its reason" ;;
+  *) fail "the prune-unknown keep did not name its reason (got: $OUT)" ;;
+esac
 
 # ─── Short-lived / ad-hoc-postgres / pytest sweeps honor VAR_FOLDERS_ROOT (#1977) ───
 # Three more var/folders legs still iterated the literal
-# /private/var/folders/*/*/T after #1865: the pytest tidy base list,
+# /private/var/folders/*/*/T after #1865: the pytest sweep base list,
 # the short-lived-scratch loop, and the ad-hoc-postgres loop -- so
 # fixtures could not exercise them through the seam, and a real run
 # could touch host entries outside the caller's intended root.
@@ -343,9 +365,9 @@ else
   fail "vf-root (#1977): ad-hoc-postgres sweep did not schedule the configured root's cluster"
 fi
 if grep -q 'would delete: .*vf-root-1977/ab/cd/T/pytest-of-1977/pytest-1$' <<<"$OUT"; then
-  echo "ok: vf-root (#1977): pytest tidy scans the configured root"
+  echo "ok: vf-root (#1977): pytest sweep scans the configured root"
 else
-  fail "vf-root (#1977): pytest tidy did not schedule the configured root's older run"
+  fail "vf-root (#1977): pytest sweep did not schedule the configured root's older run"
 fi
 if grep -q 'vf-other-1977' <<<"$OUT"; then
   fail "vf-root (#1977): unconfigured root was scanned"
@@ -493,69 +515,409 @@ PATH="$OLD_PATH"
 unset VAR_FOLDERS_ROOT
 [ "$STATUS" -eq 0 ] || fail "--tmpdir success control exited $STATUS (want 0, stderr: $ERR)"
 [ ! -e "$vf2/aa" ] && [ ! -e "$vf2/zz/file2" ] && echo "ok: success control swept the fixture" || fail "success control did not sweep the fixture"
-
-# ─── Tidy archive-move failures surface in clean.sh's result (#1337) ──
-# tidy_file_to_bucket / tidy_dir_to_bucket used to run
-# `mkdir -p "$dest" && mv "$entry" "$dest/" 2>/dev/null` unchecked, so a
-# failed archive move left the entry in place, printed nothing, and the
-# run exited 0. Drive the real tidy pass (repo half only, fixture HOME)
-# with a PATH-stub mv that always fails: clean.sh must warn naming the
-# entry, print the failure count, exit non-zero, and leave the entry in
-# place. The success control (real mv) must archive it and exit 0.
-# The fixture HOME's basename must be a real user: clean.sh derives
-# CALLER_USER from it, so this section runs under its own HOME named
-# after the current user. Discovery must still scan ONLY this fixture
-# HOME: clean.sh omits --user when HOME already equals
-# CALLER_USER_HOME, because git-discover-repos --user resolves the
-# passwd home and would clean the real user's actual repositories
-# (Codex P1 on PR #1342). The "0 repos" assertion below pins that:
-# on any developer machine the real home holds repos, so a discovery
-# leak makes the count non-zero.
-tidy_home="$TMP_ROOT/$(id -un)"
-tidy_base="$tidy_home/.local/share/opencode/tmp/opencode"
-mkdir -p "$tidy_base"
-touch "$tidy_base/loose1.txt"
-# Isolate the macOS scratch roots too (#1346): point VAR_FOLDERS_ROOT at an
-# empty fixture so neither clean.sh's opencode tidy loop nor
-# git-discover-repos' seed scan can reach real host /private/var/folders
-# roots on macOS. Unset again after this section.
-vf_empty="$TMP_ROOT/varfolders-empty"
-mkdir -p "$vf_empty"
-export VAR_FOLDERS_ROOT="$vf_empty"
-orig_home="$HOME"
-export HOME="$tidy_home"
-mv_shim_dir="$TMP_ROOT/mv-shim"
-mkdir -p "$mv_shim_dir"
-printf '#!%s\nexit 1\n' "$(command -v bash)" > "$mv_shim_dir/mv"
-chmod +x "$mv_shim_dir/mv"
-OLD_PATH="$PATH"
-PATH="$mv_shim_dir:$PATH"
-run --no-system --no-sudo --no-git-maintenance
-PATH="$OLD_PATH"
-[ "$STATUS" -ne 0 ] || fail "tidy with a failing mv exited $STATUS (want non-zero)"
-case "$ERR" in
-  *"could not file away"*"loose1.txt"*) echo "ok: tidy failure warned naming the entry" ;;
-  *) fail "tidy failure did not name the entry on stderr (got: $ERR)" ;;
-esac
-case "$ERR" in
-  *"1 archive move(s) failed"*) echo "ok: tidy failure summary named the count" ;;
-  *) fail "tidy failure summary did not name the count on stderr (got: $ERR)" ;;
-esac
-[ -e "$tidy_base/loose1.txt" ] && echo "ok: failed entry left in place" || fail "failed entry was archived anyway"
-case "$OUT" in
-  *"0 repos, 0 worktrees"*) echo "ok: tidy run discovery stayed inside the fixture HOME" ;;
-  *) fail "tidy run discovery was not isolated to the fixture HOME (got: $OUT)" ;;
-esac
-# Success control: same fixture, real mv -- archived, exit 0.
-run --no-system --no-sudo --no-git-maintenance
-[ "$STATUS" -eq 0 ] || fail "tidy success control exited $STATUS (want 0, stderr: $ERR)"
-[ ! -e "$tidy_base/loose1.txt" ] && find "$tidy_base/_loose" -name loose1.txt | grep -q . && echo "ok: success control archived the entry" || fail "success control did not archive the entry"
-export HOME="$orig_home"
+# --tmpdir empties every per-user temp dir, where no other guard can see.
+# While an OpenCode session works in a real (non-symlink) directory under
+# it, the sweep must refuse: non-zero exit, the refusal named, and nothing
+# deleted. (The success control above, with no session, still sweeps.)
+vf3="$TMP_ROOT/varfolders-session"
+mkdir -p "$vf3/aa/bb/T/opencode/work" "$vf3/zz"
+touch "$vf3/aa/bb/T/opencode/work/file"
+tmpdir_home="$TMP_ROOT/tmpdir-home"
+mkdir -p "$tmpdir_home/.local/share/opencode"
+sqlite3 "$tmpdir_home/.local/share/opencode/opencode.db" \
+  "create table session_v2(directory text, time_archived integer);
+   insert into session_v2 values ('$vf3/aa/bb/T/opencode/work', null);" || fail "--tmpdir guard fixture: sqlite3 failed"
+orig_home_vf3="$HOME"
+export HOME="$tmpdir_home" VAR_FOLDERS_ROOT="$vf3"
+run --only-tmpdir --no-sudo
+export HOME="$orig_home_vf3"
 unset VAR_FOLDERS_ROOT
+[ "$STATUS" -ne 0 ] || fail "--tmpdir with a session under the root exited 0 (want non-zero)"
+case "$ERR" in
+  *"sweep refused: an OpenCode session works in"*) echo "ok: --tmpdir refuses while a session works under the root" ;;
+  *) fail "--tmpdir did not name the session refusal (got: $ERR)" ;;
+esac
+[ -f "$vf3/aa/bb/T/opencode/work/file" ] && echo "ok: the refused --tmpdir sweep deleted nothing" || fail "the refused --tmpdir sweep deleted the session's files"
+# The dry run must tell the same story as the real run.
+export HOME="$tmpdir_home" VAR_FOLDERS_ROOT="$vf3"
+run --only-tmpdir --no-sudo --dry-run
+export HOME="$orig_home_vf3"
+unset VAR_FOLDERS_ROOT
+[ "$STATUS" -ne 0 ] || fail "--tmpdir --dry-run with a session under the root exited 0 (want non-zero, like the real run)"
+case "$ERR" in
+  *"sweep would be refused: an OpenCode session works in"*) echo "ok: --tmpdir --dry-run reports the refusal the real run makes" ;;
+  *) fail "--tmpdir --dry-run did not report the refusal (got: $ERR / $OUT)" ;;
+esac
+# No session, but a real (non-symlink) T/opencode holding a git worktree.
+vf4="$TMP_ROOT/varfolders-worktree"
+mkdir -p "$vf4/aa/bb/T/opencode/wt/.git" "$vf4/zz"
+tmpdir_home2="$TMP_ROOT/tmpdir-home2"
+mkdir -p "$tmpdir_home2"
+export HOME="$tmpdir_home2" VAR_FOLDERS_ROOT="$vf4"
+run --only-tmpdir --no-sudo
+export HOME="$orig_home_vf3"
+unset VAR_FOLDERS_ROOT
+[ "$STATUS" -ne 0 ] && [ -d "$vf4/aa/bb/T/opencode/wt/.git" ] && echo "ok: --tmpdir refuses while a real T/opencode holds a worktree" \
+  || fail "--tmpdir swept a real T/opencode holding a worktree (status $STATUS, stderr: $ERR)"
+
+# ─── Live-work guard: the repository half never deletes live work ────
+# This Mac runs 20-30 agent sessions at once, each in a worktree under
+# ~/.local/share/opencode/worktree. Before the guard (2026-12-08 review) a
+# real run deleted the .venv of a session's worktree, `rm -rf`'d whole
+# worktrees that a session used or that were locked, removed a plain
+# directory holding worktrees on mtime alone, deleted a worktree whose only
+# commit was never pushed (no upstream), and moved a loose file written a
+# second earlier out of tmp/opencode. Drive a REAL (non-dry) repository-half
+# run against a fixture HOME holding one tree per case, plus controls that
+# must still go, so the guard cannot pass by deleting nothing.
+# Oracle: the filesystem after the run.
+#   kept:    wt-session (+ its .venv; a session's directory, per opencode.db),
+#            wt-locked (+ .venv; `git worktree lock`), wt-named (+ .venv;
+#            named in lead/ notes), wt-unpushed (commit no remote has),
+#            container/ (plain dir holding a worktree), tmp/opencode/
+#            loose-fresh.txt (written now), tmp/opencode/dir-named (named)
+#            wt-sessinside (+ .venv; a session directory INSIDE it),
+#            sessabove/inner/.venv (a session directory ABOVE the tree),
+#            tmp/opencode/viasymlink (a session recorded through the
+#            var-folders T/opencode symlink), git/named-proj/sub/nested/.venv
+#            (a repo nested in a tree the notes name), wt-named/sub/nest/.venv
+#            and wt-locked/sub/nest/.venv (repos nested in a flat named or
+#            locked worktree), tmp/opencode/program
+#            (a notes folder, though no note says "program"), wt-held
+#            (+ .venv; lsof reports a holder)
+#   removed: wt-free (clean, pushed, idle, unprotected -- although a session
+#            row names the worktree ROOT, a broad root that protects
+#            nothing), wt-unpushed/.venv, tmp/opencode/loose-old.txt, and
+#            <project id>/inner3/.venv (the notes name the OpenChamber
+#            project-ID dir, which must not protect every worktree in it)
+#   and the notes check settled every name in its one batched search.
+# Mutation check (run when written): against the pre-guard clean.sh the
+# kept cases above are deleted or moved and this section fails.
+# The fixture HOME's basename must be the real user: clean.sh derives
+# CALLER_USER from it, and omits --user when HOME already equals
+# CALLER_USER_HOME, so discovery scans ONLY this fixture HOME (Codex P1 on
+# PR #1342); the "1 repos, 6 worktrees" assertion pins that isolation.
+LW_ROOT="$TMP_ROOT/live-work"
+LW_HOME="$LW_ROOT/$(id -un)"
+LW_OC="$LW_HOME/.local/share/opencode"
+LW_WT="$LW_OC/worktree"
+LW_REMOTE="$LW_ROOT/remote.git"
+mkdir -p "$LW_WT" "$LW_OC/tmp/opencode" "$LW_OC/lead" "$LW_HOME/git" "$LW_ROOT/vf" "$LW_ROOT/bin"
+# Nothing holds anything open, except a file under wt-held. clean.sh takes
+# one `lsof -nP -Fn` snapshot (p<pid> / n<path> lines, physical paths).
+printf '#!%s\nprintf "p4242\\nn%s/wt-held/.venv/lib/mod.py\\n"\nexit 0\n' "$(command -v bash)" "$(cd -P "$LW_WT" && pwd -P)" > "$LW_ROOT/bin/lsof"
+chmod +x "$LW_ROOT/bin/lsof"
+lw_git() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid \
+  HOME="$LW_HOME" git -c init.defaultBranch=main "$@"; }
+lw_git init -q --bare "$LW_REMOTE" || fail "live-work fixture: bare init failed"
+lw_git init -q "$LW_HOME/git/main" || fail "live-work fixture: init failed"
+printf '.venv/\nsub/\n' > "$LW_HOME/git/main/.gitignore"
+echo src > "$LW_HOME/git/main/src.txt"
+lw_git -C "$LW_HOME/git/main" add .gitignore src.txt
+lw_git -C "$LW_HOME/git/main" commit -qm init || fail "live-work fixture: commit failed"
+lw_git -C "$LW_HOME/git/main" remote add origin "$LW_REMOTE"
+lw_git -C "$LW_HOME/git/main" push -q origin HEAD:main 2>/dev/null || fail "live-work fixture: push failed"
+for b in wt-session wt-free wt-locked wt-named inner wt-sessinside inner2 wt-held inner3; do
+  lw_git -C "$LW_HOME/git/main" branch -q "$b"
+  lw_git -C "$LW_HOME/git/main" push -q origin "$b" 2>/dev/null || fail "live-work fixture: push $b failed"
+done
+for b in wt-session wt-free wt-locked wt-named wt-sessinside wt-held; do
+  lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/$b" "$b" 2>/dev/null || fail "live-work fixture: worktree $b failed"
+done
+mkdir -p "$LW_WT/sessabove" "$LW_WT/0123456789abcdef0123456789abcdef01234567"
+lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/sessabove/inner" inner2 2>/dev/null || fail "live-work fixture: worktree sessabove/inner failed"
+lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/0123456789abcdef0123456789abcdef01234567/inner3" inner3 2>/dev/null || fail "live-work fixture: worktree 0123456789abcdef0123456789abcdef01234567/inner3 failed"
+# A repo the notes name, holding a nested repo of its own.
+for r in named-proj named-proj/sub/nested; do
+  mkdir -p "$LW_HOME/git/$r"
+  lw_git init -q "$LW_HOME/git/$r" || fail "live-work fixture: init $r failed"
+  printf '.venv/\nsub/\n' > "$LW_HOME/git/$r/.gitignore"
+  lw_git -C "$LW_HOME/git/$r" add .gitignore
+  lw_git -C "$LW_HOME/git/$r" commit -qm init || fail "live-work fixture: commit $r failed"
+  mkdir -p "$LW_HOME/git/$r/.venv/lib"; echo x > "$LW_HOME/git/$r/.venv/lib/mod.py"
+done
+# Repos nested in a flat named worktree and in a flat locked one: the
+# worktree's own name and lock must protect them too.
+for r in wt-named/sub/nest wt-locked/sub/nest; do
+  mkdir -p "$LW_WT/$r"
+  lw_git init -q "$LW_WT/$r" || fail "live-work fixture: init $r failed"
+  printf '.venv/\n' > "$LW_WT/$r/.gitignore"
+  lw_git -C "$LW_WT/$r" add .gitignore
+  lw_git -C "$LW_WT/$r" commit -qm init || fail "live-work fixture: commit $r failed"
+  mkdir -p "$LW_WT/$r/.venv/lib"; echo x > "$LW_WT/$r/.venv/lib/mod.py"
+done
+# The var-folders T/opencode symlink a session was recorded through.
+mkdir -p "$LW_ROOT/vf/aa/bb/T" "$LW_OC/tmp/opencode/viasymlink" "$LW_OC/tmp/opencode/program"
+ln -s "$LW_OC/tmp/opencode" "$LW_ROOT/vf/aa/bb/T/opencode"
+echo work > "$LW_OC/tmp/opencode/viasymlink/notes.txt"
+echo "status: nothing here names its own folder" > "$LW_OC/tmp/opencode/program/status.md"
+mkdir -p "$LW_WT/container"
+lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/container/inner" inner 2>/dev/null || fail "live-work fixture: worktree inner failed"
+lw_git -C "$LW_HOME/git/main" branch -q wt-unpushed
+lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/wt-unpushed" wt-unpushed 2>/dev/null || fail "live-work fixture: worktree wt-unpushed failed"
+lw_git -C "$LW_WT/wt-unpushed" commit -q --allow-empty -m local-only || fail "live-work fixture: local commit failed"
+lw_git -C "$LW_HOME/git/main" worktree lock "$LW_WT/wt-locked" || fail "live-work fixture: lock failed"
+for d in wt-session wt-free wt-locked wt-named wt-unpushed container/inner wt-sessinside sessabove/inner wt-held 0123456789abcdef0123456789abcdef01234567/inner3; do
+  mkdir -p "$LW_WT/$d/.venv/lib"; echo x > "$LW_WT/$d/.venv/lib/mod.py"
+done
+echo old > "$LW_OC/tmp/opencode/loose-old.txt"
+mkdir -p "$LW_OC/tmp/opencode/dir-named"; echo a > "$LW_OC/tmp/opencode/dir-named/a.txt"
+echo "worktree wt-named, tmp/opencode/dir-named, git/named-proj and project 0123456789abcdef0123456789abcdef01234567 are cited here" > "$LW_OC/lead/notes.md"
+# Everything dated 2020, except the fresh file and the notes written below.
+find "$LW_HOME" -mindepth 1 -exec touch -h -t 202001010000 {} + 2>/dev/null
+echo fresh > "$LW_OC/tmp/opencode/loose-fresh.txt"
+touch "$LW_OC/lead/notes.md"
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 "$LW_OC/opencode.db" "create table session(directory text, time_archived integer);
+    create table session_v2(directory text, time_archived integer);
+    insert into session_v2 values ('$LW_WT/wt-session', 1);
+    insert into session_v2 values ('$LW_WT', 1);
+    insert into session_v2 values ('$LW_WT/wt-sessinside/sub/dir', 1);
+    insert into session values ('$LW_WT/sessabove', 1);
+    insert into session values ('$LW_ROOT/vf/aa/bb/T/opencode/viasymlink', null);
+    insert into session values ('relative/dir', null);" || fail "live-work fixture: sqlite3 failed"
+  orig_home_lw="$HOME"
+  export HOME="$LW_HOME" VAR_FOLDERS_ROOT="$LW_ROOT/vf"
+  OLD_PATH="$PATH"
+  PATH="$LW_ROOT/bin:$PATH"
+  run --no-system --no-sudo --no-git-maintenance
+  PATH="$OLD_PATH"
+  export HOME="$orig_home_lw"
+  unset VAR_FOLDERS_ROOT
+  [ "$STATUS" -eq 0 ] || fail "live-work run exited $STATUS (want 0, stderr: $ERR)"
+  case "$OUT" in
+    *"5 repos, 10 worktrees"*) echo "ok: live-work run discovery stayed inside the fixture HOME" ;;
+    *) fail "live-work run discovery was not the fixture's 5 repos and 10 worktrees (got: $OUT)" ;;
+  esac
+  for k in wt-session wt-locked wt-named wt-sessinside sessabove/inner wt-held; do
+    [ -d "$LW_WT/$k/.venv" ] && echo "ok: $k keeps its .venv" || fail "$k lost its .venv (live-work guard)"
+  done
+  for k in wt-session wt-locked wt-named wt-unpushed container wt-sessinside sessabove wt-held; do
+    [ -d "$LW_WT/$k" ] && echo "ok: worktree entry $k is kept" || fail "worktree entry $k was removed (live-work guard)"
+  done
+  [ -d "$LW_HOME/git/named-proj/sub/nested/.venv" ] && echo "ok: a repo nested in a named tree keeps its .venv" \
+    || fail "a repo nested in a tree the notes name lost its .venv"
+  for k in wt-named wt-locked; do
+    [ -d "$LW_WT/$k/sub/nest/.venv" ] && echo "ok: a repo nested in the flat worktree $k keeps its .venv" \
+      || fail "a repo nested in the flat worktree $k lost its .venv"
+  done
+  [ -d "$LW_OC/tmp/opencode/viasymlink" ] && echo "ok: a session recorded through the T/opencode symlink keeps its dir" \
+    || fail "a session recorded through the T/opencode symlink lost its dir"
+  [ -f "$LW_OC/tmp/opencode/program/status.md" ] && echo "ok: the program notes folder is kept" \
+    || fail "the program notes folder was removed"
+  [ -f "$LW_OC/tmp/opencode/loose-fresh.txt" ] && echo "ok: a fresh loose file in tmp/opencode stays where it is" \
+    || fail "a fresh loose file was moved or removed from tmp/opencode"
+  [ -d "$LW_OC/tmp/opencode/dir-named" ] && echo "ok: a tmp/opencode dir the notes name is kept" \
+    || fail "a tmp/opencode dir the notes name was removed"
+  # Controls: unprotected, idle work still goes, so the guard is not a no-op.
+  [ ! -e "$LW_WT/wt-free" ] && echo "ok: control: an idle, clean, pushed, unprotected worktree is removed" \
+    || fail "control: the unprotected idle worktree was not removed"
+  [ ! -e "$LW_WT/wt-unpushed/.venv" ] && echo "ok: control: an unprotected worktree's idle .venv is removed" \
+    || fail "control: the unprotected worktree's .venv was not removed"
+  [ ! -e "$LW_OC/tmp/opencode/loose-old.txt" ] && echo "ok: control: an idle, unprotected loose file is removed" \
+    || fail "control: the idle unprotected loose file was not removed"
+  [ ! -e "$LW_WT/0123456789abcdef0123456789abcdef01234567/inner3/.venv" ] && echo "ok: a named OpenChamber project dir does not protect every worktree in it" \
+    || fail "a named OpenChamber project-ID dir protected the idle .venv of a worktree inside it"
+  case "$OUT" in
+    *"keeping (an OpenCode session uses it"*"wt-session"*) echo "ok: the session keep names its reason" ;;
+    *) fail "the session keep did not name its reason (got: $OUT)" ;;
+  esac
+  case "$OUT" in
+    *"notes check: 0 names kept without a batched search"*) echo "ok: the batched notes search settled every name" ;;
+    *) fail "the batched notes search left names unsettled (got: $(printf '%s\n' "$OUT" | grep 'notes check'))" ;;
+  esac
+else
+  fail "live-work guard test needs sqlite3 (the guard reads session directories from opencode.db)"
+fi
+
+# ─── git never runs as root in the caller's repos, nor with fsmonitor on ──
+# Under sudo, clean.sh runs as root; git run as root in the user's repos
+# leaves root-owned files there (35 repos here hold root-owned
+# .git/fsmonitor--daemon.ipc sockets from 2026-11-11). And with the global
+# core.fsmonitor=true, each git status starts a resident daemon (260 on
+# 2026-12-08). So every git the repository half runs must go through
+# as_user, with core.fsmonitor=false. This runs the REAL script (dry run,
+# repository half) with an `id` stub that reports root, so as_user takes
+# its sudo path; a sudo stub marks the environment and runs the command;
+# a git wrapper logs any call without the mark or with fsmonitor not off.
+# Positive control: git must have run through as_user at all.
+AU_ROOT="$TMP_ROOT/as-user"
+AU_HOME="$AU_ROOT/$(id -un)"
+AU_BIN="$AU_ROOT/bin"
+AU_REAL_GIT="$(command -v git)"; AU_REAL_ID="$(command -v id)"
+export AU_REAL_GIT AU_REAL_ID AU_LOG="$AU_ROOT/violations" AU_COUNT="$AU_ROOT/count"
+mkdir -p "$AU_BIN" "$AU_HOME/git/proj" "$AU_HOME/.local/share/opencode/worktree" "$AU_ROOT/vf"
+: > "$AU_LOG"; : > "$AU_COUNT"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+[ "$*" = "-un" ] && { echo root; exit 0; }
+[ "$*" = "-u" ] && { echo 0; exit 0; }
+exec "$AU_REAL_ID" "$@"
+STUB
+} > "$AU_BIN/id"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+# Like real sudo, keep almost nothing of the caller's environment: what
+# the command needs must be passed on its command line (as_user's env).
+[ "${1:-}" = "-u" ] && shift 2
+exec env -i PATH="$PATH" CLEAN_AS_USER=1 AU_LOG="$AU_LOG" AU_COUNT="$AU_COUNT" \
+  AU_REAL_GIT="$AU_REAL_GIT" AU_REAL_ID="$AU_REAL_ID" "$@"
+STUB
+} > "$AU_BIN/sudo"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+fsm=0; i=0
+while [ "$i" -lt "${GIT_CONFIG_COUNT:-0}" ]; do
+  eval "k=\${GIT_CONFIG_KEY_$i:-}; v=\${GIT_CONFIG_VALUE_$i:-}"
+  [ "$k" = core.fsmonitor ] && [ "$v" = false ] && fsm=1
+  i=$((i + 1))
+done
+[ -n "${CLEAN_AS_USER:-}" ] || echo "not-as-user: $PWD git $*" >> "$AU_LOG"
+[ "$fsm" = 1 ] || echo "fsmonitor-not-off: $PWD git $*" >> "$AU_LOG"
+[ "${GIT_OPTIONAL_LOCKS:-}" = 0 ] || echo "optional-locks-not-off: $PWD git $*" >> "$AU_LOG"
+echo x >> "$AU_COUNT"
+exec "$AU_REAL_GIT" "$@"
+STUB
+} > "$AU_BIN/git"
+printf '#!/bin/sh\nexit 1\n' > "$AU_BIN/lsof"
+chmod +x "$AU_BIN/id" "$AU_BIN/sudo" "$AU_BIN/git" "$AU_BIN/lsof"
+"$AU_REAL_GIT" init -q "$AU_HOME/git/proj"
+printf '.venv/\n' > "$AU_HOME/git/proj/.gitignore"
+mkdir -p "$AU_HOME/git/proj/.venv"; echo x > "$AU_HOME/git/proj/.venv/m.py"
+sqlite3 "$AU_HOME/.local/share/opencode/opencode.db" "create table session(directory text);" \
+  || fail "as_user fixture: sqlite3 failed"
+AU_OUT="$(HOME="$AU_HOME" VAR_FOLDERS_ROOT="$AU_ROOT/vf" PATH="$AU_BIN:$PATH" \
+  bash "$SCRIPT" --no-system --no-sudo --no-git-maintenance --dry-run 2>&1)"
+case "$AU_OUT" in
+  *"1 repos, 0 worktrees"*) : ;;
+  *) fail "as_user fixture: discovery did not see the fixture repo (got: $AU_OUT)" ;;
+esac
+[ "$(wc -l < "$AU_COUNT")" -gt 0 ] && echo "ok: control: the repository half ran git ($(wc -l < "$AU_COUNT" | tr -d ' ') calls)" \
+  || fail "control: the repository half ran no git at all"
+if [ -s "$AU_LOG" ]; then
+  fail "git ran as root or with fsmonitor on: $(head -3 "$AU_LOG")"
+else
+  echo "ok: every git call went through as_user with core.fsmonitor=false and GIT_OPTIONAL_LOCKS=0"
+fi
+# The oseries guard runs in the system half; pin its git calls statically.
+if sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space:]]*#' \
+  | grep -E '(^|[^_[:alnum:]])git -C' | grep -qv 'as_user git'; then
+  fail "git_checkout_keep_reason runs git without as_user"
+else
+  echo "ok: git_checkout_keep_reason runs git only through as_user"
+fi
+# repair_git_ownership runs as root on purpose (it chowns) and must not run
+# git at all: it reads a worktree's .git pointer instead.
+if sed -n '/^repair_git_ownership() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space:]]*#' \
+  | grep -qE '(^|[^_[:alnum:]-])git (-C|-c|rev-parse|"\$)'; then
+  fail "repair_git_ownership runs git"
+else
+  echo "ok: repair_git_ownership runs no git"
+fi
+unset AU_REAL_GIT AU_REAL_ID AU_LOG AU_COUNT
+
+# ─── dir_has_open_handles: one lsof snapshot, matched safely ──────────
+# One `lsof -nP -Fn` snapshot replaced a per-candidate lsof walk. Pin that
+# it still finds holders the way the per-path lsof did, and fails closed.
+# The stub lsof prints the snapshot format (p<pid>, n<path>) for -nP -Fn,
+# and answers per-path queries (+D / --) only for the non-ASCII directory,
+# whose name lsof escapes in the snapshot (\xNN) under the C locale.
+DH_DIR="$TMP_ROOT/dh-snapshot"
+mkdir -p "$DH_DIR/bin" "$DH_DIR/bin-warn" "$DH_DIR/held/sub" "$DH_DIR/free" "$DH_DIR/real" "$DH_DIR/café"
+ln -s "$DH_DIR/real" "$DH_DIR/link"
+echo x > "$DH_DIR/real/lock"
+DH_PHYS="$(cd -P "$DH_DIR" && pwd -P)"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<STUB
+case "\$*" in
+  "-nP -Fn") printf 'p1\nn%s\np2\nn%s\nn%s\n' "$DH_PHYS/held/sub/f.py" "$DH_PHYS/real/lock" "$DH_PHYS/caf\\\\xc3\\\\xa9/x" ; exit 0 ;;
+  *café*) echo "python 7 u cwd DIR 1,5 0 0 $DH_DIR/café"; exit 0 ;;
+esac
+exit 1
+STUB
+} > "$DH_DIR/bin/lsof"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+echo "lsof: WARNING: can't stat() smbfs file system /Volumes/x" >&2
+exit 0
+STUB
+} > "$DH_DIR/bin-warn/lsof"
+chmod +x "$DH_DIR/bin/lsof" "$DH_DIR/bin-warn/lsof"
+sed -n '/^dir_has_open_handles() {/,/^}/p' "$SCRIPT" > "$DH_DIR/fn.sh"
+grep -q 'dir_has_open_handles' "$DH_DIR/fn.sh" || fail "could not extract dir_has_open_handles"
+dh() { # <PATH prefix dir> <path> -> prints the guard's status
+  ( PATH="$1:$PATH"; LSOF_SNAPSHOT="$DH_DIR/snap"; DRY_RUN=1; . "$DH_DIR/fn.sh"
+    dir_has_open_handles "$2"; echo $? )
+}
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/held")" = 0 ] && echo "ok: snapshot: a file open under a tree holds the tree" || fail "snapshot: missed a file open under the tree"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/free")" = 1 ] && echo "ok: snapshot: a tree nothing holds is free" || fail "snapshot: a free tree was not reported free"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/link")" = 0 ] && echo "ok: snapshot: a tree given through a symlink is matched resolved" || fail "snapshot: missed a holder through a symlinked tree"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/link/lock")" = 0 ] && echo "ok: snapshot: a file under a symlinked parent is matched resolved" || fail "snapshot: missed a held file under a symlinked parent"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/café")" = 0 ] && echo "ok: snapshot: a non-ASCII tree is asked about directly" || fail "snapshot: missed the holder of a non-ASCII tree"
+ln -s "$DH_DIR/café" "$DH_DIR/asciilink"
+[ "$(dh "$DH_DIR/bin" "$DH_DIR/asciilink")" = 0 ] && echo "ok: snapshot: an ASCII symlink to a non-ASCII tree is asked about directly" || fail "snapshot: missed the holder of a non-ASCII tree behind an ASCII symlink"
+rm -f "$DH_DIR/snap"
+[ "$(dh "$DH_DIR/bin-warn" "$DH_DIR/free")" = 2 ] && echo "ok: snapshot: lsof diagnostics on stderr read as unknown (keep)" || fail "snapshot: an lsof diagnostic was read as a complete snapshot"
+rm -rf "$DH_DIR"
+
+# ─── oc_named_in_notes keeps a name the batch did not settle ───────────
+# A name the batched search never saw must count as named (keep) and be
+# logged, never scanned on its own; a settled name is judged by the batch.
+NN_DIR="$TMP_ROOT/named-notes"
+mkdir -p "$NN_DIR/notes"
+echo "cites alpha-tree only" > "$NN_DIR/notes/n.md"
+printf 'alpha-tree\nbeta-tree\n' > "$NN_DIR/names"
+for _f in have oc_notes_search oc_prepare_named oc_named_in_notes; do
+  sed -n "/^$_f() {/,/^}/p" "$SCRIPT"
+done > "$NN_DIR/fn.sh"
+NN_OUT="$(
+  OC_NOTES_ROOTS=("$NN_DIR/notes"); OC_NAMED_ASKED=""; OC_NAMED_HITS=""; OC_ONE_BY_ONE_LOG="$NN_DIR/unsettled"
+  : > "$OC_ONE_BY_ONE_LOG"
+  . "$NN_DIR/fn.sh"
+  oc_prepare_named "$NN_DIR/names"
+  for n in alpha-tree beta-tree gamma-tree; do oc_named_in_notes "$n" && echo "$n=named" || echo "$n=free"; done
+  echo "unsettled=$(cat "$OC_ONE_BY_ONE_LOG")"
+  rm -f "$OC_NAMED_ASKED" "$OC_NAMED_HITS"
+)"
+case "$NN_OUT" in
+  *"alpha-tree=named"*"beta-tree=free"*"gamma-tree=named"*"unsettled=gamma-tree"*)
+    echo "ok: batched names are judged by the batch; an unsettled name is kept and logged" ;;
+  *) fail "oc_named_in_notes did not keep/log an unsettled name or misjudged a settled one (got: $NN_OUT)" ;;
+esac
+rm -rf "$NN_DIR"
+
+# ─── Live-work guard: a home reached through a symlink ─────────────────
+# oc_path_protected resolves the candidate (pwd -P) before walking up it,
+# so it must compare against the resolved home too: with the home given
+# through a symlink (a root run's ~user, a fixture under /tmp), the walk
+# otherwise never knew it was inside the home, skipped every notes check,
+# and climbed past the broad roots. Drive the real extracted function with
+# the other rules stubbed: a tree nested in a tree the notes name ("proj")
+# is protected; its unnamed twin ("other") is not.
+HL_DIR="$TMP_ROOT/home-symlink"
+mkdir -p "$HL_DIR/h/proj/nested" "$HL_DIR/h/other/nested"
+ln -s "$HL_DIR/h" "$HL_DIR/hlink"
+{ sed -n '/^oc_resolve_dir() {/,/^}/p' "$SCRIPT"
+  sed -n '/^oc_path_protected() {/,/^}/p' "$SCRIPT"; } > "$HL_DIR/fn.sh"
+grep -q 'oc_path_protected' "$HL_DIR/fn.sh" || fail "could not extract oc_path_protected"
+HL_OUT="$(
+  # shellcheck disable=SC2034 # read by the sourced oc_path_protected
+  CALLER_USER_HOME="$HL_DIR/hlink"; OC_SHARE_DIR="$HL_DIR/hlink/.local/share/opencode"; OC_HOME_PHYS=""
+  oc_protected_reason() { return 1; }
+  oc_worktree_locked() { return 1; }
+  oc_named_in_notes() { [ "$1" = proj ]; }
+  . "$HL_DIR/fn.sh"
+  oc_path_protected "$HL_DIR/h/proj/nested" nolsof && echo "named-case=protected" || echo "named-case=free"
+  oc_path_protected "$HL_DIR/h/other/nested" nolsof && echo "control=protected" || echo "control=free"
+)"
+case "$HL_OUT" in
+  *"named-case=protected"*) echo "ok: a tree nested in a named tree stays protected when the home is a symlink" ;;
+  *) fail "with the home given through a symlink, a tree nested in a named tree was not protected (got: $HL_OUT)" ;;
+esac
+case "$HL_OUT" in
+  *"control=free"*) echo "ok: control: its unnamed twin is not protected" ;;
+  *) fail "control: an unnamed tree was protected (got: $HL_OUT)" ;;
+esac
+rm -rf "$HL_DIR"
 
 # ─── opencode scratch roots follow VAR_FOLDERS_ROOT (#1346) ──
-# Positive pin: a fixture var-folders root holding a loose file must be
-# tidied, and a git repo under it must be discovered -- proving both
+# Positive pin: a fixture var-folders root holding an idle loose file must
+# be swept, and a git repo under it must be discovered -- proving both
 # enumeration sites follow the override instead of the hardcoded
 # /private/var/folders. Negative pin: with the override pointing at an
 # empty dir, the same fixture content is invisible -- proving a test run
@@ -564,7 +926,7 @@ unset VAR_FOLDERS_ROOT
 vf_iso="$TMP_ROOT/varfolders-isolated"
 vf_oc="$vf_iso/aa/bb/T/opencode"
 mkdir -p "$vf_oc"
-touch "$vf_oc/loose-iso.txt"
+touch -t 202001010000 "$vf_oc/loose-iso.txt"
 mkdir -p "$vf_oc/iso-repo"
 git -C "$vf_oc/iso-repo" init -q 2>/dev/null || fail "could not init fixture scratch repo"
 export VAR_FOLDERS_ROOT="$vf_iso"
@@ -585,16 +947,23 @@ case "$disc_out" in
   *"$vf_oc/iso-repo"*) fail "discovery leaked the fixture scratch repo with the override pointed elsewhere" ;;
   *) echo "ok: discovery pointed elsewhere never enumerates the fixture scratch root" ;;
 esac
-# Tidy the fixture var root for real: the loose file must be filed away.
+# Sweep the fixture var root for real: an idle loose file in its
+# T/opencode must be removed (the guarded scratch sweep follows the
+# override too). A stub lsof answers "nothing holds it" the way the real
+# one does for a file (exit 1, empty stderr).
 export VAR_FOLDERS_ROOT="$vf_iso"
-tidy_iso_home="$TMP_ROOT/$(id -un)-iso"
-tidy_iso_base="$tidy_iso_home/.local/share/opencode/tmp/opencode"
-mkdir -p "$tidy_iso_base"
+iso_sweep_home="$TMP_ROOT/$(id -un)-iso"
+mkdir -p "$iso_sweep_home/.local/share/opencode/tmp/opencode" "$TMP_ROOT/iso-bin"
+printf '#!%s\nexit 1\n' "$(command -v bash)" > "$TMP_ROOT/iso-bin/lsof"
+chmod +x "$TMP_ROOT/iso-bin/lsof"
 orig_home2="$HOME"
-export HOME="$tidy_iso_home"
+export HOME="$iso_sweep_home"
+OLD_PATH="$PATH"
+PATH="$TMP_ROOT/iso-bin:$PATH"
 run --no-system --no-sudo --no-git-maintenance
-[ "$STATUS" -eq 0 ] || fail "tidy against fixture var root exited $STATUS (want 0, stderr: $ERR)"
-[ ! -e "$vf_oc/loose-iso.txt" ] && find "$vf_oc/_loose" -name loose-iso.txt | grep -q . && echo "ok: tidy filed away the fixture scratch loose file" || fail "tidy did not file away the fixture scratch loose file"
+PATH="$OLD_PATH"
+[ "$STATUS" -eq 0 ] || fail "sweep against fixture var root exited $STATUS (want 0, stderr: $ERR)"
+[ ! -e "$vf_oc/loose-iso.txt" ] && echo "ok: the guarded sweep removed the fixture var root's idle loose file" || fail "the guarded sweep did not reach the fixture var root's idle loose file"
 export HOME="$orig_home2"
 unset VAR_FOLDERS_ROOT
 
@@ -995,6 +1364,7 @@ del() { printf '%s\n' "$1" >> "$SS_DIR/deleted"; }
 warn() { printf '%s\n' "$*" >&2; }
 info() { :; }
 short_scratch_is_kept() { return 1; }
+oc_protected_reason() { return 1; }   # the live-work guard has its own section
 # shellcheck disable=SC1091
 . "$SS_DIR/sweep.sh"
 SS_OLD_PATH="$PATH"
@@ -1067,6 +1437,7 @@ CACHE_STALE_DAYS=3
 del() { for _a in "$@"; do printf '%s\n' "$_a" >> "$GC_DIR/deleted"; done; }
 warn() { printf '%s\n' "$*" >&2; }
 info() { :; }
+oc_path_protected() { return 1; }   # the live-work guard has its own section
 # shellcheck disable=SC1091
 . "$GC_DIR/sweep.sh"
 GC_OLD_PATH="$PATH"
@@ -1262,7 +1633,7 @@ rm -rf "$IP_DIR"
 # fixtures. A corrupt index must read as not clean / not idle at all
 # three callers, with a warning naming the path; a git shim that
 # fails outright must do the same; a git shim that fails only
-# `git log` must trip the unpushed probe in opencode_entry_is_idle.
+# `git rev-list` must trip the unpushed probe in opencode_entry_is_idle.
 # Happy-path controls through real git in the same run: a clean repo
 # still reads clean/idle, a dirty repo reads not clean, an unpushed
 # commit still blocks, and a clean worktree group still reads idle.
@@ -1297,7 +1668,7 @@ export REAL_GIT
 cat > "$GT_DIR/bin-logfail/git" <<'STUB'
 #!/bin/sh
 for a in "$@"; do
-  if [ "$a" = "log" ]; then echo "git: log fixture failure" >&2; exit 128; fi
+  if [ "$a" = "rev-list" ]; then echo "git: rev-list fixture failure" >&2; exit 128; fi
 done
 exec "$REAL_GIT" "$@"
 STUB
@@ -1316,6 +1687,7 @@ IDLE_PROBE_FAILURES=0
 FRESH_PROBE_RESULT=""
 warn() { printf '%s\n' "$*" >> "$GT_DIR/warnings"; }
 as_user() { "$@"; }
+unit_protection() { UNIT_PROT="${GT_PROTECT:-}"; }   # the live-work guard has its own section
 # shellcheck disable=SC1091
 . "$GT_DIR/fns.sh"
 : > "$GT_DIR/warnings"
@@ -1339,6 +1711,12 @@ gt_rc=0; repo_tree_group_is_idle "$GT_DIR/repo-corrupt" 2>/dev/null || gt_rc=$?
 [ "$gt_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a corrupt-index repo as idle (rc=$gt_rc)"
 gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" || gt_rc=$?
 [ "$gt_rc" -eq 0 ] || fail "repo_tree_group_is_idle read a clean group as active (rc=$gt_rc)"
+# The same clean group, but the live-work guard protects it (a session uses
+# it): never `gc --prune=now`, so not idle.
+GT_PROTECT="an OpenCode session uses it"
+gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" || gt_rc=$?
+unset GT_PROTECT
+[ "$gt_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a group the live-work guard protects as idle (rc=$gt_rc)"
 printf 'new\n' > "$GT_DIR/group-wt/new.txt"
 gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" || gt_rc=$?
 [ "$gt_rc" -eq 1 ] || fail "repo_tree_group_is_idle read a dirty-worktree group as idle (rc=$gt_rc)"
@@ -1352,6 +1730,11 @@ GIT_AUTHOR_NAME=clean-test GIT_AUTHOR_EMAIL=clean@test GIT_COMMITTER_NAME=clean-
 gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-up" 7 || gt_rc=$?
 [ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read an unpushed entry as idle (rc=$gt_rc)"
 git -C "$GT_DIR/repo-up" push -q
+# A commit on a branch with no upstream (no remote at all): the old
+# `@{u}..HEAD` probe skipped the check when there was no upstream and read
+# this as idle, so the sweep deleted the only copy of the commit.
+gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-clean" 7 || gt_rc=$?
+[ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read a commit no remote has (no upstream) as idle (rc=$gt_rc)"
 GT_OLD_PATH="$PATH"
 PATH="$GT_DIR/bin-fail:$PATH"
 export PATH
@@ -1364,12 +1747,12 @@ gt_rc=0; repo_tree_group_is_idle "$GT_DIR/group-main" 2>/dev/null || gt_rc=$?
 PATH="$GT_DIR/bin-logfail:$PATH"
 export PATH
 gt_rc=0; opencode_entry_is_idle "$GT_DIR/repo-up" 7 2> "$GT_DIR/logfail.err" || gt_rc=$?
-[ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read an entry as idle when git log fails (rc=$gt_rc)"
-grep -q 'git log' "$GT_DIR/logfail.err" \
-  || fail "failing git log did not warn"
+[ "$gt_rc" -eq 1 ] || fail "opencode_entry_is_idle read an entry as idle when git rev-list fails (rc=$gt_rc)"
+grep -q 'git rev-list' "$GT_DIR/logfail.err" \
+  || fail "failing git rev-list did not warn"
 PATH="$GT_OLD_PATH"
 export PATH
-echo "ok: git idleness gates fail closed -- corrupt index and failing git read as active at all three callers, failing git log trips the unpushed probe; clean/dirty/unpushed/group happy paths unchanged"
+echo "ok: git idleness gates fail closed -- corrupt index and failing git read as active at all three callers, failing git rev-list trips the unpushed probe; clean/dirty/unpushed/group happy paths unchanged"
 rm -rf "$GT_DIR"
 
 # ─── #2286: failed staleness find probes keep at the four remaining sites ───
@@ -1441,6 +1824,11 @@ _repo_pg_removed=0
 warn() { printf '%s\n' "$*" >> "$SP_DIR/warnings"; }
 info() { :; }
 dir_has_open_handles() { return 1; }
+# shellcheck disable=SC2034 # UNIT_PROT / ARTIFACT_OWNER are read by the sourced sweeps
+unit_protection() { UNIT_PROT=""; }   # the live-work guard has its own section
+oc_path_protected() { return 1; }
+# shellcheck disable=SC2034
+artifact_owner() { ARTIFACT_OWNER=""; }
 del() { printf '%s\n' "$1" >> "$SP_DIR/deleted"; }
 del_and_stub() { printf '%s\n' "$1" >> "$SP_DIR/stubbed"; }
 mark_dir() { printf '%s\n' "$1" >> "$SP_DIR/marked"; }
@@ -1524,123 +1912,18 @@ find "$CACHE_ROOT" -exec touch -t 202501010000 {} +
 # Direct capture, not the run helper: this section runs under set -e
 # (toggled by an earlier section), and a full walk's exit code carries
 # environment noise (user/sudo probes) that is not what is pinned here.
-CACHE_OUT="$(TMPDIR="$TMP_ROOT" bash "$SCRIPT" --no-system --dry-run --path "$CACHE_ROOT" 2>/dev/null || true)"
+# An idle tree's artifact is still kept while a process holds it (or lsof
+# cannot answer), so give the run an lsof that reports no holder, the way
+# the real one does: the nix sandbox has no lsof at all.
+mkdir -p "$TMP_ROOT/cache-bin"
+printf '#!/bin/sh\nexit 1\n' > "$TMP_ROOT/cache-bin/lsof"
+chmod +x "$TMP_ROOT/cache-bin/lsof"
+CACHE_OUT="$(PATH="$TMP_ROOT/cache-bin:$PATH" TMPDIR="$TMP_ROOT" bash "$SCRIPT" --no-system --dry-run --path "$CACHE_ROOT" 2>/dev/null || true)"
 case "$CACHE_OUT" in
   *"would delete: $CACHE_ROOT/idle-repo/.venv"*) echo "ok: idle-repo .venv judged through the path-keyed cache" ;;
   *) fail "idle-repo .venv not offered for deletion in dry-run" ;;
 esac
 unset CACHE_OUT CACHE_ROOT
-# --- tidy: failed nested-worktree discovery skips purge/archive (#1863) ---
-# tidy_classify_and_place protects nested worktrees before purging or
-# archiving a scratch directory. Its .git inventory used to run through
-# process substitution, so a failed find looked exactly like an empty
-# inventory and the purge proceeded. Drive the REAL function extracted
-# from clean.sh with stubbed helpers and a stubbed find: on discovery
-# failure no destructive helper may run; successful scans keep their
-# existing behavior (empty inventory -> normal leaf; kept worktree ->
-# leave the whole directory alone).
-TC_DIR="$TMP_ROOT/tidy-classify"
-mkdir -p "$TC_DIR/subject/wt" "$TC_DIR/bucket"
-awk '/^tidy_classify_and_place\(\) \{/,/^\}/' "$SCRIPT" > "$TC_DIR/fn.sh"
-grep -q 'tidy_classify_and_place' "$TC_DIR/fn.sh" || fail "could not extract tidy_classify_and_place from clean.sh"
-
-tc_run() { # tc_run <mode: fail|empty|kept> <calls-file>
-  (
-    # shellcheck disable=SC2034 # consumed by the sourced tidy_classify_and_place
-    DRY_RUN=0; OPENCODE_WORKTREE_STALE_DAYS=30; CALLER_USER_HOME="$HOME"
-    TC_CALLS="$2"; : > "$TC_CALLS"
-    warn() { echo "warn: $*" >> "$TC_CALLS"; }
-    tidy_dir_has_recent_file() { return 1; }
-    opencode_entry_is_idle() { return 1; }
-    tidy_purge_postgres_dirs() { echo purge_pg >> "$TC_CALLS"; }
-    tidy_purge_large_entries() { echo purge_large >> "$TC_CALLS"; }
-    tidy_dir_to_bucket() { echo archive >> "$TC_CALLS"; }
-    del() { echo "del $*" >> "$TC_CALLS"; }
-    case "$1" in
-      fail)  find() { return 1; } ;;
-      empty) find() { return 0; } ;;
-      kept)  find() { printf '%s\n' "$TC_DIR/subject/wt/.git"; } ;;
-    esac
-    . "$TC_DIR/fn.sh"
-    tidy_classify_and_place "$TC_DIR/subject" "$TC_DIR/bucket"
-  )
-}
-
-tc_run fail "$TC_DIR/calls-fail"
-grep -q 'nested-worktree discovery failed' "$TC_DIR/calls-fail"   || fail "failed nested-worktree discovery did not warn (#1863)"
-if grep -Eq '^(purge_pg|purge_large|archive|del )' "$TC_DIR/calls-fail"; then
-  fail "failed nested-worktree discovery still ran destructive helpers: $(cat "$TC_DIR/calls-fail")"
-else
-  echo "ok: failed nested-worktree discovery skips purge/archive (#1863)"
-fi
-
-tc_run empty "$TC_DIR/calls-empty"
-grep -q '^purge_pg$' "$TC_DIR/calls-empty" && grep -q '^purge_large$' "$TC_DIR/calls-empty" && grep -q '^archive$' "$TC_DIR/calls-empty"   && echo "ok: successful empty inventory still purges/archives as a normal leaf"   || fail "successful empty inventory changed behavior: $(cat "$TC_DIR/calls-empty")"
-
-tc_run kept "$TC_DIR/calls-kept"
-if grep -Eq '^(purge_pg|purge_large|archive|del )' "$TC_DIR/calls-kept"; then
-  fail "kept nested worktree no longer protects its directory: $(cat "$TC_DIR/calls-kept")"
-else
-  echo "ok: kept nested worktree still protects its whole directory"
-fi
-# --- tidy: failed freshness scan skips purge/archive (#1857) ---
-# Exercise the real freshness helper and classifier. A failing find stub
-# must be distinguishable from a successful empty scan, even when the
-# fixture contains a fresh file. Successful controls pin both the fresh
-# protect path and the stale plain-leaf purge/archive path.
-TF_DIR="$TMP_ROOT/tidy-freshness"
-mkdir -p "$TF_DIR/bin" "$TF_DIR/subject/fail" "$TF_DIR/subject/recent" "$TF_DIR/subject/stale"
-touch "$TF_DIR/subject/fail/fresh.txt" "$TF_DIR/subject/recent/fresh.txt"
-touch -t 200001010000 "$TF_DIR/subject/stale/old.txt"
-{ sed -n '/^tidy_dir_has_recent_file() {/,/^}/p' "$SCRIPT"
-  sed -n '/^tidy_classify_and_place() {/,/^}/p' "$SCRIPT"; } > "$TF_DIR/fn.sh"
-[ -s "$TF_DIR/fn.sh" ] || fail "could not extract tidy freshness/classifier functions"
-cat > "$TF_DIR/bin/find" <<'STUB'
-#!/bin/sh
-for arg do
-  if [ "$arg" = "-mtime" ]; then
-    [ "$TF_MODE" != fail ] || exit 1
-    break
-  fi
-done
-exec "$TF_REAL_FIND" "$@"
-STUB
-chmod +x "$TF_DIR/bin/find"
-TF_REAL_FIND="$(command -v find)"
-export TF_REAL_FIND
-tf_run() { # tf_run <mode: fail|recent|stale>
-  (
-    DRY_RUN=0; OPENCODE_WORKTREE_STALE_DAYS=30; OPENCODE_TIDY_PROTECT_DAYS=1
-    CALLER_USER_HOME="$HOME"; TF_MODE="$1"; export TF_MODE; TF_CALLS="$TF_DIR/calls-$1"
-    : > "$TF_CALLS"
-    warn() { echo "warn: $*" >> "$TF_CALLS"; }
-    tidy_purge_postgres_dirs() { echo purge_pg >> "$TF_CALLS"; }
-    tidy_purge_large_entries() { echo purge_large >> "$TF_CALLS"; }
-    tidy_dir_to_bucket() { echo archive >> "$TF_CALLS"; }
-    del() { echo "del $*" >> "$TF_CALLS"; }
-    . "$TF_DIR/fn.sh"
-    PATH="$TF_DIR/bin:$PATH"
-    tidy_classify_and_place "$TF_DIR/subject/$1" "$TF_DIR/bucket"
-  )
-}
-tf_run fail
-grep -q 'freshness scan failed' "$TF_DIR/calls-fail" \
-  || fail "failed freshness scan did not warn (#1857)"
-if grep -Eq '^(purge_pg|purge_large|archive|del )' "$TF_DIR/calls-fail"; then
-  fail "failed freshness scan still purged/archived: $(cat "$TF_DIR/calls-fail")"
-else
-  echo "ok: failed freshness scan skips purge/archive (#1857)"
-fi
-tf_run recent
-if grep -Eq '^(purge_pg|purge_large|archive|del )' "$TF_DIR/calls-recent"; then
-  fail "successful recent-file scan no longer protects its directory: $(cat "$TF_DIR/calls-recent")"
-else
-  echo "ok: successful recent-file scan still protects its directory"
-fi
-tf_run stale
-grep -q '^purge_large$' "$TF_DIR/calls-stale" && grep -q '^archive$' "$TF_DIR/calls-stale" \
-  || fail "successful empty freshness scan no longer purges/archives: $(cat "$TF_DIR/calls-stale")"
-echo "ok: successful empty freshness scan preserves normal tidy behavior"
 # ─── #1861: artifact_is_prunable fails closed on a failed freshness scan ──
 # The freshness find's exit status used to be discarded, so a failed scan
 # read as "no fresh files" and the caller deleted the artifact. Extract
@@ -1678,9 +1961,11 @@ cat > "$AP_DIR/bin-ok/lsof" <<'STUB'
 #!/bin/sh
 exit 0
 STUB
-cat > "$AP_DIR/bin-open/lsof" <<'STUB'
+# The held stubs answer in the snapshot format clean.sh asks for
+# (`lsof -nP -Fn`: p<pid>, then n<path> per open file).
+cat > "$AP_DIR/bin-open/lsof" <<STUB
 #!/bin/sh
-echo "node 4242 user 9r DIR 1,5 0 0 /fixture"
+printf 'p4242\\nn%s\\n' "$AP_DIR/stale/node_modules/pkg.js"
 exit 0
 STUB
 cat > "$AP_DIR/bin-diag/lsof" <<'STUB'
@@ -1777,9 +2062,9 @@ cat > "$PG_DIR/bin-error/lsof" <<'STUB'
 #!/bin/sh
 exit 2
 STUB
-cat > "$PG_DIR/bin-held/lsof" <<'STUB'
+cat > "$PG_DIR/bin-held/lsof" <<STUB
 #!/bin/sh
-echo "postgres 4242 user 9r DIR 1,5 0 0 /fixture"
+printf 'p4242\\nn%s\\n' "$PG_DIR/base/pgdata/PG_VERSION"
 exit 0
 STUB
 cat > "$PG_DIR/bin-idle/lsof" <<'STUB'
@@ -1804,6 +2089,7 @@ pg_run() { # pg_run <PATH> -- runs the extracted sweep in a subshell
     warn() { printf '%s\n' "$*" >&2; }
     PATH="$1"
     del() { printf '%s\n' "$1" >> "$PG_DIR/deleted"; }
+    oc_path_protected() { return 1; }   # the live-work guard has its own section
     . "$PG_DIR/fn.sh"
     sweep_ad_hoc_postgres_dirs "$PG_DIR/base"
   )
@@ -1884,9 +2170,9 @@ cat > "$SG_DIR/bin-error/lsof" <<'STUB'
 #!/bin/sh
 exit 2
 STUB
-cat > "$SG_DIR/bin-held/lsof" <<'STUB'
+cat > "$SG_DIR/bin-held/lsof" <<STUB
 #!/bin/sh
-echo "opencode 4242 user 9r DIR 1,5 0 0 /fixture"
+printf 'p4242\\nn%s\\nn%s\\n' "$SG_DIR/base/opencode-stale-fixture" "$SG_DIR/base/uv-fixture.lock"
 exit 0
 STUB
 cat > "$SG_DIR/bin-idle/lsof" <<'STUB'
@@ -1907,6 +2193,7 @@ sg_run() { # sg_run <PATH> -- runs the extracted sweep in a subshell
     warn() { printf '%s\n' "$*" >&2; }
     info() { :; }
     short_scratch_is_kept() { return 1; }
+    oc_protected_reason() { return 1; }   # the live-work guard has its own section
     . "$SG_DIR/fn.sh"
     sweep_short_lived_scratch "$SG_DIR/base"
   )
@@ -1999,22 +2286,20 @@ echo "ok: del handles dangling/live symlinks and still skips missing paths silen
 rm -rf "$DEL_DIR"
 
 # ─── #1915: sweep [ -e ] pre-filters must not skip dangling symlinks ──
-# Six sweep loops gated entries on [ -e "$entry" ] before del() or the
-# tidy judges ever ran; -e is false for a dangling symlink, so stale
-# dangling links were silently skipped by every sweep even after #1904
-# fixed del() itself. Oracle: per-loop filesystem state / dry-run lines
-# for a dangling link judged by the REAL extracted functions, plus a
-# static pin that each of the six loop bodies carries the -L gate.
+# Sweep loops gated entries on [ -e "$entry" ] before del() or their
+# judges ever ran; -e is false for a dangling symlink, so stale dangling
+# links were silently skipped by every sweep even after #1904 fixed del()
+# itself. Oracle: per-loop filesystem state / dry-run lines for a dangling
+# link judged by the REAL extracted functions, plus a static pin that each
+# of the four loop bodies carries the -L gate. (Two more loops, in the
+# tmp/opencode tidy pass, went with that pass on 2026-12-08.)
 # Mutation check: dropping the [ -L ] half from any loop makes its
 # behavioral case fail (entry never reaches the judges) and the static
-# pin fail for that loop. tidy_purge_large_entries has no behavioral
-# case: a dangling link's du is 0, so its size gate judges it out on
-# size either way -- the static pin is its coverage.
+# pin fail for that loop.
 SW_DIR="$TMP_ROOT/sweep-dangling"
 mkdir -p "$SW_DIR"
 for fn in sweep_unknown_large_scratch sweep_short_lived_scratch \
-  clean_opencode_scratch_dir clean_opencode_root_scratch \
-  tidy_purge_large_entries tidy_opencode_loose_files; do
+  clean_opencode_scratch_dir clean_opencode_root_scratch; do
   awk "/^$fn\\(\\) \\{/,/^\\}/" "$SCRIPT" > "$SW_DIR/$fn.sh"
   grep -q "$fn" "$SW_DIR/$fn.sh" || fail "could not extract $fn from clean.sh (#1915)"
   if grep -q '\[ -L "\$entry" \]' "$SW_DIR/$fn.sh"; then
@@ -2045,6 +2330,7 @@ chmod +x "$SW_DIR/no-holder-bin/lsof"
   warn() { printf '%s\n' "$*" >&2; }
   info() { printf '%s\n' "$*"; }
   short_scratch_is_kept() { return 1; }
+  oc_protected_reason() { return 1; }   # the live-work guard has its own section
   PATH="$SW_DIR/no-holder-bin:$PATH"
   . "$SW_DIR/del.sh"
   . "$SW_DIR/dir_has_open_handles.sh"
@@ -2070,6 +2356,7 @@ chmod +x "$SW_DIR/no-holder-bin/lsof"
   warn() { printf '%s\n' "$*" >&2; }
   info() { printf '%s\n' "$*"; }
   opencode_entry_is_idle() { return 0; }
+  oc_protected_reason() { return 1; }   # the live-work guard has its own section
   . "$SW_DIR/del.sh"
   . "$SW_DIR/clean_opencode_scratch_dir.sh"
   . "$SW_DIR/clean_opencode_root_scratch.sh"
@@ -2121,30 +2408,6 @@ chmod +x "$SW_DIR/no-holder-bin/lsof"
 ) && echo "ok: sweep_unknown_large_scratch judges a dangling link instead of pre-filtering it" \
   || fail "sweep_unknown_large_scratch dangling-symlink case (#1915)"
 
-awk '/^tidy_file_to_bucket\(\) \{/,/^\}/' "$SCRIPT" > "$SW_DIR/tidy_file_to_bucket.sh"
-grep -q 'tidy_file_to_bucket' "$SW_DIR/tidy_file_to_bucket.sh" \
-  || fail "could not extract tidy_file_to_bucket from clean.sh (#1915)"
-# tidy_opencode_loose_files: a dangling link reaches the new symlink
-# branch and is filed away like a loose file (the link itself moves).
-(
-  # shellcheck disable=SC2034 # consumed by the sourced tidy functions
-  DRY_RUN=0; CALLER_USER_HOME="$HOME"; SPOTLIGHT_MARKER=".metadata_never_index"
-  # shellcheck disable=SC2034 # consumed by the sourced tidy_file_to_bucket
-  TIDY_MOVE_FAILURES=0
-  warn() { printf '%s\n' "$*" >&2; }
-  info() { printf '%s\n' "$*"; }
-  tidy_classify_and_place() { echo "SWEEP_FAIL tidy classified a dangling link as a dir" >&2; exit 1; }
-  . "$SW_DIR/tidy_file_to_bucket.sh" 2>/dev/null || true
-  . "$SW_DIR/tidy_opencode_loose_files.sh"
-  mkdir -p "$SW_DIR/loose" "$SW_DIR/bucket"
-  ln -s "$SW_DIR/no-such-target" "$SW_DIR/loose/dangling-note"
-  tidy_opencode_loose_files "$SW_DIR/loose" "$SW_DIR/bucket"
-  [ ! -L "$SW_DIR/loose/dangling-note" ] \
-    || { echo "SWEEP_FAIL dangling link left in place by tidy_opencode_loose_files" >&2; exit 1; }
-  [ -n "$(find "$SW_DIR/bucket" -type l -name dangling-note 2>/dev/null)" ] \
-    || { echo "SWEEP_FAIL dangling link not filed into the tidy bucket" >&2; exit 1; }
-) && echo "ok: tidy_opencode_loose_files files a dangling link away" \
-  || fail "tidy_opencode_loose_files dangling-symlink case (#1915)"
 rm -rf "$SW_DIR"
 
 
@@ -2330,10 +2593,26 @@ case "$MAS_ERR_EMPTY" in
   *) echo "ok: mas drift check reports no orphans from a successful empty listing" ;;
 esac
 
-# --- Colima recreation requires two complete Docker listings (#1831) --------
-# Run the real cleanup script in dry-run mode with a fake Colima profile and
-# Docker CLI. The daemon probe succeeds; each listing can independently fail,
-# so an empty wc result must never be mistaken for a verified zero.
+# --- Docker and Colima: never a container, a named volume or the VM --------
+# The docker step used to run `container prune` (which removes a stopped
+# project container, such as the local test Postgres between restarts),
+# then `docker volume rm` every dangling volume, named ones included, so a
+# stopped Postgres lost its data volume. With 0 containers and 0 volumes
+# left, the colima step then stopped, deleted and recreated the VM
+# (`default` too); #1831 only made sure both listings had been read. Run
+# the real script, --system --dry-run, with a fake Colima profile and a
+# Docker CLI whose daemon answers, whose containers/volumes listings take
+# each mode #1831 covered, and whose dangling list holds one named and one
+# anonymous volume. Oracle: the dry-run plan never names a container
+# prune, `--volumes`, the named volume, or any colima stop/delete/start --
+# in the empty/empty case, which recreated the VM before, included -- and
+# it does name the anonymous volume, so the volume step is still alive.
+# The same runs pin the rest of the system half's live-work rules:
+# ~/Library/Caches loses only named caches (zen; never ms-playwright or an
+# unnamed app's cache), ~/Library/Logs only old OneDrive LOG files (never
+# its keystore, never another app's log), and the short-lived scratch sweep
+# keeps a tool-named entry an OpenCode session works in (its unprotected
+# twin is still offered, so the sweep is alive).
 COLIMA_TEST="$TMP_ROOT/colima-listings"
 COLIMA_BIN="$COLIMA_TEST/bin"
 COLIMA_HOME="$COLIMA_TEST/home"
@@ -2341,8 +2620,34 @@ COLIMA_APP="$COLIMA_TEST/app"
 COLIMA_BASH="$(command -v bash)"
 REAL_DU="$(command -v du)"
 export REAL_DU
+ANON_VOL="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+export ANON_VOL
 mkdir -p "$COLIMA_BIN" "$COLIMA_HOME/.colima/default" \
   "$COLIMA_HOME/.colima/_lima/_disks/colima" "$COLIMA_APP/lib"
+for _d in Library/Caches/zen Library/Caches/ms-playwright Library/Caches/someapp \
+  Library/Logs/OneDrive Library/Logs/OtherApp \
+  .local/share/opencode/tmp/opencode-sess .local/share/opencode/tmp/opencode-free; do
+  mkdir -p "$COLIMA_HOME/$_d"
+done
+echo c > "$COLIMA_HOME/Library/Caches/zen/c"
+echo c > "$COLIMA_HOME/Library/Caches/ms-playwright/c"
+echo c > "$COLIMA_HOME/Library/Caches/someapp/c"
+echo l > "$COLIMA_HOME/Library/Logs/OneDrive/old.odl"
+echo k > "$COLIMA_HOME/Library/Logs/OneDrive/general.keystore"
+echo l > "$COLIMA_HOME/Library/Logs/OtherApp/old.log"
+# A stale postgres cluster in a var-folders T dir, and notes that exist: the
+# guard's walk up the tree must not judge "T" (or any name under 3
+# characters, or anything outside HOME) as named and keep it forever.
+mkdir -p "$COLIMA_TEST/vf/aa/bb/T/pgscratch" "$COLIMA_HOME/.local/share/opencode/lead"
+echo 16 > "$COLIMA_TEST/vf/aa/bb/T/pgscratch/PG_VERSION"
+echo "notes about something else entirely" > "$COLIMA_HOME/.local/share/opencode/lead/notes.md"
+find "$COLIMA_TEST/vf" -mindepth 1 -exec touch -h -t 202001010000 {} +
+find "$COLIMA_HOME/Library" "$COLIMA_HOME/.local" -mindepth 1 -exec touch -h -t 202001010000 {} +
+sqlite3 "$COLIMA_HOME/.local/share/opencode/opencode.db" \
+  "create table session_v2(directory text, time_archived integer);
+   insert into session_v2 values ('$COLIMA_HOME/.local/share/opencode/tmp/opencode-sess', 1);" \
+  || fail "system-half fixture: sqlite3 failed"
+printf '#!%s\nexit 1\n' "$(command -v bash)" > "$COLIMA_BIN/lsof"   # nothing held, as real lsof reports it
 # Keep this full-script integration fixture hermetic: omitting the Homebrew
 # manifest files skips unrelated host brew/mas probes, while copying runtime
 # dependencies keeps SELF_DIR's relative references valid.
@@ -2351,27 +2656,28 @@ cp "$SELF_DIR/lib/common.sh" "$SELF_DIR/lib/arg-probe.sh" "$SELF_DIR/lib/outcome
 {
   printf '#!%s\n' "$COLIMA_BASH"
   cat <<'STUB'
-if [ -n "${DOCKER_HOST:-}" ]; then
-  case "$1" in
-    info) exit 0 ;;
-    ps)
-      case "${DOCKER_PS_MODE:-empty}" in
-        fail) printf 'partial-container\n'; exit 7 ;;
-        silent-fail) exit 7 ;;
-        nonempty) printf 'container-id\n'; exit 0 ;;
-        *) exit 0 ;;
-      esac
-      ;;
-    volume)
-      case "${DOCKER_VOLUME_MODE:-empty}" in
-        fail) printf 'partial-volume\n'; exit 8 ;;
-        silent-fail) exit 8 ;;
-        nonempty) printf 'volume-name\n'; exit 0 ;;
-        *) exit 0 ;;
-      esac
-      ;;
-  esac
-fi
+case "$1" in
+  info) exit 0 ;;
+  ps)
+    case "${DOCKER_PS_MODE:-empty}" in
+      fail) printf 'partial-container\n'; exit 7 ;;
+      silent-fail) exit 7 ;;
+      nonempty) printf 'container-id\n'; exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  volume)
+    case "$*" in
+      *"ls"*"dangling=true"*) printf 'ops_operations-portal-postgres-17\n%s\n' "$ANON_VOL"; exit 0 ;;
+    esac
+    case "${DOCKER_VOLUME_MODE:-empty}" in
+      fail) printf 'partial-volume\n'; exit 8 ;;
+      silent-fail) exit 8 ;;
+      nonempty) printf 'volume-name\n'; exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
 exit 0
 STUB
 } > "$COLIMA_BIN/docker"
@@ -2390,56 +2696,55 @@ case "$*" in
 esac
 STUB
 } > "$COLIMA_BIN/du"
-chmod +x "$COLIMA_BIN/docker" "$COLIMA_BIN/colima" "$COLIMA_BIN/du"
+chmod +x "$COLIMA_BIN/docker" "$COLIMA_BIN/colima" "$COLIMA_BIN/du" "$COLIMA_BIN/lsof"
 run_colima_case() { # <ps mode> <volume mode> — sets output and status
+  # TMPDIR: an earlier section exports one it later removes, and the
+  # scratch sweep's freshness scan needs a working mktemp.
   DOCKER_PS_MODE="$1" DOCKER_VOLUME_MODE="$2" HOME="$COLIMA_HOME" \
+    VAR_FOLDERS_ROOT="$COLIMA_TEST/vf" TMPDIR="$COLIMA_TEST" \
     PATH="$COLIMA_BIN:$PATH" bash "$COLIMA_APP/clean.sh" --system --dry-run \
       >"$COLIMA_TEST/out" 2>"$COLIMA_TEST/err"
   COLIMA_STATUS=$?
   COLIMA_OUT="$(cat "$COLIMA_TEST/out")"
   COLIMA_ERR="$(cat "$COLIMA_TEST/err")"
 }
-expect_colima_no_delete() {
+expect_docker_colima_safe() { # <case label>
   case "$COLIMA_OUT" in
-    *"would run: as_user colima stop -p default"*|*"would run: as_user colima delete -f -p default"*)
-      fail "$1 attempted the Colima deletion path (status $COLIMA_STATUS)" ;;
-    *) echo "ok: $1 leaves the Colima profile intact" ;;
+    *"colima stop"*|*"colima delete"*|*"colima start"*)
+      fail "$1: the plan stops, deletes or starts a Colima VM (status $COLIMA_STATUS)" ;;
+    *"container prune"*|*"--volumes"*|*"volume rm ops_operations-portal-postgres-17"*)
+      fail "$1: the plan prunes containers or removes a named volume (got: $COLIMA_OUT)" ;;
+    *"colima[default]: disk"*"left alone"*"volume rm $ANON_VOL"*|*"volume rm $ANON_VOL"*"colima[default]: disk"*"left alone"*)
+      echo "ok: $1: no container, named volume or VM in the plan; the anonymous volume and the VM report are" ;;
+    *) fail "$1: the plan lacks the anonymous-volume removal or the VM report (got: $COLIMA_OUT / $COLIMA_ERR)" ;;
   esac
 }
-run_colima_case fail empty
-expect_colima_no_delete "failed docker ps with successful empty volume listing"
-case "$COLIMA_OUT$COLIMA_ERR" in
-  *"docker ps"*) echo "ok: failed docker ps is diagnosed" ;;
-  *) fail "failed docker ps was not diagnosed (got: $COLIMA_OUT / $COLIMA_ERR)" ;;
-esac
-run_colima_case silent-fail empty
-expect_colima_no_delete "silent failed docker ps with successful empty volume listing"
-case "$COLIMA_OUT$COLIMA_ERR" in
-  *"docker ps"*) echo "ok: silent failed docker ps is diagnosed" ;;
-  *) fail "silent failed docker ps was not diagnosed (got: $COLIMA_OUT / $COLIMA_ERR)" ;;
-esac
-run_colima_case empty fail
-expect_colima_no_delete "failed docker volume ls with successful empty container listing"
-case "$COLIMA_OUT$COLIMA_ERR" in
-  *"docker volume ls"*) echo "ok: failed docker volume ls is diagnosed" ;;
-  *) fail "failed docker volume ls was not diagnosed (got: $COLIMA_OUT / $COLIMA_ERR)" ;;
-esac
-run_colima_case empty silent-fail
-expect_colima_no_delete "silent failed docker volume ls with successful empty container listing"
-case "$COLIMA_OUT$COLIMA_ERR" in
-  *"docker volume ls"*) echo "ok: silent failed docker volume ls is diagnosed" ;;
-  *) fail "silent failed docker volume ls was not diagnosed (got: $COLIMA_OUT / $COLIMA_ERR)" ;;
-esac
-run_colima_case nonempty empty
-expect_colima_no_delete "verified non-empty container listing"
-run_colima_case empty nonempty
-expect_colima_no_delete "verified non-empty volume listing"
-run_colima_case empty empty
-case "$COLIMA_OUT" in
-  *"would run: as_user colima stop -p default"*"would run: as_user colima delete -f -p default"*)
-    echo "ok: two verified empty listings permit Colima recreation" ;;
-  *) fail "two verified empty listings did not enter recreation path (got: $COLIMA_OUT)" ;;
-esac
+for _cc in "fail empty" "silent-fail empty" "empty fail" "empty silent-fail" \
+  "nonempty empty" "empty nonempty" "empty empty"; do
+  # shellcheck disable=SC2086 # two words on purpose
+  run_colima_case $_cc
+  expect_docker_colima_safe "docker/colima with listings '$_cc'"
+done
+unset _cc
+# The last run's plan, for the Library and scratch rules (one run is enough:
+# the listing modes only change the docker/colima half).
+expect_plan() { # <yes|no> <extended regex, matched per line> <label>
+  if printf '%s\n' "$COLIMA_OUT" | grep -qE -- "$2"; then
+    [ "$1" = yes ] && echo "ok: $3" || fail "$3 (the plan has a line matching: $2)"
+  else
+    [ "$1" = no ] && echo "ok: $3" || fail "$3 (no plan line matches: $2; got: $COLIMA_OUT)"
+  fi
+}
+expect_plan yes 'would delete: .*/Library/Caches/zen$' "a named, unheld cache in ~/Library/Caches is offered"
+expect_plan no 'Library/Caches/ms-playwright' "the Playwright browsers in ~/Library/Caches are never offered"
+expect_plan no 'Library/Caches/someapp' "an unnamed app's cache in ~/Library/Caches is never offered"
+expect_plan no 'would delete: .*/Library/(Caches|Logs)$' "~/Library/Caches and ~/Library/Logs themselves are never offered"
+expect_plan yes 'would delete: .*/Library/Logs/OneDrive/old\.odl$' "an old OneDrive log file is offered"
+expect_plan no 'general\.keystore' "OneDrive's keystore beside its logs is never offered"
+expect_plan no 'OtherApp/old\.log' "another app's log is never offered"
+expect_plan yes 'would delete: .*/opencode/tmp/opencode-free$' "an idle tool-named scratch entry is offered"
+expect_plan no 'would delete: .*/opencode/tmp/opencode-sess$' "a tool-named scratch entry a session works in is never offered"
+expect_plan yes 'would remove \(postgres data dir, idle .*/T/pgscratch$' "a stale postgres cluster in a var-folders T dir is still offered"
 
 # ─── #1902: dead-cask extraction spans multi-word app names ─────────────
 # The dead-cask check extracted the installed app path from `brew info`
@@ -2679,6 +2984,10 @@ OS_CALL="$OS_DIR_BASE/callsite.sh"
 sed -n '/^del() {/,/^}/p' "$SCRIPT" > "$OS_HELPERS"
 grep '^have() {' "$SCRIPT" >> "$OS_HELPERS"
 sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" >> "$OS_HELPERS"
+# The live-work guard is stubbed here (it has its own section): it protects
+# only when a case sets OS_PROTECT.
+printf '%s\n' 'oc_protected_reason() { [ -n "${OS_PROTECT:-}" ] || return 1; echo "$OS_PROTECT"; }' >> "$OS_HELPERS"
+printf '%s\n' 'as_user() { "$@"; }' >> "$OS_HELPERS"
 sed -n '/^# The oseries checkout is a real working repo/,/^unset _oseries_reason/p' "$SCRIPT" > "$OS_CALL"
 [ -s "$OS_HELPERS" ] || fail "could not extract the oseries guard helpers from clean.sh"
 [ -s "$OS_CALL" ] || fail "could not extract the oseries call site from clean.sh"
@@ -2752,6 +3061,17 @@ oseries_run 1
 case "$OUT" in
   *"would delete:"*"oseries"*) echo "ok: dry-run still reports the clean checkout as would-delete" ;;
   *) fail "dry-run did not report would-delete for the clean checkout (got: $OUT)" ;;
+esac
+# Clean and fully pushed, but the live-work guard protects it (a session
+# uses it): kept, the guard's reason named.
+oseries_fresh_repo
+OS_PROTECT="an OpenCode session uses it or a directory inside it"
+oseries_run 0
+unset OS_PROTECT
+[ -d "$OS_DIR" ] && echo "ok: a clean pushed oseries checkout a session uses is kept" || fail "a clean pushed oseries checkout a session uses was deleted"
+case "$OUT" in
+  *"keeping"*"OpenCode session"*) echo "ok: the live-work keep names its reason" ;;
+  *) fail "the live-work keep did not name its reason (got: $OUT)" ;;
 esac
 # A plain directory (not a git work tree): deleted as before.
 rm -rf "$OS_DIR"

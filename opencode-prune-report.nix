@@ -90,7 +90,15 @@ in
   launchd.user.agents.opencode-prune-report.serviceConfig = {
     Label = "org.nixos.opencode-prune-report";
     ProgramArguments = [ "${report}" ];
-    EnvironmentVariables.HOME = home;
+    # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin. Under it
+    # every tool clean.sh probes read as "not installed", and
+    # git-discover-repos (`#!/usr/bin/env bash`) ran under macOS's Bash 3.2
+    # and died on an empty array under `set -u`, so every report from
+    # 2026-12-03 to 2026-12-07 ended rc=1 before the repository half.
+    EnvironmentVariables = {
+      HOME = home;
+      PATH = "${pkgs.bash}/bin:/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    };
     # Not at load: a login is not a reason to pay for a full clean.sh walk,
     # and the report is only useful at a stable time of day.
     RunAtLoad = false;

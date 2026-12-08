@@ -103,6 +103,10 @@ check "failure is reported in the log" "$(grep -q 'report complete (rc=1)' "$wor
 check "StartCalendarInterval defined" "$(grep -q 'StartCalendarInterval' opencode-prune-report.nix; echo $?)"
 check "RunAtLoad is false" "$(grep -q 'RunAtLoad = false;' opencode-prune-report.nix; echo $?)"
 check "report log under Library/Logs" "$(grep -q 'Library/Logs/opencode-prune-report.log' opencode-prune-report.nix; echo $?)"
+# launchd's default PATH (/usr/bin:/bin:/usr/sbin:/sbin) made every tool
+# probe read "not installed" and resolved `#!/usr/bin/env bash` to macOS's
+# Bash 3.2: the job must set its own PATH, with nix bash first.
+check "job sets PATH with nix bash first" "$(grep -q 'PATH = "${pkgs.bash}/bin:' opencode-prune-report.nix; echo $?)"
 # Comment lines legitimately mention --apply; only executable lines matter.
 check "extracted report never passes --apply" "$(! grep -v '^[[:space:]]*#' "$work/report.sh" | grep -q -- '--apply'; echo $?)"
 
@@ -166,8 +170,15 @@ fi
 exec "$@"
 SUDO
 chmod +x "$work/test-bin/sudo"
+# clean.sh runs commands directly when it is not root (no sudo at all), so
+# the cask probe would reach the runner's real Homebrew, whose casks the
+# sandbox cannot query. Point it at a brew stub with an empty cask list
+# (CLEAN_BREW, a test seam like CLEAN_APPS_DIR).
+printf '#!%s\ncase "$*" in --prefix) echo "%s" ;; "list --cask") : ;; *) exit 0 ;; esac\n' \
+  "$(command -v bash)" "$work/test-brew" > "$work/test-bin/brew-stub"
+chmod +x "$work/test-bin/brew-stub"
 env PATH="$work/test-bin:$PATH" HOME="$work/real-home" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/real-home/Applications" \
-  bash "$work/store-tools/clean.sh" --dry-run --no-git-maintenance > "$work/real.out" 2>&1
+  CLEAN_BREW="$work/test-bin/brew-stub" bash "$work/store-tools/clean.sh" --dry-run --no-git-maintenance > "$work/real.out" 2>&1
 rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "real clean.sh output (exit $rc):" >&2
@@ -176,6 +187,46 @@ fi
 [ "$rc" -eq 0 ]; check "real store-copied clean.sh exits 0 in the report shape" "$?"
 grep -q 'opencode scratch dirs' "$work/real.out"
 check "real clean.sh reaches the opencode scratch section" "$?"
+
+# --- the same report under macOS's own Bash 3.2 ------------------------------
+# From 2026-12-03 to 2026-12-07 every scheduled report died at
+# git-discover-repos ("bare_depth_args[@]: unbound variable": an empty
+# array under `set -u`, which Bash 3.2 rejects) because the job's
+# `#!/usr/bin/env bash` resolved to /bin/bash. Run the store copies with
+# /bin/bash -- clean.sh as the interpreter's argument and git-discover-repos
+# through a /bin/bash shebang -- where that is Bash 3 (macOS). Elsewhere, or
+# when the sandbox hides /bin/bash, the leg is skipped and says so.
+if [ -x /bin/bash ] && /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ]' 2>/dev/null; then
+  mkdir -p "$work/store-tools-32"
+  cp -R "$work/store-tools/." "$work/store-tools-32/"
+  # Portable rewrite (no `sed -i`, which differs between GNU and BSD sed),
+  # checked: a copy still on its old interpreter would test nothing.
+  for f in "$work/store-tools-32"/*; do
+    if [ -f "$f" ] && head -1 "$f" | grep -q '^#!.*bash'; then
+      { printf '#!/bin/bash\n'; tail -n +2 "$f"; } > "$f.32" && cat "$f.32" > "$f" && rm -f "$f.32"
+      [ "$(head -1 "$f")" = "#!/bin/bash" ] || check "shebang of ${f##*/} rewritten to /bin/bash" 1
+    fi
+  done
+  # The failing expansion sits on the discovery path for an actual repo, so
+  # this home holds one (an empty home never reaches it: the leg passed
+  # against the broken git-discover-repos until the repo was added).
+  mkdir -p "$work/home32/.local/share/opencode/tmp/opencode" "$work/home32/Applications" "$work/home32/git/r1"
+  git -C "$work/home32/git/r1" init -q
+  env PATH="$work/test-bin:$PATH" HOME="$work/home32" VAR_FOLDERS_ROOT="$work/var-folders" CLEAN_APPS_DIR="$work/home32/Applications" \
+    CLEAN_BREW="$work/test-bin/brew-stub" /bin/bash "$work/store-tools-32/clean.sh" --dry-run --no-git-maintenance > "$work/real32.out" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "clean.sh under /bin/bash 3 (exit $rc):" >&2
+    sed 's/^/  /' "$work/real32.out" >&2
+  fi
+  [ "$rc" -eq 0 ]; check "report shape exits 0 under /bin/bash 3" "$?"
+  grep -q 'opencode scratch dirs' "$work/real32.out"
+  check "report shape reaches the opencode scratch section under /bin/bash 3" "$?"
+  grep -q '1 repos, 0 worktrees' "$work/real32.out"
+  check "discovery under /bin/bash 3 found the fixture repo" "$?"
+else
+  echo "skip: no Bash 3 at /bin/bash here (the macOS-only leg)"
+fi
 
 echo
 if [ "$failures" -eq 0 ]; then

@@ -10,7 +10,7 @@
 # counts, then swap it in (original kept as ${DB}.old, -wal/-shm
 # removed). A swap or row-count regression would pass every other check
 # and surface as a damaged or un-shrunk live database -- the step
-# full-clean.sh runs unattended. This suite drives the real script
+# full-clean.sh used to run unattended (removed 2026-12-08). This suite drives the real script
 # against hand-built fixture SQLite DBs and pins that core, following
 # the #1050 prune suite's precedent. Its --auto-vacuum case caught a
 # real bug: the script set PRAGMA auto_vacuum in its own sqlite3

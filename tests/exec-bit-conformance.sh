@@ -37,8 +37,6 @@ clean.sh
 code-install-extensions.sh
 code-install-extensions.test.sh
 context7-login.test.sh
-full-clean.sh
-full-clean.test.sh
 gc-root-activation.test.sh
 git-safe-directory.test.sh
 install-determinate-nix.test.sh

@@ -39,7 +39,6 @@ SCRIPTS=(
   var-folders-clean.sh
   backup-zed.sh
   code-install-extensions.sh
-  full-clean.sh
   clean.sh
   symlinker.sh
   opencode-db-backup-prune.sh

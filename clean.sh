@@ -2695,7 +2695,9 @@ repair_git_ownership() {
   # wildcard trusted every path on the machine. The trusted-roots twin
   # (lib/git-trusted-roots.sh, mirroring gitSettings.nix) covers exactly
   # the development roots; anything outside them warns and is skipped,
-  # never repaired.
+  # never repaired. (Nothing here runs git any more; GIT_TRUSTED_C_ARGS is
+  # still reset and filled by git_trusted_c_args below, as before.)
+  # shellcheck disable=SC2034
   GIT_TRUSTED_C_ARGS=()
   if [ -f "$SELF_DIR/lib/git-trusted-roots.sh" ]; then
     # shellcheck source=lib/git-trusted-roots.sh

@@ -27,6 +27,9 @@ outcome_init "$ARG_PROGRAM"
 # same instant fails with "index.lock: File exists". Read-only probes must
 # not take that lock (2026-12-08 review).
 export GIT_OPTIONAL_LOCKS=0
+# And no fsmonitor daemons left behind (see git_env_no_fsmonitor in
+# lib/common.sh); as_user carries the setting across sudo.
+git_env_no_fsmonitor
 
 # ---------------------------------------------------------------------------
 # Flags. Vocabulary matches git-maintain-repos and spotlight-exclude-artifacts.
@@ -490,12 +493,12 @@ git_checkout_keep_reason() {
   [ -e "$dir/.git" ] || return 1
   if ! have git; then echo "git is unavailable, so its state cannot be verified"; return 0; fi
   local porcelain
-  if ! porcelain="$(git -C "$dir" status --porcelain 2>/dev/null)"; then
+  if ! porcelain="$(as_user git -C "$dir" status --porcelain 2>/dev/null)"; then
     echo "git status failed, so its state cannot be verified"; return 0
   fi
   if [ -n "$porcelain" ]; then echo "it has uncommitted changes"; return 0; fi
   local stash_entries
-  if ! stash_entries="$(git -C "$dir" stash list 2>/dev/null)"; then
+  if ! stash_entries="$(as_user git -C "$dir" stash list 2>/dev/null)"; then
     echo "git stash list failed, so its stash state cannot be verified"; return 0
   fi
   if [ -n "$stash_entries" ]; then echo "it has stash entries"; return 0; fi
@@ -504,17 +507,17 @@ git_checkout_keep_reason() {
   # protection stashed work has. A surviving stash ref with an empty list,
   # or a damaged ref whose reflog remains (#2110), still means stashed
   # work may exist nowhere else -- keep on either trace.
-  if git -C "$dir" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
+  if as_user git -C "$dir" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
     echo "it has a stash ref"; return 0
   fi
   local git_dir=""
-  if git_dir="$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)" \
+  if git_dir="$(as_user git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)" \
     && [ -s "$git_dir/logs/refs/stash" ]; then
     echo "it has a stash reflog"; return 0
   fi
-  if git -C "$dir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  if as_user git -C "$dir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
     local unpushed
-    if ! unpushed="$(git -C "$dir" rev-list --branches HEAD --not --remotes 2>/dev/null)"; then
+    if ! unpushed="$(as_user git -C "$dir" rev-list --branches HEAD --not --remotes 2>/dev/null)"; then
       echo "its pushed state cannot be verified"; return 0
     fi
     if [ -n "$unpushed" ]; then echo "it has commits not pushed to any remote"; return 0; fi
@@ -525,39 +528,63 @@ git_checkout_keep_reason() {
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # dir_has_open_handles <path> -- three-outcome open-handle guard (#1803):
-#   0 = held (lsof printed at least one holder)
+#   0 = held (some process has <path>, or something under it, open)
 #   1 = not held (lsof ran and reported no holder)
 #   2 = unknown (lsof is unavailable, or failed in a way that is not its
 #       no-match exit) -- callers must fail CLOSED (keep) on unknown: an
 #       lsof that cannot run used to read as "nothing has it open" at
 #       five deletion sites, silently disabling the in-use guard.
-# lsof exits 1 when nothing matches, so nonzero alone is NOT unknown:
-# unknown is decided by the command -v check plus exits other than 0/1.
-# Exit 1 is a clean no-match ONLY when stderr is empty (#2236): lsof can
-# also exit 1 after printing an operational diagnostic (e.g. a permission
-# warning while walking the directory), which means the scan was
+# One snapshot of every open file (`lsof -nP -Fn`, under a second here)
+# serves every caller and is retaken when older than 5 minutes. A per-path
+# `lsof +D` walks every process each time: hundreds of candidates made the
+# dry run the heaviest kernel load on the machine (2026-12-08). Candidates
+# are idle by mtime for hours or days, so a 5-minute-old view is fair. The
+# snapshot lives in a file ($LSOF_SNAPSHOT, created in the main shell) so
+# that callers inside $(...) subshells share it too.
+# lsof exits 1 when it lists nothing, so nonzero alone is NOT unknown.
+# Exit 1 is a clean empty listing ONLY when stderr is empty (#2236): lsof
+# can also exit 1 after an operational diagnostic, which means the scan was
 # incomplete -- that is unknown, not "not held".
+LSOF_SNAPSHOT=""
 dir_has_open_handles() {
-  local path="$1" out rc err err_file
-  command -v lsof >/dev/null 2>&1 || return 2
-  # Explicit /tmp template, never bare mktemp: this helper is extracted
+  local path="${1%/}" cand phys lp hdr rc err_file
+  # Explicit /tmp templates, never bare mktemp: this helper is extracted
   # into harnesses whose TMPDIR can point at an already-removed scratch
   # dir, and a bare mktemp failure there would misread idle as unknown.
-  err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)" || return 2
-  if [ -d "$path" ]; then
-    out="$(lsof +D "$path" 2>"$err_file")"; rc=$?
-  else
-    # A regular file: `lsof +D <file>` prints "not a directory" and exits 1,
-    # which the stderr rule below reads as unknown, so every file was kept
-    # forever -- 634 stale uv-*.lock files on 2026-12-08. Ask lsof about the
-    # file itself (exit 1 with empty stderr when nothing holds it).
-    out="$(lsof -- "$path" 2>"$err_file")"; rc=$?
+  # (One function, and ${LSOF_SNAPSHOT:-}, for the same reason: the tests
+  # extract it alone and run it under `set -u`.)
+  if [ -z "${LSOF_SNAPSHOT:-}" ]; then LSOF_SNAPSHOT="$(mktemp /tmp/clean-lsof-snap.XXXXXX)" || return 2; fi
+  # The first line records the outcome and which lsof took it ("#ok <path>"
+  # or "#unknown <path>"): a different lsof on PATH retakes it.
+  lp="$(command -v lsof 2>/dev/null)"
+  hdr="$(head -1 "$LSOF_SNAPSHOT" 2>/dev/null)"
+  if [ "${hdr#* }" != "${lp:--}" ] || [ -z "$(find "$LSOF_SNAPSHOT" -mmin -5 2>/dev/null)" ]; then
+    if [ -z "$lp" ]; then
+      printf '#unknown -\n' >"$LSOF_SNAPSHOT"
+    elif ! err_file="$(mktemp /tmp/clean-lsof-err.XXXXXX)"; then
+      printf '#unknown %s\n' "$lp" >"$LSOF_SNAPSHOT"
+    else
+      "$lp" -nP -Fn >"$LSOF_SNAPSHOT.raw" 2>"$err_file"; rc=$?
+      if [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ ! -s "$err_file" ]; }; then
+        { printf '#ok %s\n' "$lp"; sed -n 's/^n//p' "$LSOF_SNAPSHOT.raw"; } >"$LSOF_SNAPSHOT"
+      else
+        printf '#unknown %s\n' "$lp" >"$LSOF_SNAPSHOT"
+      fi
+      rm -f "$LSOF_SNAPSHOT.raw" "$err_file"
+    fi
+    hdr="$(head -1 "$LSOF_SNAPSHOT" 2>/dev/null)"
   fi
-  err="$(cat "$err_file" 2>/dev/null)"; rm -f "$err_file"
-  [ -n "$out" ] && return 0
-  if [ "$rc" -eq 1 ] && [ -n "$err" ]; then return 2; fi
-  if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then return 1; fi
-  return 2
+  [ "${hdr%% *}" = "#ok" ] || return 2
+  # lsof names physical paths; compare the path as given and resolved.
+  phys=""
+  [ -d "$path" ] && phys="$(cd -P "$path" 2>/dev/null && pwd -P)"
+  for cand in "$path" "$phys"; do
+    [ -n "$cand" ] || continue
+    if grep -qxF -- "$cand" "$LSOF_SNAPSHOT" || grep -qF -- "$cand/" "$LSOF_SNAPSHOT"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # --- live-work guard ---------------------------------------------------------
@@ -604,6 +631,9 @@ oc_load_session_dirs() {
   OC_SESSION_DIRS_FILE="$(mktemp /tmp/clean-session-dirs.XXXXXX)" || return 1
   OC_SESSION_ANCESTORS_FILE="$(mktemp /tmp/clean-session-ancestors.XXXXXX)" || return 1
   OC_ONE_BY_ONE_LOG="$(mktemp /tmp/clean-named-singly.XXXXXX)" || return 1
+  # Created here, in the main shell, so every guard call shares one lsof
+  # snapshot (see dir_has_open_handles).
+  [ -n "$LSOF_SNAPSHOT" ] || LSOF_SNAPSHOT="$(mktemp /tmp/clean-lsof-snap.XXXXXX)" || return 1
   trap 'oc_cleanup_tmpfiles; rm -f "$OC_SESSION_DIRS_FILE.raw"' EXIT   # the repository half widens this trap
   : >"$OC_SESSION_DIRS_FILE.raw"
   # OpenCode keeps sessions in opencode.db (and opencode-v2/-next.db on
@@ -681,7 +711,7 @@ oc_notes_search() {
 # names are dropped and the rest searched again until a pass finds none --
 # then no remaining name occurs anywhere. A pass whose output is not a
 # subset of the names searched (a config, a binary-file notice) leaves the
-# names unsettled; oc_named_in_notes then searches each one (fail closed).
+# names unsettled; oc_named_in_notes then keeps each one (fail closed).
 # Names shorter than 3 characters are not searched; they count as named.
 # Called with a file, not on a pipe: a function on the right of a pipe runs
 # in a subshell, and the batch's results would be lost (they were, once).
@@ -703,7 +733,7 @@ oc_prepare_named() {
     rc="${PIPESTATUS[0]}"
     if [ "$rc" -gt 1 ] || [ -n "$(LC_ALL=C comm -13 "$todo" "$hits" | head -1)" ]; then
       # Failed, or printed something that is not one of the names: the
-      # remaining names stay unsettled and are searched one by one.
+      # remaining names stay unsettled, and oc_named_in_notes keeps them.
       LC_ALL=C comm -23 "$all" "$todo" >"$all.settled"
       mv "$all.settled" "$all"
       break
@@ -725,15 +755,11 @@ oc_named_in_notes() { # <name> -> 0 when named (or unverifiable), 1 when not
     [ "$rc" -eq 1 ] && return 1
     return 0
   fi
+  # Not settled by a batched search: kept as named, never scanned on its
+  # own (one scan of ~9 GB of notes per name made the dry run the heaviest
+  # load on the machine). Each half's batch lists every name its sweeps
+  # ask about, so this should stay empty; the count is printed at the end.
   [ -n "$OC_ONE_BY_ONE_LOG" ] && printf '%s\n' "$1" >>"$OC_ONE_BY_ONE_LOG"
-  if have rg; then
-    rg --no-config -s -q -F --no-ignore --hidden -g '!**/worktrees/**' -g '!**/inventory/**' -g '!**/backup/**' \
-      -- "$1" "${OC_NOTES_ROOTS[@]}" 2>/dev/null; rc=$?
-  else
-    grep -rqF --exclude-dir=worktrees --exclude-dir=inventory --exclude-dir=backup \
-      -- "$1" "${OC_NOTES_ROOTS[@]}" 2>/dev/null; rc=$?
-  fi
-  [ "$rc" -eq 1 ] && return 1
   return 0
 }
 # oc_session_reason <path> -- the session rule alone (no lock/notes/lsof).
@@ -820,7 +846,7 @@ oc_path_protected() {
   done
 }
 oc_cleanup_tmpfiles() {
-  rm -f "$OC_SESSION_DIRS_FILE" "$OC_SESSION_ANCESTORS_FILE" "$OC_NAMED_ASKED" "$OC_NAMED_HITS" "$OC_ONE_BY_ONE_LOG"
+  rm -f "$OC_SESSION_DIRS_FILE" "$OC_SESSION_ANCESTORS_FILE" "$OC_NAMED_ASKED" "$OC_NAMED_HITS" "$OC_ONE_BY_ONE_LOG" "$LSOF_SNAPSHOT"
 }
 
 # ---------------------------------------------------------------------------
@@ -887,16 +913,19 @@ CALLER_USER="${SUDO_USER:-$(basename "$CALLER_USER_HOME")}"
 
 # Anything that CREATES files must run as the caller. A previous root run left
 # ~330 MB of root-owned files in ~/.cache that the user could not delete.
+# Only root can (and must) switch to the caller; any other run already is
+# the caller (--dry-run, --no-sudo, the scheduled report) and runs commands
+# directly -- `sudo -u <self>` needs a password or a tty that launchd does
+# not have, and a failed probe read as "tool not installed". Decided once.
+if [ "$(id -u)" -ne 0 ] || [ "$(id -un)" = "$CALLER_USER" ]; then AS_USER_DIRECT=1; else AS_USER_DIRECT=0; fi
 as_user() {
-  # Already the caller (--dry-run, --no-sudo, the scheduled report): run
-  # directly. `sudo -u <self>` needs a password or a tty that launchd does
-  # not have, and a failed probe read as "tool not installed".
-  if [ "$(id -un)" = "$CALLER_USER" ]; then env HOME="$CALLER_USER_HOME" "$@"; return; fi
-  # sudo resets the environment: carry GIT_OPTIONAL_LOCKS (set above) across.
-  sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" GIT_OPTIONAL_LOCKS=0 "$@"
+  if [ "$AS_USER_DIRECT" = "1" ]; then env HOME="$CALLER_USER_HOME" "$@"; return; fi
+  # sudo resets the environment: carry the git settings made above across.
+  sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" GIT_OPTIONAL_LOCKS=0 \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false "$@"
 }
 as_user_have() {
-  if [ "$(id -un)" = "$CALLER_USER" ]; then command -v "$1" >/dev/null 2>&1; return; fi
+  if [ "$AS_USER_DIRECT" = "1" ]; then command -v "$1" >/dev/null 2>&1; return; fi
   sudo -u "$CALLER_USER" env HOME="$CALLER_USER_HOME" sh -c "command -v $1 >/dev/null 2>&1"
 }
 
@@ -1099,6 +1128,7 @@ run_tmpdir_sweep() {
 }
 
 if [ "$ONLY_UNKNOWN_SCRATCH" = "1" ]; then
+  trap 'rm -f "$LSOF_SNAPSHOT"' EXIT
   echo "🗒️  --only-unknown-scratch: running just the name-blind catch-all"
   sweep_unknown_large_scratch "$CALLER_USER_HOME/.local/share/opencode/tmp"
   for _vf_t in "$VAR_FOLDERS_ROOT"/*/*/T; do
@@ -1147,6 +1177,11 @@ NAMES_FILE="$(mktemp /tmp/clean-names.XXXXXX)"
     _gt="$(readlink "$_gl" 2>/dev/null)" || continue
     printf '%s\n' "${_gt%%/.direnv/*}" | awk -F/ '{for (i = 1; i <= NF; i++) print $i}'
   done
+  # Postgres clusters the ad hoc sweep may judge (two levels deep), and the
+  # oseries checkout.
+  find "$OC_SHARE_DIR/tmp" "$VAR_FOLDERS_ROOT"/*/*/T -maxdepth 2 -name PG_VERSION 2>/dev/null \
+    | awk -F/ '{for (i = 1; i < NF; i++) print $i}'
+  echo oseries
 } >"$NAMES_FILE"
 oc_prepare_named "$NAMES_FILE"
 rm -f "$NAMES_FILE"
@@ -2044,7 +2079,10 @@ trap 'rm -f "$DISCOVERY_FILE" "$REPOS_ONLY_FILE" "$OWNERS_FILE" "$DISCOVER_ERR";
 # the caches half had already run. Capture stderr, surface it, and fail
 # the run with discover's exit code.
 echo "🔎 discovering repositories and artifacts"
-"$SELF_DIR/git-discover-repos" "${DARGS[@]}" --find all --status > "$DISCOVERY_FILE" 2>"$DISCOVER_ERR"
+# As the caller, never as root: git run as root in the user's repos leaves
+# root-owned files there (fsmonitor sockets, index refreshes). VAR_FOLDERS_ROOT
+# is passed explicitly because sudo resets the environment.
+as_user env VAR_FOLDERS_ROOT="$VAR_FOLDERS_ROOT" "$SELF_DIR/git-discover-repos" "${DARGS[@]}" --find all --status > "$DISCOVERY_FILE" 2>"$DISCOVER_ERR"
 discover_rc=$?
 if [ "$discover_rc" -ne 0 ]; then
   echo "clean.sh: git-discover-repos failed with exit $discover_rc" >&2
@@ -2118,7 +2156,7 @@ git_tree_is_clean() {
   # assignment, not local: local would mask the substitution's exit
   # status.)
   local status_out
-  status_out="$(git -C "$1" status --porcelain 2>/dev/null)"
+  status_out="$(as_user git -C "$1" status --porcelain 2>/dev/null)"
   if [ $? -ne 0 ]; then
     echo "  warning: git status failed for $1; treating tree as not clean (fail closed)" >&2
     return 1
@@ -2646,9 +2684,9 @@ repair_git_ownership() {
     elif [ -f "$path/.git" ]; then
       pointer="$path/.git"
       if [ "${#GIT_TRUSTED_C_ARGS[@]}" -gt 0 ]; then
-        git_dir="$(git "${GIT_TRUSTED_C_ARGS[@]}" -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
+        git_dir="$(as_user git "${GIT_TRUSTED_C_ARGS[@]}" -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
       else
-        git_dir="$(git -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
+        git_dir="$(as_user git -C "$path" rev-parse --absolute-git-dir 2>/dev/null)"
       fi
       [ -n "$git_dir" ] || { warn "could not resolve gitdir for $path"; continue; }
     elif [ -d "$path/.git" ]; then
@@ -2774,9 +2812,8 @@ fi  # DO_REPOS
 
 # ---------------------------------------------------------------------------
 # Every name the live-work guard asked about should have been settled by a
-# batched search; a nonzero count means each such name cost its own ~9 s
-# scan of the notes.
-[ -n "$OC_ONE_BY_ONE_LOG" ] && info "notes check: $(LC_ALL=C sort -u "$OC_ONE_BY_ONE_LOG" 2>/dev/null | awk 'END { print NR }') names searched one by one"
+# batched search; a nonzero count means names were kept unsearched.
+[ -n "$OC_ONE_BY_ONE_LOG" ] && info "notes check: $(LC_ALL=C sort -u "$OC_ONE_BY_ONE_LOG" 2>/dev/null | awk 'END { print NR }') names kept without a batched search"
 DISK_FREE_END="$(get_free_bytes)"
 echo ""
 echo "📏 Free disk before clean: $(human_size "${DISK_FREE_START:-0}")"

@@ -408,6 +408,29 @@ outcome_finish() {
 }
 
 # ---------------------------------------------------------------------------
+# git_env_no_fsmonitor -- turn core.fsmonitor off for every git this process
+# and its children run, by appending a GIT_CONFIG_KEY_n/VALUE_n pair (any
+# pairs already set are kept). With the global core.fsmonitor=true, each
+# `git status` in a repo with no daemon (or a stale socket) waits ~1 s and
+# starts a `git fsmonitor--daemon` that stays resident: scans across
+# hundreds of repos left hundreds behind (260 daemons, 1.1 GB resident, on
+# 2026-12-08). The discovery/maintenance/cleanup scripts read repos; none
+# needs the daemon. Idempotent.
+# ---------------------------------------------------------------------------
+git_env_no_fsmonitor() {
+  local _n="${GIT_CONFIG_COUNT:-0}" _i _k _v
+  case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  _i=0
+  while [ "$_i" -lt "$_n" ]; do
+    eval "_k=\${GIT_CONFIG_KEY_$_i:-}; _v=\${GIT_CONFIG_VALUE_$_i:-}"
+    [ "$_k" = core.fsmonitor ] && [ "$_v" = false ] && return 0
+    _i=$((_i + 1))
+  done
+  export "GIT_CONFIG_KEY_$_n=core.fsmonitor" "GIT_CONFIG_VALUE_$_n=false"
+  export GIT_CONFIG_COUNT=$((_n + 1))
+}
+
+# ---------------------------------------------------------------------------
 # Spotlight marker
 # ---------------------------------------------------------------------------
 # A `.metadata_never_index` marker applies recursively, so marking a directory

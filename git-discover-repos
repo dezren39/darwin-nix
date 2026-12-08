@@ -45,6 +45,7 @@ _self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 . "$_self_dir/lib/common.sh"
 ARG_PROGRAM="git-discover-repos"
+git_env_no_fsmonitor   # read-only scans must not start fsmonitor daemons
 
 usage() {
   cat <<'EOF'

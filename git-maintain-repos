@@ -10,6 +10,7 @@ _self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 . "$_self_dir/lib/common.sh"
 ARG_PROGRAM="git-maintain-repos"
+git_env_no_fsmonitor   # maintenance must not start fsmonitor daemons
 
 # Only consulted when --expire-reflog is passed. Measured across the four
 # largest repos here, expiring at 1.week.ago freed 0 MB: there are effectively

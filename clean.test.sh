@@ -581,8 +581,9 @@ LW_OC="$LW_HOME/.local/share/opencode"
 LW_WT="$LW_OC/worktree"
 LW_REMOTE="$LW_ROOT/remote.git"
 mkdir -p "$LW_WT" "$LW_OC/tmp/opencode" "$LW_OC/lead" "$LW_HOME/git" "$LW_ROOT/vf" "$LW_ROOT/bin"
-# Nothing holds anything open, except paths under wt-held.
-printf '#!%s\ncase "$*" in *wt-held*) echo "python 4242 user cwd DIR 1,5 0 0 $*"; exit 0 ;; esac\nexit 1\n' "$(command -v bash)" > "$LW_ROOT/bin/lsof"
+# Nothing holds anything open, except a file under wt-held. clean.sh takes
+# one `lsof -nP -Fn` snapshot (p<pid> / n<path> lines, physical paths).
+printf '#!%s\nprintf "p4242\\nn%s/wt-held/.venv/lib/mod.py\\n"\nexit 0\n' "$(command -v bash)" "$(cd -P "$LW_WT" && pwd -P)" > "$LW_ROOT/bin/lsof"
 chmod +x "$LW_ROOT/bin/lsof"
 lw_git() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid \
   HOME="$LW_HOME" git -c init.defaultBranch=main "$@"; }
@@ -700,12 +701,84 @@ if command -v sqlite3 >/dev/null 2>&1; then
     *) fail "the session keep did not name its reason (got: $OUT)" ;;
   esac
   case "$OUT" in
-    *"notes check: 0 names searched one by one"*) echo "ok: the batched notes search settled every name" ;;
-    *) fail "the batched notes search left names to one-by-one scans (got: $(printf '%s\n' "$OUT" | grep 'notes check'))" ;;
+    *"notes check: 0 names kept without a batched search"*) echo "ok: the batched notes search settled every name" ;;
+    *) fail "the batched notes search left names unsettled (got: $(printf '%s\n' "$OUT" | grep 'notes check'))" ;;
   esac
 else
   fail "live-work guard test needs sqlite3 (the guard reads session directories from opencode.db)"
 fi
+
+# ─── git never runs as root in the caller's repos, nor with fsmonitor on ──
+# Under sudo, clean.sh runs as root; git run as root in the user's repos
+# leaves root-owned files there (35 repos here hold root-owned
+# .git/fsmonitor--daemon.ipc sockets from 2026-11-11). And with the global
+# core.fsmonitor=true, each git status starts a resident daemon (260 on
+# 2026-12-08). So every git the repository half runs must go through
+# as_user, with core.fsmonitor=false. This runs the REAL script (dry run,
+# repository half) with an `id` stub that reports root, so as_user takes
+# its sudo path; a sudo stub marks the environment and runs the command;
+# a git wrapper logs any call without the mark or with fsmonitor not off.
+# Positive control: git must have run through as_user at all.
+AU_ROOT="$TMP_ROOT/as-user"
+AU_HOME="$AU_ROOT/$(id -un)"
+AU_BIN="$AU_ROOT/bin"
+AU_REAL_GIT="$(command -v git)"; AU_REAL_ID="$(command -v id)"
+export AU_REAL_GIT AU_REAL_ID AU_LOG="$AU_ROOT/violations" AU_COUNT="$AU_ROOT/count"
+mkdir -p "$AU_BIN" "$AU_HOME/git/proj" "$AU_HOME/.local/share/opencode/worktree" "$AU_ROOT/vf"
+: > "$AU_LOG"; : > "$AU_COUNT"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+[ "$*" = "-un" ] && { echo root; exit 0; }
+[ "$*" = "-u" ] && { echo 0; exit 0; }
+exec "$AU_REAL_ID" "$@"
+STUB
+} > "$AU_BIN/id"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+[ "${1:-}" = "-u" ] && shift 2
+export CLEAN_AS_USER=1
+exec "$@"
+STUB
+} > "$AU_BIN/sudo"
+{ printf '#!%s\n' "$(command -v bash)"; cat <<'STUB'
+fsm=0; i=0
+while [ "$i" -lt "${GIT_CONFIG_COUNT:-0}" ]; do
+  eval "k=\${GIT_CONFIG_KEY_$i:-}; v=\${GIT_CONFIG_VALUE_$i:-}"
+  [ "$k" = core.fsmonitor ] && [ "$v" = false ] && fsm=1
+  i=$((i + 1))
+done
+[ -n "${CLEAN_AS_USER:-}" ] || echo "not-as-user: $PWD git $*" >> "$AU_LOG"
+[ "$fsm" = 1 ] || echo "fsmonitor-not-off: $PWD git $*" >> "$AU_LOG"
+echo x >> "$AU_COUNT"
+exec "$AU_REAL_GIT" "$@"
+STUB
+} > "$AU_BIN/git"
+printf '#!/bin/sh\nexit 1\n' > "$AU_BIN/lsof"
+chmod +x "$AU_BIN/id" "$AU_BIN/sudo" "$AU_BIN/git" "$AU_BIN/lsof"
+"$AU_REAL_GIT" init -q "$AU_HOME/git/proj"
+printf '.venv/\n' > "$AU_HOME/git/proj/.gitignore"
+mkdir -p "$AU_HOME/git/proj/.venv"; echo x > "$AU_HOME/git/proj/.venv/m.py"
+sqlite3 "$AU_HOME/.local/share/opencode/opencode.db" "create table session(directory text);" \
+  || fail "as_user fixture: sqlite3 failed"
+AU_OUT="$(HOME="$AU_HOME" VAR_FOLDERS_ROOT="$AU_ROOT/vf" PATH="$AU_BIN:$PATH" \
+  bash "$SCRIPT" --no-system --no-sudo --no-git-maintenance --dry-run 2>&1)"
+case "$AU_OUT" in
+  *"1 repos, 0 worktrees"*) : ;;
+  *) fail "as_user fixture: discovery did not see the fixture repo (got: $AU_OUT)" ;;
+esac
+[ "$(wc -l < "$AU_COUNT")" -gt 0 ] && echo "ok: control: the repository half ran git ($(wc -l < "$AU_COUNT" | tr -d ' ') calls)" \
+  || fail "control: the repository half ran no git at all"
+if [ -s "$AU_LOG" ]; then
+  fail "git ran as root or with fsmonitor on: $(head -3 "$AU_LOG")"
+else
+  echo "ok: every git call went through as_user with core.fsmonitor=false"
+fi
+# The oseries guard runs in the system half; pin its git calls statically.
+if sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space:]]*#' \
+  | grep -E '(^|[^_[:alnum:]])git -C' | grep -qv 'as_user git'; then
+  fail "git_checkout_keep_reason runs git without as_user"
+else
+  echo "ok: git_checkout_keep_reason runs git only through as_user"
+fi
+unset AU_REAL_GIT AU_REAL_ID AU_LOG AU_COUNT
 
 # ─── Live-work guard: a home reached through a symlink ─────────────────
 # oc_path_protected resolves the candidate (pwd -P) before walking up it,
@@ -1787,9 +1860,11 @@ cat > "$AP_DIR/bin-ok/lsof" <<'STUB'
 #!/bin/sh
 exit 0
 STUB
-cat > "$AP_DIR/bin-open/lsof" <<'STUB'
+# The held stubs answer in the snapshot format clean.sh asks for
+# (`lsof -nP -Fn`: p<pid>, then n<path> per open file).
+cat > "$AP_DIR/bin-open/lsof" <<STUB
 #!/bin/sh
-echo "node 4242 user 9r DIR 1,5 0 0 /fixture"
+printf 'p4242\\nn%s\\n' "$AP_DIR/stale/node_modules/pkg.js"
 exit 0
 STUB
 cat > "$AP_DIR/bin-diag/lsof" <<'STUB'
@@ -1886,9 +1961,9 @@ cat > "$PG_DIR/bin-error/lsof" <<'STUB'
 #!/bin/sh
 exit 2
 STUB
-cat > "$PG_DIR/bin-held/lsof" <<'STUB'
+cat > "$PG_DIR/bin-held/lsof" <<STUB
 #!/bin/sh
-echo "postgres 4242 user 9r DIR 1,5 0 0 /fixture"
+printf 'p4242\\nn%s\\n' "$PG_DIR/base/pgdata/PG_VERSION"
 exit 0
 STUB
 cat > "$PG_DIR/bin-idle/lsof" <<'STUB'
@@ -1994,9 +2069,9 @@ cat > "$SG_DIR/bin-error/lsof" <<'STUB'
 #!/bin/sh
 exit 2
 STUB
-cat > "$SG_DIR/bin-held/lsof" <<'STUB'
+cat > "$SG_DIR/bin-held/lsof" <<STUB
 #!/bin/sh
-echo "opencode 4242 user 9r DIR 1,5 0 0 /fixture"
+printf 'p4242\\nn%s\\nn%s\\n' "$SG_DIR/base/opencode-stale-fixture" "$SG_DIR/base/uv-fixture.lock"
 exit 0
 STUB
 cat > "$SG_DIR/bin-idle/lsof" <<'STUB'
@@ -2811,6 +2886,7 @@ sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" >> "$OS_HELPERS"
 # The live-work guard is stubbed here (it has its own section): it protects
 # only when a case sets OS_PROTECT.
 printf '%s\n' 'oc_protected_reason() { [ -n "${OS_PROTECT:-}" ] || return 1; echo "$OS_PROTECT"; }' >> "$OS_HELPERS"
+printf '%s\n' 'as_user() { "$@"; }' >> "$OS_HELPERS"
 sed -n '/^# The oseries checkout is a real working repo/,/^unset _oseries_reason/p' "$SCRIPT" > "$OS_CALL"
 [ -s "$OS_HELPERS" ] || fail "could not extract the oseries guard helpers from clean.sh"
 [ -s "$OS_CALL" ] || fail "could not extract the oseries call site from clean.sh"

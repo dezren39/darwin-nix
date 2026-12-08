@@ -602,6 +602,7 @@ oc_load_session_dirs() {
   OC_SESSION_DIRS_FILE="$(mktemp /tmp/clean-session-dirs.XXXXXX)" || return 1
   OC_SESSION_ANCESTORS_FILE="$(mktemp /tmp/clean-session-ancestors.XXXXXX)" || return 1
   OC_ONE_BY_ONE_LOG="$(mktemp /tmp/clean-named-singly.XXXXXX)" || return 1
+  trap 'oc_cleanup_tmpfiles; rm -f "$OC_SESSION_DIRS_FILE.raw"' EXIT   # the repository half widens this trap
   : >"$OC_SESSION_DIRS_FILE.raw"
   # OpenCode keeps sessions in opencode.db (and opencode-v2/-next.db on
   # other channels), in `session` and/or `session_v2` depending on its
@@ -645,7 +646,6 @@ oc_load_session_dirs() {
   done <"$OC_SESSION_DIRS_FILE.raw"
   rm -f "$OC_SESSION_DIRS_FILE.raw"
   OC_SESSION_DIRS_OK=1
-  trap oc_cleanup_tmpfiles EXIT   # the repository half widens this trap
 }
 oc_worktree_locked() { # <path> -> 0 when locked OR when that cannot be read
   local gd
@@ -742,13 +742,15 @@ oc_session_reason() {
     [ -n "$p" ] || continue
     # A session directory at or inside <path>: <path> is one of its ancestors.
     grep -qxF -- "$p" "$OC_SESSION_ANCESTORS_FILE" 2>/dev/null; rc=$?
-    [ "$rc" -eq 1 ] || { echo "an OpenCode session uses it or a directory inside it"; return 0; }
+    [ "$rc" -eq 0 ] && { echo "an OpenCode session uses it or a directory inside it"; return 0; }
+    [ "$rc" -eq 1 ] || { echo "session directories could not be checked"; return 0; }
     # A session directory above <path> (broad roots excluded).
     ancs=(); a="$p"
     while :; do a="${a%/*}"; [ -n "$a" ] || break; ancs+=("$a"); done
     if [ "${#ancs[@]}" -gt 0 ] && [ -s "$OC_SESSION_DIRS_FILE" ]; then
       printf '%s\n' "${ancs[@]}" | grep -qxFf - "$OC_SESSION_DIRS_FILE" 2>/dev/null; rc=$?
-      [ "$rc" -eq 1 ] || { echo "it is inside an OpenCode session's directory"; return 0; }
+      [ "$rc" -eq 0 ] && { echo "it is inside an OpenCode session's directory"; return 0; }
+      [ "$rc" -eq 1 ] || { echo "session directories could not be checked"; return 0; }
     fi
   done
   return 1
@@ -775,17 +777,30 @@ oc_protected_reason() {
 # every directory between it and the nearest broad root, so a tree inside a
 # named or locked tree (a nested repo, a review copy's src/) is covered too.
 # The session rule already covers ancestors; this adds locks and names.
+# The walk stays inside the caller's home (the notes cite trees there; a
+# walk through /private/var/folders or /tmp would meet names like "T" and
+# "tmp" and keep everything), stops at the broad roots and at an
+# OpenChamber project-ID directory (worktree/<id>/, which the notes cite as
+# a whole), and judges only names of 3+ characters (shorter ones, such as
+# ~/go, would otherwise count as named and protect every tree below them).
 oc_path_protected() {
-  local path="${1%/}" mode="${2:-}" a stop
+  local path="${1%/}" mode="${2:-}" a stop name
   oc_protected_reason "$path" "$mode" && return 0
+  case "$path" in "$CALLER_USER_HOME"/*) ;; *) return 1 ;; esac
   stop=" $CALLER_USER_HOME $CALLER_USER_HOME/git $OC_SHARE_DIR $OC_SHARE_DIR/tmp $OC_SHARE_DIR/tmp/opencode $OC_SHARE_DIR/worktree / "
   a="$path"
   while :; do
     a="${a%/*}"
     [ -n "$a" ] || return 1
     case "$stop" in *" $a "*) return 1 ;; esac
+    case "$a" in
+      "$OC_SHARE_DIR/worktree"/*/*) ;;
+      "$OC_SHARE_DIR/worktree"/*) return 1 ;;
+    esac
     if oc_worktree_locked "$a"; then echo "it is inside a locked git worktree ($a)"; return 0; fi
-    if oc_named_in_notes "${a##*/}"; then echo "it is inside a tree the notes name ($a)"; return 0; fi
+    name="${a##*/}"
+    [ "${#name}" -ge 3 ] || continue
+    if oc_named_in_notes "$name"; then echo "it is inside a tree the notes name ($a)"; return 0; fi
   done
 }
 oc_cleanup_tmpfiles() {
@@ -1031,26 +1046,34 @@ print_unknown_scratch_report() {
 # this, its only, call site (#1270): warn now and record the failure.
 # --only-tmpdir exits immediately; a full run exits after the remaining sweeps
 # and final report.
-run_tmpdir_sweep() {
-  local _tmpdir_status=0 _d _r _vf
-  # --tmpdir empties every per-user temp dir, which no other guard can see
-  # into. Refuse while any existing OpenCode session directory resolves to a
-  # place under it (a real, non-symlink T/opencode holding worktrees).
+# tmpdir_sweep_refusal -- prints why --tmpdir must not run and returns 0,
+# or returns 1. --tmpdir empties every per-user temp dir, where no other
+# guard can see: refuse while an OpenCode session directory resolves under
+# it, or while a real (non-symlink) T/opencode there holds a git worktree.
+tmpdir_sweep_refusal() {
+  local _d _r _vf _oc
   oc_load_session_dirs
-  if [ "$OC_SESSION_DIRS_OK" != "1" ]; then
-    warn "/private/var/folders sweep refused: OpenCode session directories could not be read"
-    outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "session directories unknown"
-    return 0
-  fi
+  if [ "$OC_SESSION_DIRS_OK" != "1" ]; then echo "OpenCode session directories could not be read"; return 0; fi
   _vf="$(oc_resolve_dir "$VAR_FOLDERS_ROOT")" || _vf="$VAR_FOLDERS_ROOT"
   while IFS= read -r _d; do
     _r="$(oc_resolve_dir "$_d")" || continue
-    case "$_r" in "$_vf"/*)
-      warn "/private/var/folders sweep refused: an OpenCode session works in $_r"
-      outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "a session works under it"
-      return 0 ;;
-    esac
+    case "$_r" in "$_vf"/*) echo "an OpenCode session works in $_r"; return 0 ;; esac
   done <"$OC_SESSION_DIRS_FILE"
+  for _oc in "$VAR_FOLDERS_ROOT"/*/*/T/opencode; do
+    [ -d "$_oc" ] && [ ! -L "$_oc" ] || continue
+    if [ -n "$(find "$_oc" -maxdepth 3 -name .git -print -quit 2>/dev/null)" ]; then
+      echo "$_oc holds a git worktree"; return 0
+    fi
+  done
+  return 1
+}
+run_tmpdir_sweep() {
+  local _tmpdir_status=0 _why
+  if _why="$(tmpdir_sweep_refusal)"; then
+    warn "/private/var/folders sweep refused: $_why"
+    outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "$_why"
+    return 0
+  fi
   bash "$SELF_DIR/var-folders-clean.sh" "$VAR_FOLDERS_ROOT" || _tmpdir_status=$?
   if [ "$_tmpdir_status" -ne 0 ]; then
     warn "/private/var/folders sweep failed: var-folders-clean.sh could not delete everything (see above)"
@@ -1077,6 +1100,11 @@ fi
 if [ "$ONLY_TMPDIR" = "1" ]; then
   echo "🧻 --only-tmpdir: running just the /private/var/folders sweep"
   if [ "$DRY_RUN" = "1" ]; then
+    if _why="$(tmpdir_sweep_refusal)"; then
+      warn "/private/var/folders sweep would be refused: $_why"
+      outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "$_why"
+      outcome_finish
+    fi
     echo "  would clear /private/var/folders (keeping zz)"
     exit 0
   fi
@@ -1933,7 +1961,12 @@ echo "🧻 /private/var/folders"
 if [ "$CLEAN_TMPDIR" != "1" ]; then
   info "/private/var/folders skipped (pass --tmpdir to clear it; ~350 MB, wipes live \$TMPDIR)"
 elif [ "$DRY_RUN" = "1" ]; then
-  echo "  would clear /private/var/folders (keeping zz)"
+  if _why="$(tmpdir_sweep_refusal)"; then
+    warn "/private/var/folders sweep would be refused: $_why"
+    outcome_fail "var-folders-sweep" "live-work guard" "$VAR_FOLDERS_ROOT" 1 "$_why"
+  else
+    echo "  would clear /private/var/folders (keeping zz)"
+  fi
 else
   # Shared with --only-tmpdir (see run_tmpdir_sweep above): a failure
   # here is remembered and the run exits non-zero at the very end,
@@ -2560,9 +2593,6 @@ if [ -z "$TARGET_PATH" ]; then
     info "opencode/ root scratch skipped (pass --opencode-root-scratch to sweep it, --dry-run first recommended)"
   fi
 fi
-# Every name above should have been settled by the one batched search; a
-# nonzero count means each of those names cost its own scan of the notes.
-info "notes check: $(LC_ALL=C sort -u "$OC_ONE_BY_ONE_LOG" 2>/dev/null | awk 'END { print NR }') names searched one by one"
 
 
 # Recovery only: caller-repository maintenance runs as CALLER_USER, so this
@@ -2727,6 +2757,10 @@ fi
 fi  # DO_REPOS
 
 # ---------------------------------------------------------------------------
+# Every name the live-work guard asked about should have been settled by a
+# batched search; a nonzero count means each such name cost its own ~9 s
+# scan of the notes.
+[ -n "$OC_ONE_BY_ONE_LOG" ] && info "notes check: $(LC_ALL=C sort -u "$OC_ONE_BY_ONE_LOG" 2>/dev/null | awk 'END { print NR }') names searched one by one"
 DISK_FREE_END="$(get_free_bytes)"
 echo ""
 echo "📏 Free disk before clean: $(human_size "${DISK_FREE_START:-0}")"

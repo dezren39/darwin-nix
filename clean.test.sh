@@ -516,6 +516,27 @@ case "$ERR" in
   *) fail "--tmpdir did not name the session refusal (got: $ERR)" ;;
 esac
 [ -f "$vf3/aa/bb/T/opencode/work/file" ] && echo "ok: the refused --tmpdir sweep deleted nothing" || fail "the refused --tmpdir sweep deleted the session's files"
+# The dry run must tell the same story as the real run.
+export HOME="$tmpdir_home" VAR_FOLDERS_ROOT="$vf3"
+run --only-tmpdir --no-sudo --dry-run
+export HOME="$orig_home_vf3"
+unset VAR_FOLDERS_ROOT
+[ "$STATUS" -ne 0 ] || fail "--tmpdir --dry-run with a session under the root exited 0 (want non-zero, like the real run)"
+case "$ERR" in
+  *"sweep would be refused: an OpenCode session works in"*) echo "ok: --tmpdir --dry-run reports the refusal the real run makes" ;;
+  *) fail "--tmpdir --dry-run did not report the refusal (got: $ERR / $OUT)" ;;
+esac
+# No session, but a real (non-symlink) T/opencode holding a git worktree.
+vf4="$TMP_ROOT/varfolders-worktree"
+mkdir -p "$vf4/aa/bb/T/opencode/wt/.git" "$vf4/zz"
+tmpdir_home2="$TMP_ROOT/tmpdir-home2"
+mkdir -p "$tmpdir_home2"
+export HOME="$tmpdir_home2" VAR_FOLDERS_ROOT="$vf4"
+run --only-tmpdir --no-sudo
+export HOME="$orig_home_vf3"
+unset VAR_FOLDERS_ROOT
+[ "$STATUS" -ne 0 ] && [ -d "$vf4/aa/bb/T/opencode/wt/.git" ] && echo "ok: --tmpdir refuses while a real T/opencode holds a worktree" \
+  || fail "--tmpdir swept a real T/opencode holding a worktree (status $STATUS, stderr: $ERR)"
 
 # ─── Live-work guard: the repository half never deletes live work ────
 # This Mac runs 20-30 agent sessions at once, each in a worktree under
@@ -542,7 +563,9 @@ esac
 #            (+ .venv; lsof reports a holder)
 #   removed: wt-free (clean, pushed, idle, unprotected -- although a session
 #            row names the worktree ROOT, a broad root that protects
-#            nothing), wt-unpushed/.venv, tmp/opencode/loose-old.txt
+#            nothing), wt-unpushed/.venv, tmp/opencode/loose-old.txt, and
+#            <project id>/inner3/.venv (the notes name the OpenChamber
+#            project-ID dir, which must not protect every worktree in it)
 #   and the notes check settled every name in its one batched search.
 # Mutation check (run when written): against the pre-guard clean.sh the
 # kept cases above are deleted or moved and this section fails.
@@ -569,15 +592,16 @@ lw_git -C "$LW_HOME/git/main" add .gitignore src.txt
 lw_git -C "$LW_HOME/git/main" commit -qm init || fail "live-work fixture: commit failed"
 lw_git -C "$LW_HOME/git/main" remote add origin "$LW_REMOTE"
 lw_git -C "$LW_HOME/git/main" push -q origin HEAD:main 2>/dev/null || fail "live-work fixture: push failed"
-for b in wt-session wt-free wt-locked wt-named inner wt-sessinside inner2 wt-held; do
+for b in wt-session wt-free wt-locked wt-named inner wt-sessinside inner2 wt-held inner3; do
   lw_git -C "$LW_HOME/git/main" branch -q "$b"
   lw_git -C "$LW_HOME/git/main" push -q origin "$b" 2>/dev/null || fail "live-work fixture: push $b failed"
 done
 for b in wt-session wt-free wt-locked wt-named wt-sessinside wt-held; do
   lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/$b" "$b" 2>/dev/null || fail "live-work fixture: worktree $b failed"
 done
-mkdir -p "$LW_WT/sessabove"
+mkdir -p "$LW_WT/sessabove" "$LW_WT/0123456789abcdef0123456789abcdef01234567"
 lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/sessabove/inner" inner2 2>/dev/null || fail "live-work fixture: worktree sessabove/inner failed"
+lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/0123456789abcdef0123456789abcdef01234567/inner3" inner3 2>/dev/null || fail "live-work fixture: worktree 0123456789abcdef0123456789abcdef01234567/inner3 failed"
 # A repo the notes name, holding a nested repo of its own.
 for r in named-proj named-proj/sub/nested; do
   mkdir -p "$LW_HOME/git/$r"
@@ -598,12 +622,12 @@ lw_git -C "$LW_HOME/git/main" branch -q wt-unpushed
 lw_git -C "$LW_HOME/git/main" worktree add -q "$LW_WT/wt-unpushed" wt-unpushed 2>/dev/null || fail "live-work fixture: worktree wt-unpushed failed"
 lw_git -C "$LW_WT/wt-unpushed" commit -q --allow-empty -m local-only || fail "live-work fixture: local commit failed"
 lw_git -C "$LW_HOME/git/main" worktree lock "$LW_WT/wt-locked" || fail "live-work fixture: lock failed"
-for d in wt-session wt-free wt-locked wt-named wt-unpushed container/inner wt-sessinside sessabove/inner wt-held; do
+for d in wt-session wt-free wt-locked wt-named wt-unpushed container/inner wt-sessinside sessabove/inner wt-held 0123456789abcdef0123456789abcdef01234567/inner3; do
   mkdir -p "$LW_WT/$d/.venv/lib"; echo x > "$LW_WT/$d/.venv/lib/mod.py"
 done
 echo old > "$LW_OC/tmp/opencode/loose-old.txt"
 mkdir -p "$LW_OC/tmp/opencode/dir-named"; echo a > "$LW_OC/tmp/opencode/dir-named/a.txt"
-echo "worktree wt-named, tmp/opencode/dir-named and git/named-proj are cited here" > "$LW_OC/lead/notes.md"
+echo "worktree wt-named, tmp/opencode/dir-named, git/named-proj and project 0123456789abcdef0123456789abcdef01234567 are cited here" > "$LW_OC/lead/notes.md"
 # Everything dated 2020, except the fresh file and the notes written below.
 find "$LW_HOME" -mindepth 1 -exec touch -h -t 202001010000 {} + 2>/dev/null
 echo fresh > "$LW_OC/tmp/opencode/loose-fresh.txt"
@@ -627,8 +651,8 @@ if command -v sqlite3 >/dev/null 2>&1; then
   unset VAR_FOLDERS_ROOT
   [ "$STATUS" -eq 0 ] || fail "live-work run exited $STATUS (want 0, stderr: $ERR)"
   case "$OUT" in
-    *"3 repos, 9 worktrees"*) echo "ok: live-work run discovery stayed inside the fixture HOME" ;;
-    *) fail "live-work run discovery was not the fixture's 3 repos and 9 worktrees (got: $OUT)" ;;
+    *"3 repos, 10 worktrees"*) echo "ok: live-work run discovery stayed inside the fixture HOME" ;;
+    *) fail "live-work run discovery was not the fixture's 3 repos and 10 worktrees (got: $OUT)" ;;
   esac
   for k in wt-session wt-locked wt-named wt-sessinside sessabove/inner wt-held; do
     [ -d "$LW_WT/$k/.venv" ] && echo "ok: $k keeps its .venv" || fail "$k lost its .venv (live-work guard)"
@@ -653,6 +677,8 @@ if command -v sqlite3 >/dev/null 2>&1; then
     || fail "control: the unprotected worktree's .venv was not removed"
   [ ! -e "$LW_OC/tmp/opencode/loose-old.txt" ] && echo "ok: control: an idle, unprotected loose file is removed" \
     || fail "control: the idle unprotected loose file was not removed"
+  [ ! -e "$LW_WT/0123456789abcdef0123456789abcdef01234567/inner3/.venv" ] && echo "ok: a named OpenChamber project dir does not protect every worktree in it" \
+    || fail "a named OpenChamber project-ID dir protected the idle .venv of a worktree inside it"
   case "$OUT" in
     *"keeping (an OpenCode session uses it"*"wt-session"*) echo "ok: the session keep names its reason" ;;
     *) fail "the session keep did not name its reason (got: $OUT)" ;;
@@ -2383,6 +2409,13 @@ echo c > "$COLIMA_HOME/Library/Caches/someapp/c"
 echo l > "$COLIMA_HOME/Library/Logs/OneDrive/old.odl"
 echo k > "$COLIMA_HOME/Library/Logs/OneDrive/general.keystore"
 echo l > "$COLIMA_HOME/Library/Logs/OtherApp/old.log"
+# A stale postgres cluster in a var-folders T dir, and notes that exist: the
+# guard's walk up the tree must not judge "T" (or any name under 3
+# characters, or anything outside HOME) as named and keep it forever.
+mkdir -p "$COLIMA_TEST/vf/aa/bb/T/pgscratch" "$COLIMA_HOME/.local/share/opencode/lead"
+echo 16 > "$COLIMA_TEST/vf/aa/bb/T/pgscratch/PG_VERSION"
+echo "notes about something else entirely" > "$COLIMA_HOME/.local/share/opencode/lead/notes.md"
+find "$COLIMA_TEST/vf" -mindepth 1 -exec touch -h -t 202001010000 {} +
 find "$COLIMA_HOME/Library" "$COLIMA_HOME/.local" -mindepth 1 -exec touch -h -t 202001010000 {} +
 sqlite3 "$COLIMA_HOME/.local/share/opencode/opencode.db" \
   "create table session_v2(directory text, time_archived integer);
@@ -2485,6 +2518,7 @@ expect_plan no 'general\.keystore' "OneDrive's keystore beside its logs is never
 expect_plan no 'OtherApp/old\.log' "another app's log is never offered"
 expect_plan yes 'would delete: .*/opencode/tmp/opencode-free$' "an idle tool-named scratch entry is offered"
 expect_plan no 'would delete: .*/opencode/tmp/opencode-sess$' "a tool-named scratch entry a session works in is never offered"
+expect_plan yes 'would remove \(postgres data dir, idle .*/T/pgscratch$' "a stale postgres cluster in a var-folders T dir is still offered"
 
 # ─── #1902: dead-cask extraction spans multi-word app names ─────────────
 # The dead-cask check extracted the installed app path from `brew info`

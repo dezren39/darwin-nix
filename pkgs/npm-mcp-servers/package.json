@@ -3,7 +3,7 @@
   "private": true,
   "description": "MCP servers that are only published to npm; built by default.nix from this lockfile.",
   "dependencies": {
-    "chrome-devtools-mcp": "1.15.0",
+    "chrome-devtools-mcp": "1.16.0",
     "mcp-remote": "0.18.0"
   }
 }

@@ -8,6 +8,7 @@ import assert from "node:assert/strict"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const ROOT = await mkdtemp(join(tmpdir(), "tool-definitions-test-"))
 
@@ -81,6 +82,40 @@ const fixtureDir = async (name, files) => {
 }
 
 console.log("\n# tool-definitions: loading and aliases")
+
+await test("stale v1 shell/subagent descriptions never replace upstream v2 tools", async () => {
+  const dir = await fixtureDir("stale-v1", [
+    ["bash.txt", "${intro}\nOS: ${os}"],
+    ["task.txt", "Use the Task tool with subagent_type and task_id"],
+    ["grep.txt", "VALID GREP BODY"],
+  ])
+  const plugin = await loadPlugin(dir)
+  const { ctx, rec } = makeCtx()
+  const warns = await captureWarns(async () => plugin.setup(ctx))
+  assert.equal(rec.updates.has("shell"), false)
+  assert.equal(rec.updates.has("subagent"), false)
+  assert.equal(rec.updates.get("grep"), "VALID GREP BODY", "positive control")
+  assert.equal(warns.length, 2)
+  for (const hook of rec.hooks.values()) {
+    const event = { tools: { shell: { description: "V2 shell" }, subagent: { description: "V2 child\nAvailable subagents: general" } } }
+    hook(event)
+    assert.equal(event.tools.shell.description, "V2 shell")
+    assert.equal(event.tools.subagent.description, "V2 child\nAvailable subagents: general")
+  }
+})
+
+await test("v2-named files also reject stale templates and legacy task fields", async () => {
+  const dir = await fixtureDir("stale-v2", [
+    ["shell.txt", "${commandSection}"],
+    ["subagent.txt", "subagent_type task_id"],
+  ])
+  const plugin = await loadPlugin(dir)
+  const { ctx, rec } = makeCtx()
+  const warns = await captureWarns(async () => plugin.setup(ctx))
+  assert.equal(rec.transforms, 0)
+  assert.equal(rec.hooks.size, 0)
+  assert.equal(warns.length, 2)
+})
 
 await test("v1 alias files map to v2 ids; plain files keep their id; bodies untrimmed", async () => {
   const dir = await fixtureDir("basic", [
@@ -191,6 +226,26 @@ await test("a directory named *.txt is skipped; its valid neighbours still load 
 })
 
 console.log("\n# tool-definitions: session reapply hooks")
+
+await test("shipped assets deliver v2 fields and preserve dynamic child lists", async () => {
+  const plugin = await loadPlugin(fileURLToPath(new URL("../tool-definitions/", import.meta.url)))
+  const { ctx, rec } = makeCtx()
+  const warns = await captureWarns(async () => plugin.setup(ctx))
+  assert.deepEqual(warns, [])
+  assert.ok(rec.updates.get("shell").startsWith("Run terminal commands"))
+  assert.ok(rec.updates.get("subagent").includes("Use sessionID"))
+  assert.ok(rec.updates.get("subagent").includes("verify its claims/tests yourself"))
+  for (const id of ["shell", "subagent"]) {
+    assert.doesNotMatch(rec.updates.get(id), /\$\{|\bsubagent_type\b|\btask_id\b|\bTask tool\b/)
+  }
+  for (const hook of rec.hooks.values()) {
+    const description = rec.updates.get("subagent") + "\nAvailable subagents: general, explore"
+    const event = { tools: { shell: { description: "zsh" }, subagent: { description } } }
+    hook(event)
+    assert.ok(event.tools.shell.description.startsWith("Run terminal commands"))
+    assert.equal(event.tools.subagent.description, description)
+  }
+})
 
 await test("reapply restores a clobbered description and leaves an appended list intact", async () => {
   const dir = await fixtureDir("reapply", [

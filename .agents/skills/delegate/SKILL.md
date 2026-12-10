@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Load before launching two or more subagents or sessions, any subagent in the background, or a separate session for part of the work, and when choosing which model or pool a subagent or session should run on. Covers this machine's pools (small, speed, scout, workhorse, specialist, summit, background) and direct models; inline vs subagent vs background subagent vs nested subagents vs a separate OpenChamber session with its own worktree; fan-out shapes (a summit lead with area sessions, a cheap supervisor over strong workers); and supervising them through comms until every result is verified. Use to split or fan out work across agents, run research or review passes in parallel or in the background, hand an area to its own session or branch, let subagents launch subagents, or pick summit, workhorse or a fast model for a piece. Not for changing the pools (routing-config) or a repository's PR and merge rules (its own skill, such as operations-portal's orchestrate).
+description: "Load before multiple agents, background children, separate work sessions or choosing worker models. For pool edits use routing-config."
 ---
 
 # Delegate: models, subagents and sessions

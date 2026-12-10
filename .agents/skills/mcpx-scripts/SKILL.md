@@ -1,6 +1,6 @@
 ---
 name: mcpx-scripts
-description: "Do multi-step MCP work in one script instead of many tool calls on this machine, and save it to rerun: mcpx_exec and saved `mcpx run` scripts that combine Jira/Confluence, Datadog, Azure, Kubernetes, AWS, GitHub, browsers and code search with shell programs (gh, az, kubectl, git), and Code Mode (execute) scripts for sessions, comms, OpenChamber and GitHub. Also adding an MCP server, CLI adapter or OpenAPI service to mcpx, and fixing an MCP call that fails inside a script (a program not found on its PATH, or a 45-second wait ending in 'not confirmed'). Use when a task needs three or more tool calls or would turn several MCP calls into one step, mixes MCP and shell steps, should be saved to rerun later (a query, a report, a check), or needs a service no MCP namespace covers yet (Argo CD, say)."
+description: "Script 3+ MCP calls, mixed MCP/shell or repeatable reports; add MCP servers/CLI adapters; debug script PATH and approval failures."
 ---
 
 # mcpx scripts and servers

@@ -1,20 +1,16 @@
 # tool-definitions
 
-Verbatim copies of opencode's built-in tool descriptions, applied by
-`../plugins/tool-definitions.ts` through the `tool.definition` plugin hook.
-A filename matching a tool id replaces that tool's description wholesale.
+Local description assets applied by `../plugins/tool-definitions.ts` through
+OpenCode v2 registry transforms and session hooks. They override descriptions,
+not schemas or permissions. Delete an asset to use the installed description.
 
-**Sourced from opencode `1.18.31+e03db9b`** — the rev pinned in `flake.lock`.
-Verify against the running binary after any flake update; these descriptions do
-drift between releases (todowrite changed 9 lines between 1.18.21 and 1.18.31).
+`shell.txt` and `subagent.txt` are concise v2 guidance, rewritten 2026-12-10.
+The loader accepts old filename aliases (`bash`, `task`) but rejects unexpanded
+templates and legacy Task fields for these tools, leaving upstream text intact.
+Subagent's dynamically appended available-agent list is preserved. Other assets
+are older copies from 1.18.31; do not assume they match the installed runtime.
+`todowrite` is a no-op if that tool is absent; missing files do not deny tools.
 
-    just opencode-tooldefs-check
-
-Only tools this config actually sends are tracked. Excluded on purpose:
-
-- `read`, `lsp`, `plan-enter`, `plan-exit` — denied in opencode.jsonc
-- `apply_patch` — registry.ts only sends it to `gpt-*` models; Claude models get
-  `edit` and `write` instead
-
-A file byte-identical to upstream is a no-op. Delete one to fall back to
-whatever the installed opencode ships.
+Run `node plugins/tool-definitions.test.mjs` for isolated loader/hook regressions.
+No service starts, actual tool calls or live configuration edits occur. These
+tests are not a captured provider-request schema or a live rollout check.

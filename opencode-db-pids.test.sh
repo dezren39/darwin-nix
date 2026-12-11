@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regression test for opencode_pids() in opencode-db-vacuum.sh and
-# opencode-db-prune.sh.
+# opencode-db-prune.sh (the function itself lives in lib/opencode-db.sh
+# since #2456; both scripts source that single copy).
 #
 # opencode_pids reads `ps -eo pid,ppid,args` and filters it in awk. This
 # test shadows ps with synthetic rows and checks which pids come back:
@@ -62,9 +63,16 @@ for script in "${scripts[@]}"; do
 
   # Shadow ps with the fixture, then load opencode_pids from the script
   # under test. $$ inside the function still names this test shell (the
-  # main script pid), matching the fixture's self row.
+  # main script pid), matching the fixture's self row. Since #2456 the
+  # definition lives in lib/opencode-db.sh, which both scripts source:
+  # extract it from the script when defined there, else from the lib
+  # beside the script -- either way this loop still drives both scripts.
   ps() { cat "$fixture"; }
-  eval "$(awk '/^opencode_pids\(\) \{/,/^\}/' "$script")"
+  pids_src=$(awk '/^opencode_pids\(\) \{/,/^\}/' "$script")
+  if [ -z "$pids_src" ]; then
+    pids_src=$(awk '/^opencode_pids\(\) \{/,/^\}/' "$(dirname "$script")/lib/opencode-db.sh")
+  fi
+  eval "$pids_src"
   got=$(opencode_pids | sort -n)
   unset -f ps
   rm -f "$fixture"

@@ -38,6 +38,7 @@ code-install-extensions.sh
 code-install-extensions.test.sh
 context7-login.test.sh
 gc-root-activation.test.sh
+git-discover-repos.test.sh
 git-safe-directory.test.sh
 install-determinate-nix.test.sh
 install-vscode-patch-agent.sh
@@ -46,9 +47,12 @@ mcpx-agent-restart.test.sh
 openchamber-deploy.test.sh
 opencode-db-args.test.sh
 opencode-db-backup-prune.sh
+opencode-db-backup-prune.test.sh
 opencode-db-backup.sh
+opencode-db-backup.test.sh
 opencode-db-pids.test.sh
 opencode-db-prune.sh
+opencode-db-prune.test.sh
 opencode-db-vacuum.sh
 opencode-db-vacuum.test.sh
 opencode-notifier-deploy.test.sh
@@ -69,10 +73,13 @@ rebuild-backup-zed.test.sh
 rebuild-staging.test.sh
 rebuild.sh
 search.sh
+search.test.sh
 simple-rebuild-phase-build.test.sh
 simple-rebuild-token-race.test.sh
 simple-rebuild.sh
 simple-rebuild.test.sh
+spotlight-exclude-artifacts.test.sh
+symlink-scripts.test.sh
 symlinker.sh
 tests/failing-jobs-extraction.sh
 tests/fmt-tidy-propagation.sh

@@ -1,6 +1,6 @@
 ---
 name: merge-first
-description: "Merge-first mode: open a PR, request a Copilot review, merge it immediately without waiting for checks or review, and move straight on to the next goal. Findings are collected in a tracking issue and handed off at the end. ONLY when the user explicitly asks for this mode. Never the default. If the repository requires approving reviews, get the user's explicit approval to override before every admin merge."
+description: "Only on explicit request: merge PRs immediately, request Copilot review and track findings. Ask before overriding required approvals."
 ---
 
 # Merge-first mode

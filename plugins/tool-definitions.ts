@@ -1,38 +1,8 @@
-// Vendors opencode's built-in tool descriptions into this repo so they can be
-// edited, reviewed, and diffed like any other prompt asset.
-//
-// OpenCode v2 plugin shape: `export default { id, setup(ctx) }`. Two v2
-// mechanisms carry the override:
-//
-//   1. ctx.tool.transform(editor => editor.update(id, ...)) replaces the base
-//      description stored in the tool registry. This is what GET tool listings
-//      and every later hook start from.
-//   2. Some built-ins rebuild their description per request in a session
-//      `context` / `compaction` / `generate` hook (core/src/tool/plugin/shell.ts
-//      overwrites `shell` wholesale with the detected shell name;
-//      subagent.ts appends "Available subagents:" to whatever the base is). So
-//      a registry edit alone is clobbered for `shell`. The session hook below
-//      re-applies the override only when the final text no longer starts with
-//      it, which restores `shell` and leaves subagent's appended agent list
-//      intact — the same "replace the base, keep the agent list" result the v1
-//      `tool.definition` hook gave for `task`.
-//
-// Limits, re-checked against v2:
-//   - v1's hook saw only { toolID }, so overrides were global. v2's session
-//     `context` event carries `agent`, so per-agent overrides are now possible;
-//     this port deliberately stays global to preserve behavior.
-//   - v1 ran before describeTask appended the agent list. v2 has the same
-//     ordering effect (subagent appends in its context hook after the base), so
-//     overriding the subagent tool still replaces the base text but not the
-//     agent list.
-//   - v2 renamed tools: `bash` is `shell`, `task` is `subagent`. Files named for
-//     the v1 IDs are mapped through ALIASES so existing files keep working; a
-//     file named for the v2 ID wins. `todowrite` has no v2 built-in, so its
-//     file is a no-op (update() ignores missing IDs).
-//
-// A file that exactly matches upstream is a no-op by definition, so leaving
-// unmodified copies here is harmless and keeps the full set reviewable. Delete
-// a file to fall back to whatever the installed opencode ships.
+// Local description assets for OpenCode v2; these are not verbatim upstream.
+// Registry transform sets the base. Session hooks restore shell's rebuilt text
+// but leave subagent's appended agent list intact when our base is still there.
+// Keep compatibility aliases, but reject v1 templates/fields rather than emit
+// broken instructions. See tool-definitions/README.md and the paired tests.
 
 import { readdirSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -69,6 +39,13 @@ function load() {
       if (!body.trim()) continue
       const name = file.slice(0, -4)
       const id = ALIASES[name] ?? name
+      // Old 1.18.31 assets were injected verbatim into v2 requests (#audit,
+      // 2026-12-10). Invalid assets must leave the upstream description intact.
+      if ((id === "shell" || id === "subagent") &&
+          (/\$\{[^}]+\}/.test(body) || /\b(?:subagent_type|task_id)\b|\bTask tool\b/.test(body))) {
+        console.warn(`tool-definitions: skipping stale v1 ${file}; using upstream v2 description`)
+        continue
+      }
       // A file named for the v2 ID beats one named for its v1 alias.
       if (id !== name && overrides.has(id)) continue
       overrides.set(id, body)

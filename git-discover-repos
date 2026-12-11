@@ -446,8 +446,8 @@ fi
         for root in "${bare_roots[@]}"; do
           [[ "$hit" < "${root}0" ]] && open+=("$root")
         done
-        bare_roots=(${open[@]+"${open[@]}"})
-        for root in ${bare_roots[@]+"${bare_roots[@]}"}; do
+        bare_roots=("${open[@]+"${open[@]}"}")
+        for root in "${bare_roots[@]+"${bare_roots[@]}"}"; do
           case "$hit" in "$root"/*) continue 2 ;; esac
         done
       fi

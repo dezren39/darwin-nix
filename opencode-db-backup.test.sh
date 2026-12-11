@@ -187,7 +187,7 @@ printf '%s' "$out" | grep -q 'would delete:' && fail "pruner sees a phantom back
 
 # --- final re-read fails (#2032) ---------------------------------------
 # Stub sqlite3 that delegates to the real binary except for the second
-# read of the staged copy (file:.../.partial.*/opencode.db?mode=ro): the first such
+# read of the staged copy (-readonly .../.partial.*/opencode.db): the first such
 # read is the content check, the second is the final re-read. Failing
 # exactly the final re-read must publish nothing and print no success
 # line, so exit status and output cannot disagree.
@@ -197,7 +197,7 @@ printf '%s' "$out" | grep -q 'would delete:' && fail "pruner sees a phantom back
   echo 'if [ -f "$OPENCODE_DB_TEST_COUNT" ]; then n="$(cat "$OPENCODE_DB_TEST_COUNT")"; fi'
   echo 'for arg in "$@"; do'
   echo '  case "$arg" in'
-  echo '    file:*/.partial.*/opencode.db\?mode=ro)'
+  echo '    */.partial.*/opencode.db)'
   echo '      n=$((n + 1))'
   echo '      echo "$n" > "$OPENCODE_DB_TEST_COUNT"'
   echo '      if [ "$n" -eq 2 ]; then echo "stub sqlite3: forced final re-read failure" >&2; exit 9; fi'
@@ -278,6 +278,25 @@ grep -q '^backup: ' "$WORK/conc-b.out" || fail "concurrent run B printed no succ
 [ "$(ts_dirs "$D/backup")" -eq 2 ] || fail "concurrent runs published $(ts_dirs "$D/backup") timestamp dirs, expected 2"
 [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "concurrent runs left a staging dir behind"
 [ "$failures" -eq "$before" ] && ok "two concurrent backups stage privately and both publish"
+
+# --- database path with shell metacharacters (#2491) -------------------
+# A valid database path may contain a double quote and shell
+# metacharacters. No path is interpolated into sqlite input, so the
+# run must back up normally and the injected command must not run:
+# no INJECTED file may appear in the working directory.
+before=$failures
+D="$WORK/quoted\"; touch INJECTED; echo \""
+make_db "$D"
+rm -f ./INJECTED
+out="$(run_backup "$D" "$WORK/cp-ok")"
+rc=$?
+[ "$rc" -eq 0 ] || fail "quoted-path run exited $rc: $out"
+printf '%s' "$out" | grep -q '^backup: ' || fail "quoted-path run printed no success line: $out"
+[ ! -e ./INJECTED ] || fail "quoted-path run executed the injected command (INJECTED exists)"
+[ "$(ts_dirs "$D/backup")" -eq 1 ] || fail "quoted-path run left $(ts_dirs "$D/backup") timestamp dirs, expected 1"
+[ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "quoted-path run left a staging dir behind"
+rm -f ./INJECTED
+[ "$failures" -eq "$before" ] && ok "a database path with quotes and shell metacharacters backs up without executing them"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-db-backup tests passed"

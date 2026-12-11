@@ -608,6 +608,38 @@ rec {
               bash tests/fmt-tidy-propagation.sh
               touch $out
             '';
+        # #2455: tests/plannotator-setup-digest.sh is the only test of
+        # the pinned plannotator-setup installer digest in
+        # systemPackages.nix, but nothing ran it: no flake check,
+        # workflow or recipe referenced it, so a regression in the
+        # digest gate around the plannotator.ai/install.sh execution
+        # would go unnoticed. Wire it here following the
+        # fmt-tidy-propagation-tests pattern: stage systemPackages.nix
+        # at the root and the script under tests/ (the layout it
+        # computes its paths from), and rewrite the env-bash shebang
+        # to the store bash, which is the only interpreter the build
+        # sandbox guarantees.
+        plannotator-setup-digest-tests =
+          pkgs.runCommandLocal "plannotator-setup-digest-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.gnused
+                pkgs.gnugrep
+              ];
+            }
+            ''
+              mkdir -p tests
+              cp ${./systemPackages.nix} systemPackages.nix
+              cp ${./tests/plannotator-setup-digest.sh} tests/plannotator-setup-digest.sh
+              chmod u+w systemPackages.nix tests/plannotator-setup-digest.sh
+              sed -i "s|#!/usr/bin/env bash|#!${pkgs.bash}/bin/bash|g" tests/plannotator-setup-digest.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              bash tests/plannotator-setup-digest.sh
+              touch $out
+            '';
         # #1887: tests/failing-jobs-extraction.sh pins the main-broken
         # watcher's failing-jobs extraction (`.github/scripts/
         # failing-jobs.sh`) against saved jobs-JSON pages, so a copy

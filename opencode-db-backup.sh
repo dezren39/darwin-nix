@@ -88,7 +88,9 @@ staging="$(mktemp -d "$root/.partial.XXXXXX")"
 dest=""
 claimed=0
 published=0
+lock_pid=""
 cleanup() {
+  if [ -n "$lock_pid" ]; then kill "$lock_pid" 2>/dev/null || true; fi
   if [ "$published" -ne 1 ]; then
     rm -rf "$staging"
     # A claimed-but-unpublished dest is this run's own directory (the
@@ -106,17 +108,61 @@ trap cleanup EXIT
 # files diverge. The expected counts are written by the locked
 # session itself, so they describe exactly the database the clones
 # are taken from.
-"$sqlite3_bin" "$db" <<SQL
-.timeout 120000
-BEGIN IMMEDIATE;
-.output "$staging/.expected"
-select 'sessions', count(*) from session;
-select 'migrations', count(*), max(id) from migration;
-.output stdout
-.shell $clone_cp "$db" "$staging/opencode.db" && touch "$staging/.db-cloned"
-.shell if [ -f "$db-wal" ]; then $clone_cp "$db-wal" "$staging/opencode.db-wal" && touch "$staging/.wal-cloned"; else touch "$staging/.wal-absent"; fi
-ROLLBACK;
-SQL
+#
+# No filesystem path is ever interpolated into sqlite input (#2491):
+# the locked session is driven over a FIFO and its counts are read
+# back from its stdout, the clones run as ordinary shell commands
+# with the paths as separate argv entries, and the staged copy is
+# re-read with sqlite3's -readonly flag instead of a file: URI. A
+# database path containing a double quote or shell metacharacters
+# therefore cannot break out into a dot-command or a .shell line,
+# because no such line carries a path.
+# Drive the locked session over a FIFO (#2491): the SQL text below is
+# constant, so a hostile path cannot inject into it. The session's
+# stdout is the counts file; the trailing marker line proves both
+# selects executed, and the session is then blocked reading the FIFO
+# with the write lock still held while the clones are taken.
+counts="$staging/.counts"
+lock_fifo="$staging/.lock-fifo"
+mkfifo "$lock_fifo"
+"$sqlite3_bin" "$db" <"$lock_fifo" >"$counts" &
+lock_pid=$!
+exec 9>"$lock_fifo"
+printf '%s\n' \
+  ".timeout 120000" \
+  "BEGIN IMMEDIATE;" \
+  "select 'sessions', count(*) from session;" \
+  "select 'migrations', count(*), max(id) from migration;" \
+  "select 'counts-done';" >&9
+lock_waited=0
+while ! grep -qx 'counts-done' "$counts" 2>/dev/null; do
+  kill -0 "$lock_pid" 2>/dev/null \
+    || die "locked session exited before recording the live counts; backup not published"
+  [ "$lock_waited" -lt 1800 ] \
+    || die "timed out waiting for the locked session to record the live counts; backup not published"
+  lock_waited=$((lock_waited + 1))
+  sleep 0.1
+done
+
+# The clones are ordinary shell commands now, not sqlite .shell lines:
+# the clone command is word-split on purpose (see the header), and
+# each path travels as its own argv entry, safe for any valid name.
+# shellcheck disable=SC2206
+clone_cmd=($clone_cp)
+"${clone_cmd[@]}" "$db" "$staging/opencode.db" && touch "$staging/.db-cloned" || true
+if [ -f "$db-wal" ]; then
+  "${clone_cmd[@]}" "$db-wal" "$staging/opencode.db-wal" && touch "$staging/.wal-cloned" || true
+else
+  touch "$staging/.wal-absent"
+fi
+
+printf '%s\n' "ROLLBACK;" ".quit" >&9
+exec 9>&-
+if ! wait "$lock_pid"; then
+  lock_pid=""
+  die "locked session failed; backup not published"
+fi
+lock_pid=""
 
 [ -f "$staging/.db-cloned" ] || die "clone of opencode.db failed; backup not published"
 if [ -f "$staging/.wal-cloned" ] && [ -f "$staging/.wal-absent" ]; then
@@ -126,21 +172,21 @@ if [ ! -f "$staging/.wal-cloned" ] && [ ! -f "$staging/.wal-absent" ]; then
   die "clone of opencode.db-wal failed; backup not published"
 fi
 
-actual="$("$sqlite3_bin" "file:$staging/opencode.db?mode=ro" \
+actual="$("$sqlite3_bin" -readonly "$staging/opencode.db" \
   "select 'sessions', count(*) from session;" \
   "select 'migrations', count(*), max(id) from migration;")"
-expected="$(cat "$staging/.expected")"
+expected="$(grep -vx 'counts-done' "$counts")"
 [ "$actual" = "$expected" ] \
   || die "backup content differs from the live database (expected [$expected], got [$actual]); backup not published"
 
-rm -f "$staging/.expected" "$staging/.db-cloned" "$staging/.wal-cloned" "$staging/.wal-absent"
+rm -f "$staging/.counts" "$staging/.lock-fifo" "$staging/.db-cloned" "$staging/.wal-cloned" "$staging/.wal-absent"
 chmod 600 "$staging"/opencode.db*
 # Final re-read of the staged copy (#2032): this runs BEFORE the mv,
 # published=1, and the success line, so if it fails the run exits
 # non-zero with nothing published and no success line printed —
 # exit status and output cannot disagree, and the header invariant
 # (a failed run leaves no timestamp-named directory) holds.
-"$sqlite3_bin" "file:$staging/opencode.db?mode=ro" \
+"$sqlite3_bin" -readonly "$staging/opencode.db" \
   "select 'sessions', count(*) from session;" \
   "select 'migrations', count(*), max(id) from migration;"
 

@@ -953,6 +953,26 @@ probe_accepted --path "$VALID" --dry-run --find trash --status
 probe_accepted --path "$VALID" --dry-run --status --find trash
 probe_accepted --path "$VALID" --dry-run --depth 08
 
+# ─── Bare repo under a spaced path: reported once, interior pruned (#2459) ───
+# The open-set rebuild carried bare-root paths through unquoted array
+# expansions, so a root whose path contains a space word-split into
+# fragments and no fragment matched the interior-suppression test:
+# directories inside that bare repo were reported as separate repos.
+SPACED_SCAN="$TMP_ROOT/spaced-scan"
+SPACED_BARE="$SPACED_SCAN/my repo.git"
+mkdir -p "$SPACED_SCAN"
+git init --bare -q "$SPACED_BARE"
+# A repo-shaped interior directory must be pruned, not reported.
+git init -q "$SPACED_BARE/embedded"
+SPACED_SCAN_CANON="$(cd "$SPACED_SCAN" && pwd -P)"
+SPACED_BARE_CANON="$SPACED_SCAN_CANON/my repo.git"
+run --path "$SPACED_SCAN"
+[ "$STATUS" -eq 0 ] || fail "spaced bare-root scan exited $STATUS (#2459)"
+case "$OUT" in *$'repo\t'"$SPACED_BARE_CANON"*) echo "ok: spaced bare repo is listed (#2459)" ;; *) fail "spaced bare repo missing from scan (got: $OUT) (#2459)" ;; esac
+spaced_bare_count="$(printf '%s\n' "$OUT" | grep -Fxc $'repo\t'"$SPACED_BARE_CANON" || true)"
+[ "$spaced_bare_count" -eq 1 ] || fail "spaced bare repo emitted $spaced_bare_count times (want 1) (#2459)"
+case "$OUT" in *"$SPACED_BARE_CANON/embedded"*) fail "spaced bare repo interior reported separately (got: $OUT) (#2459)" ;; *) echo "ok: spaced bare repo interior is pruned (#2459)" ;; esac
+
 # ─── Tab-containing paths survive --paths-only (#1921) ─────────────
 # Records are kind<TAB>path, and the --paths-only emit used cut -f2,
 # so a literal tab inside a valid repository path truncated the path

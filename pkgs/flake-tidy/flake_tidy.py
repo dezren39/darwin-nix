@@ -204,6 +204,10 @@ class FlakeNixLoadError(Exception):
     """flake.nix could not be decoded as UTF-8."""
 
 
+class NixfmtError(Exception):
+    """nixfmt ran on flake.nix but exited nonzero (#2457)."""
+
+
 def _load_config_file(path: str, verbose: bool = False) -> dict[str, Any]:
     """Load config JSON from an explicit file. Any failure is fatal: the
     caller asked for this exact file, so silently using another source (or
@@ -2903,10 +2907,18 @@ def _insert_before_inputs_end(
 
 
 def run_nixfmt(flake_dir: str) -> None:
-    """Run nixfmt on flake.nix."""
+    """Run nixfmt on flake.nix.
+
+    A nixfmt that launches but exits nonzero (invalid Nix after an
+    edit, an I/O error, unsupported syntax) is a hard failure: raise
+    NixfmtError so the batch aborts instead of reporting success on a
+    flake.nix that was never formatted (#2457). A nixfmt that cannot
+    be launched at all (not found, timeout) keeps the historical
+    warning-only behaviour.
+    """
     flake_path = os.path.join(flake_dir, "flake.nix")
     try:
-        subprocess.run(
+        r = subprocess.run(
             ["nixfmt", flake_path],
             capture_output=True,
             text=True,
@@ -2914,6 +2926,14 @@ def run_nixfmt(flake_dir: str) -> None:
         )
     except Exception as e:
         print(f"  warning: nixfmt failed: {e}", file=sys.stderr)
+        return
+    if r.returncode != 0:
+        msg = (
+            f"nixfmt failed for {flake_path} "
+            f"(exit {r.returncode}):\n{r.stderr.strip()}"
+        )
+        print(f"  error: {msg}", file=sys.stderr)
+        raise NixfmtError(msg)
 
 
 def run_nix_flake_lock(
@@ -5640,7 +5660,10 @@ def main() -> None:
     # Step 0: Format first (unless check or dry-run mode)
     if not dry_run and not check:
         print("formatting flake.nix...")
-        run_nixfmt(flake_dir)
+        try:
+            run_nixfmt(flake_dir)
+        except NixfmtError:
+            sys.exit(1)
 
     # Step 1: Load and merge config. Check mode is strict: a config that
     # cannot be loaded from any source is a loud error, never a silent
@@ -5703,10 +5726,17 @@ def main() -> None:
     except FlakeNixLoadError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)
+    except NixfmtError:
+        # run_nixfmt already printed nixfmt's stderr and the file name;
+        # abort rather than report success on an unformatted flake.nix.
+        sys.exit(1)
 
     # Step 3: Final format (if we made changes)
     if not dry_run and not check and total_proposals > 0:
-        run_nixfmt(flake_dir)
+        try:
+            run_nixfmt(flake_dir)
+        except NixfmtError:
+            sys.exit(1)
 
     # Step 4: Report and exit
     if check:

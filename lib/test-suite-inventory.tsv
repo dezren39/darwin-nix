@@ -53,10 +53,12 @@ pkgs/flake-tidy/tests/test_integration.py	interpreter-named	suite is run through
 pkgs/flake-tidy/tests/test_lock.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_malformed_lock.py	interpreter-named	suite is run through python
 pkgs/flake-tidy/tests/test_merge.py	interpreter-named	suite is run through python
+pkgs/flake-tidy/tests/test_nixfmt.py	interpreter-named	suite is run through python
 pkgs/opencode-share/opencode-share.test.sh	harness	bash suite sources the shared test harness
 pkgs/rustdesk-units/rd-picker-autogrant.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415); distinct from test_rd_picker_autogrant.py (#1956 unittest suite, also run by that check) — this file is the #2092 grant() probe
 pkgs/service-events/monitor.test.py	interpreter-named	suite is run through python
 plugins/durable-tmpdir.test.mjs	interpreter-named	suite is run through node
+plugins/prompt-budget.test.mjs	interpreter-named	suite is run through node
 plugins/tool-definitions.test.mjs	interpreter-named	suite is run through node
 plugins/warp-import.test.mjs	interpreter-named	suite is run through node
 rebuild-backup-zed.test.sh	harness	bash suite sources the shared test harness

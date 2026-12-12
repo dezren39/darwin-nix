@@ -68,6 +68,10 @@ run_extraction() {
   PATH="$work/bin:$PATH" bash "$repo/.github/scripts/failing-jobs.sh" "dezren39/darwin-nix" "42056207854"
 }
 
+run_extraction_json() {
+  PATH="$work/bin:$PATH" bash "$repo/.github/scripts/failing-jobs.sh" --json "dezren39/darwin-nix" "42056207854"
+}
+
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
 # ─── Case 1 (#1887 production shape): 41 jobs over two pages, the only
@@ -96,5 +100,33 @@ TOTAL_JOBS=2
 page_jobs 1 2 -- > "$work/fixtures/page1.json"
 got="$(run_extraction)"
 [[ -z "$got" ]] || fail "case 3: expected empty extraction, got '$got'"
+got_json="$(run_extraction_json)"
+[[ "$got_json" == "[]" ]] || fail "case 3: expected empty JSON set '[]', got '$got_json'"
 
-echo "PASS: failing-jobs extraction reads all pages, includes timed_out, and is empty when nothing failed"
+# ─── Case 4 (#2494): comma-bearing job names. The two distinct failure
+# sets ("alpha,beta", "gamma") and ("alpha", "beta,gamma") produce the
+# SAME comma-joined string — that collision is why the watcher no
+# longer hashes the CSV form. Their --json encodings (the hashed form)
+# must differ, and each must be stable under ordering-only differences
+# (the set is sorted before encoding).
+TOTAL_JOBS=2
+page_jobs 1 2 -- "1 failure alpha,beta" "2 failure gamma" > "$work/fixtures/page1.json"
+csv_a="$(run_extraction)"
+json_a="$(run_extraction_json)"
+page_jobs 1 2 -- "1 failure alpha" "2 failure beta,gamma" > "$work/fixtures/page1.json"
+csv_b="$(run_extraction)"
+json_b="$(run_extraction_json)"
+[[ "$csv_a" == "$csv_b" ]] ||
+  fail "case 4: fixture sets were expected to collide in CSV form ('$csv_a' vs '$csv_b')"
+[[ "$json_a" == '["alpha,beta","gamma"]' ]] ||
+  fail "case 4: expected JSON set A '[\"alpha,beta\",\"gamma\"]', got '$json_a'"
+[[ "$json_b" == '["alpha","beta,gamma"]' ]] ||
+  fail "case 4: expected JSON set B '[\"alpha\",\"beta,gamma\"]', got '$json_b'"
+[[ "$json_a" != "$json_b" ]] ||
+  fail "case 4: distinct failure sets encoded identically in JSON form: '$json_a'"
+page_jobs 1 2 -- "1 failure gamma" "2 failure alpha,beta" > "$work/fixtures/page1.json"
+json_a_reordered="$(run_extraction_json)"
+[[ "$json_a_reordered" == "$json_a" ]] ||
+  fail "case 4: ordering-only difference changed the JSON encoding ('$json_a' vs '$json_a_reordered')"
+
+echo "PASS: failing-jobs extraction reads all pages, includes timed_out, is empty when nothing failed, and encodes comma-bearing sets unambiguously as JSON"

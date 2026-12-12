@@ -95,6 +95,10 @@ FINDING ARTIFACTS TOO
   --find NAME[,NAME]  Also emit artifact hits inside every discovered location,
                       as  FOUND<TAB>REASON<TAB>STATUS<TAB>PATH
                       Special values: cache, risky, trash, all
+                      Every comma-separated token must be a non-empty name
+                      with no leading/trailing whitespace; empty tokens
+                      (including a trailing comma) and whitespace-only
+                      tokens are rejected at parse time (exit 2).
                       May not be combined with --paths-only or --print0
                       (those shape repo/worktree records; FOUND records
                       keep their documented shape); those pairs are
@@ -215,6 +219,38 @@ if [ "$WANT_STATUS" = "1" ] && [ "$FIND_SET" = "0" ]; then
   echo "git-discover-repos: --status requires --find" >&2
   echo "                    (--status only annotates --find hits; without --find it has no effect)" >&2
   exit 2
+fi
+
+# --find tokens are judged whole, at parse time (#2489): an empty token
+# (",", ",,", a trailing comma) or a whitespace-only / whitespace-padded
+# token became a -name '' (or -name ' ') term that never matches, so a
+# spec assembled from a variable silently degraded to a no-op sweep at
+# exit 0. Every comma-separated token must be a non-empty name with no
+# leading or trailing whitespace (interior spaces stay valid). The
+# split is manual because `read -a` drops the trailing empty token.
+if [ "$FIND_SET" = "1" ]; then
+  _find_rest="$FIND_SPEC"
+  while :; do
+    case "$_find_rest" in
+      *,*) _find_tok="${_find_rest%%,*}"; _find_rest="${_find_rest#*,}"; _find_more=1 ;;
+      *)   _find_tok="$_find_rest"; _find_rest=""; _find_more=0 ;;
+    esac
+    _find_trim="$_find_tok"
+    _find_trim="${_find_trim#"${_find_trim%%[![:space:]]*}"}"
+    _find_trim="${_find_trim%"${_find_trim##*[![:space:]]}"}"
+    if [ -z "$_find_trim" ]; then
+      echo "git-discover-repos: invalid --find token: '$_find_tok' (empty or whitespace-only) in '$FIND_SPEC'" >&2
+      echo "                    (every comma-separated --find token must name an artifact; remove the empty token)" >&2
+      exit 2
+    fi
+    if [ "$_find_trim" != "$_find_tok" ]; then
+      echo "git-discover-repos: invalid --find token: '$_find_tok' (leading/trailing whitespace) in '$FIND_SPEC'" >&2
+      echo "                    (--find tokens are matched literally; remove the surrounding whitespace)" >&2
+      exit 2
+    fi
+    [ "$_find_more" = "1" ] || break
+  done
+  unset _find_rest _find_tok _find_trim _find_more
 fi
 
 # --user only resolves SCAN_HOME, which seed_auto() alone consumes;

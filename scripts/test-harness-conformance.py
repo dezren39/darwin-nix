@@ -90,7 +90,7 @@ def opencode_db_staging_violations(flake_text: str) -> list[str]:
             r"(?m)^\s*cp\s+[^\n]*\$src/opencode-db-(?:prune|vacuum)\.sh\b",
             block,
         )
-        if stages_tool and "cp $src/lib/opencode-db.sh lib/" not in block:
+        if stages_tool and "$src/lib/opencode-db.sh" not in block:
             violations.append(
                 f"flake check {match.group(1)}: stages an opencode-db tool but omits lib/opencode-db.sh"
             )

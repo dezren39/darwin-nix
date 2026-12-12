@@ -879,15 +879,19 @@ rec {
             {
               nativeBuildInputs = [ pkgs.nodejs ];
               src = ./plugins;
+              root = inputs.self;
             }
             ''
-              cp -r $src ./plugins-src
-              chmod -R u+w ./plugins-src
-              cd ./plugins-src
+              mkdir -p ./repo-src/plugins ./repo-src/.agents/skills
+              cp -r $src/. ./repo-src/plugins/
+              cp -r $root/instructions $root/tool-definitions ./repo-src/
+              cp -r $root/.agents/skills/delegate $root/.agents/skills/mcpx-scripts $root/.agents/skills/merge-first ./repo-src/.agents/skills/
+              chmod -R u+w ./repo-src
+              cd ./repo-src
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               found=0
-              for t in *.test.mjs; do
+              for t in plugins/*.test.mjs; do
                 [ -e "$t" ] || continue
                 found=1
                 echo "== $t"

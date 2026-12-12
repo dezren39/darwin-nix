@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs"
 const read = (path) => readFileSync(path, "utf8")
 // Immutable comparison point, not a hand-maintained current-status claim.
 const BASE = "81550a29"
-const before = (path) => read(`fixtures/prompt-budget/${BASE}/${path}`)
+const before = (path) => readFileSync(new URL(`./fixtures/prompt-budget/${BASE}/${path}`, import.meta.url), "utf8")
 const chars = (text) => [...text].length
 const row = (name, oldText, newText) => {
   const old = chars(oldText), now = chars(newText)

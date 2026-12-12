@@ -879,15 +879,19 @@ rec {
             {
               nativeBuildInputs = [ pkgs.nodejs ];
               src = ./plugins;
+              root = inputs.self;
             }
             ''
-              cp -r $src ./plugins-src
-              chmod -R u+w ./plugins-src
-              cd ./plugins-src
+              mkdir -p ./repo-src/plugins ./repo-src/.agents/skills
+              cp -r $src/. ./repo-src/plugins/
+              cp -r $root/instructions $root/tool-definitions ./repo-src/
+              cp -r $root/.agents/skills/delegate $root/.agents/skills/mcpx-scripts $root/.agents/skills/merge-first ./repo-src/.agents/skills/
+              chmod -R u+w ./repo-src
+              cd ./repo-src
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               found=0
-              for t in *.test.mjs; do
+              for t in plugins/*.test.mjs; do
                 [ -e "$t" ] || continue
                 found=1
                 echo "== $t"
@@ -988,7 +992,7 @@ rec {
             ''
               cp $src/opencode-db-vacuum.sh $src/opencode-db-prune.sh $src/opencode-db-pids.test.sh ./
               mkdir -p lib
-              cp $src/lib/common.sh lib/
+              cp $src/lib/common.sh $src/lib/opencode-db.sh lib/
               cp $src/lib/arg-probe.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-pids.test.sh
               export HOME="$TMPDIR/home"
@@ -1014,7 +1018,7 @@ rec {
             ''
               cp $src/opencode-db-vacuum.sh $src/opencode-db-prune.sh $src/opencode-db-backup-prune.sh $src/opencode-db-args.test.sh ./
               mkdir -p lib
-              cp $src/lib/common.sh lib/
+              cp $src/lib/common.sh $src/lib/opencode-db.sh lib/
               cp $src/lib/arg-probe.sh lib/
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-backup-prune.sh ./opencode-db-args.test.sh
@@ -1044,7 +1048,7 @@ rec {
             ''
               cp $src/opencode-db-vacuum.sh $src/opencode-db-prune.sh $src/opencode-db-prune.test.sh ./
               mkdir -p lib
-              cp $src/lib/common.sh lib/
+              cp $src/lib/common.sh $src/lib/opencode-db.sh lib/
               cp $src/lib/arg-probe.sh lib/
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-prune.test.sh
@@ -1074,7 +1078,7 @@ rec {
             ''
               cp $src/opencode-db-vacuum.sh $src/opencode-db-vacuum.test.sh ./
               mkdir -p lib
-              cp $src/lib/common.sh lib/
+              cp $src/lib/common.sh $src/lib/opencode-db.sh lib/
               cp $src/lib/arg-probe.sh lib/
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-vacuum.test.sh
@@ -1323,7 +1327,7 @@ rec {
             ''
               cp $src/git-discover-repos $src/git-maintain-repos $src/spotlight-exclude-artifacts $src/search.sh $src/patch-vscode-insiders.sh $src/install-vscode-patch-agent.sh $src/var-folders-clean.sh $src/backup-zed.sh $src/code-install-extensions.sh $src/clean.sh $src/symlinker.sh $src/opencode-db-backup-prune.sh $src/opencode-db-prune.sh $src/opencode-db-vacuum.sh $src/help-extra-args.test.sh ./
               mkdir -p lib pkgs/brew-repair pkgs/adopt
-              cp $src/lib/common.sh $src/lib/arg-probe.sh $src/lib/git-trusted-roots.sh $src/lib/test-harness.sh lib/
+              cp $src/lib/common.sh $src/lib/arg-probe.sh $src/lib/git-trusted-roots.sh $src/lib/opencode-db.sh $src/lib/test-harness.sh lib/
               cp $src/pkgs/brew-repair/brew-repair.sh pkgs/brew-repair/
               cp $src/pkgs/adopt/adopt.sh pkgs/adopt/
               chmod -R u+w ./

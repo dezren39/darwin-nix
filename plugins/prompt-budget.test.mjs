@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Run: node plugins/prompt-budget.test.mjs
-// Oracle: approved 4,500-char kernel / 150-char triggers; audited branch base.
+// Oracle: approved 4,500-char kernel / 150-char triggers; audited branch base snapshot.
 // No live service/config edits. Output is a regenerated report, not a status file.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { execFileSync } from "node:child_process"
 
 const read = (path) => readFileSync(path, "utf8")
 // Immutable comparison point, not a hand-maintained current-status claim.
 const BASE = "81550a29"
-const before = (path) => execFileSync("git", ["show", `${BASE}:${path}`], { encoding: "utf8" })
+const before = (path) => readFileSync(new URL(`./fixtures/prompt-budget/${BASE}/${path}`, import.meta.url), "utf8")
 const chars = (text) => [...text].length
 const row = (name, oldText, newText) => {
   const old = chars(oldText), now = chars(newText)

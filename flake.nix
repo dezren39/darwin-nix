@@ -879,10 +879,15 @@ rec {
             {
               nativeBuildInputs = [ pkgs.nodejs ];
               src = ./plugins;
+              repo = inputs.self;
             }
             ''
               cp -r $src ./plugins-src
               chmod -R u+w ./plugins-src
+              mkdir -p .agents/skills
+              cp -r $repo/instructions $repo/tool-definitions ./
+              cp -r $repo/.agents/skills/delegate $repo/.agents/skills/mcpx-scripts $repo/.agents/skills/merge-first .agents/skills/
+              export PROMPT_BUDGET_SOURCE_ROOT="$PWD"
               cd ./plugins-src
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
@@ -990,6 +995,7 @@ rec {
               mkdir -p lib
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
+              cp $src/lib/opencode-db.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-pids.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
@@ -1016,6 +1022,7 @@ rec {
               mkdir -p lib
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
+              cp $src/lib/opencode-db.sh lib/
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-backup-prune.sh ./opencode-db-args.test.sh
               export HARNESS_CHECK=1
@@ -1046,6 +1053,7 @@ rec {
               mkdir -p lib
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
+              cp $src/lib/opencode-db.sh lib/
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-prune.sh ./opencode-db-prune.test.sh
               export HOME="$TMPDIR/home"
@@ -1076,6 +1084,7 @@ rec {
               mkdir -p lib
               cp $src/lib/common.sh lib/
               cp $src/lib/arg-probe.sh lib/
+              cp $src/lib/opencode-db.sh lib/
               cp $src/lib/test-harness.sh lib/
               chmod u+w ./opencode-db-vacuum.sh ./opencode-db-vacuum.test.sh
               export HARNESS_CHECK=1
@@ -1323,7 +1332,7 @@ rec {
             ''
               cp $src/git-discover-repos $src/git-maintain-repos $src/spotlight-exclude-artifacts $src/search.sh $src/patch-vscode-insiders.sh $src/install-vscode-patch-agent.sh $src/var-folders-clean.sh $src/backup-zed.sh $src/code-install-extensions.sh $src/clean.sh $src/symlinker.sh $src/opencode-db-backup-prune.sh $src/opencode-db-prune.sh $src/opencode-db-vacuum.sh $src/help-extra-args.test.sh ./
               mkdir -p lib pkgs/brew-repair pkgs/adopt
-              cp $src/lib/common.sh $src/lib/arg-probe.sh $src/lib/git-trusted-roots.sh $src/lib/test-harness.sh lib/
+              cp $src/lib/common.sh $src/lib/arg-probe.sh $src/lib/git-trusted-roots.sh $src/lib/test-harness.sh $src/lib/opencode-db.sh lib/
               cp $src/pkgs/brew-repair/brew-repair.sh pkgs/brew-repair/
               cp $src/pkgs/adopt/adopt.sh pkgs/adopt/
               chmod -R u+w ./

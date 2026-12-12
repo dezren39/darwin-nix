@@ -121,7 +121,13 @@ jobs:
             exit 0
           fi
           first_job="${failing_csv%%,*}"
-          breakage_id="$(printf '%s' "$repo|$WORKFLOW_NAME|$failing_csv" | sha256sum | cut -c1-12)"
+          # The Breakage-ID hashes the JSON-array encoding of the same
+          # sorted set, not the comma-joined display string (#2494):
+          # job names can contain commas, so distinct failure sets
+          # ("alpha,beta"+"gamma" vs "alpha"+"beta,gamma") joined to
+          # the same string and collided onto one Breakage-ID.
+          failing_json="$(bash .github/scripts/failing-jobs.sh --json "$repo" "$RUN_ID")"
+          breakage_id="$(printf '%s' "$repo|$WORKFLOW_NAME|$failing_json" | sha256sum | cut -c1-12)"
           short_sha="${HEAD_SHA:0:7}"
 
           # Dedup: an open main-broken issue already carrying this ID

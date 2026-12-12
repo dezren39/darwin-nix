@@ -3441,3 +3441,79 @@ class FileRoutesTest(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(result["data_b64"], "")
         self.assertEqual(self._call("/health")[0], 200)
+
+    def test_declared_size_is_enforced(self):
+        # darwin-nix#2509: the size declared at /files/begin is an
+        # integrity bound. Writes may not extend past it (including
+        # after a resume re-begin), and commit must reject a temp whose
+        # byte count differs from the declaration without replacing an
+        # existing destination.
+        data = b"hello world!"
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.root / "overshoot.bin"
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(target), "size": 1, "sha256": digest}),
+            (200, {"ok": True}))
+        status, body = self._call("/files/write", {
+            "path": str(target), "sha256": digest, "offset": 0,
+            "data_b64": base64.b64encode(data).decode("ascii")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("beyond size declared", body["error"])
+        self.assertFalse(target.exists())
+        self.assertEqual(self._call("/files/abort", {
+            "path": str(target), "sha256": digest}), (200, {"ok": True}))
+
+        resumed = self.root / "resumed.bin"
+        payload = b"hello world"
+        payload_digest = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(resumed), "size": len(payload),
+            "sha256": payload_digest}), (200, {"ok": True}))
+        self.assertEqual(self._call("/files/write", {
+            "path": str(resumed), "sha256": payload_digest, "offset": 0,
+            "data_b64": base64.b64encode(payload[:5]).decode("ascii")}),
+            (200, {"size": 5}))
+        # Resume re-issues begin; the bound still applies afterwards.
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(resumed), "size": len(payload),
+            "sha256": payload_digest}), (200, {"ok": True}))
+        status, body = self._call("/files/write", {
+            "path": str(resumed), "sha256": payload_digest, "offset": 5,
+            "data_b64": base64.b64encode(b" world!").decode("ascii")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("beyond size declared", body["error"])
+        self.assertEqual(self._call("/files/write", {
+            "path": str(resumed), "sha256": payload_digest, "offset": 5,
+            "data_b64": base64.b64encode(payload[5:]).decode("ascii")}),
+            (200, {"size": len(payload)}))
+        status, body = self._call("/files/commit", {
+            "path": str(resumed), "sha256": payload_digest})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"size": len(payload),
+                                "sha256": payload_digest})
+        self.assertEqual(resumed.read_bytes(), payload)
+
+        short_target = self.root / "short.bin"
+        short_target.write_bytes(b"original")
+        short = b"short"
+        short_digest = hashlib.sha256(short).hexdigest()
+        short_temp = short_target.with_name(
+            f".{short_target.name}.fleet-part-{short_digest[:12]}")
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(short_target), "size": 9,
+            "sha256": short_digest}), (200, {"ok": True}))
+        self.assertEqual(self._call("/files/write", {
+            "path": str(short_target), "sha256": short_digest, "offset": 0,
+            "data_b64": base64.b64encode(short).decode("ascii")}),
+            (200, {"size": len(short)}))
+        status, body = self._call("/files/commit", {
+            "path": str(short_target), "sha256": short_digest})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"error": "size mismatch", "expected": 9,
+                                "actual_size": len(short)})
+        self.assertEqual(short_target.read_bytes(), b"original")
+        self.assertTrue(short_temp.exists())
+        self.assertEqual(self._call("/files/abort", {
+            "path": str(short_target), "sha256": short_digest}),
+            (200, {"ok": True}))
+        self.assertFalse(short_temp.exists())

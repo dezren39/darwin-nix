@@ -68,9 +68,14 @@ def _harness_check_active_before_suite(span: str) -> bool:
         stripped = line.strip()
         if re.match(r"export\s+HARNESS_CHECK=1(?:\s|;|$)", stripped):
             return True
-        suite_run = re.match(
-            r"(?:bash|sh|zsh|python3?|bun|node)\s+\S*\.test\.(?:sh|py)\b", stripped
-        ) or (stripped.startswith("./") and ".test." in stripped)
+        suite_run = (
+            re.match(
+                r"(?:HARNESS_CHECK=1\s+)?(?:bash|sh|zsh|python3?|bun|node)\s+(?:\S*\.test\.(?:sh|py)\b|[\"']?\$[A-Za-z_][A-Za-z0-9_]*[\"']?)",
+                stripped,
+            )
+            or (stripped.startswith("./") and ".test." in stripped)
+            or re.match(r"for\s+\w+\s+in\s+[^\n]*\.test\.[^\s;]+", stripped)
+        )
         if suite_run:
             return bool(re.search(r"\bHARNESS_CHECK=1\b", line))
     return False
@@ -230,6 +235,50 @@ def main() -> int:
     )
     if harness_check_violations(valid_export):
         failures.append("synthetic probe falsely flagged a flake check exporting HARNESS_CHECK=1 before its suite")
+    late_loop_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  for t in ./*.test.sh; do bash \"$t\"; done\n"
+        "  export HARNESS_CHECK=1\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(late_loop_export):
+        failures.append("synthetic probe did not catch HARNESS_CHECK=1 exported after a loop suite invocation")
+    valid_loop_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  export HARNESS_CHECK=1\n"
+        "  for t in ./*.test.sh; do bash \"$t\"; done\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(valid_loop_export):
+        failures.append("synthetic probe falsely flagged HARNESS_CHECK=1 exported before a loop suite invocation")
+    late_variable_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  bash \"$SUITE\"\n"
+        "  export HARNESS_CHECK=1\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(late_variable_export):
+        failures.append("synthetic probe did not catch HARNESS_CHECK=1 exported after a variable suite invocation")
+    valid_variable_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  export HARNESS_CHECK=1\n"
+        "  bash \"$SUITE\"\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(valid_variable_export):
+        failures.append("synthetic probe falsely flagged HARNESS_CHECK=1 exported before a variable suite invocation")
+    env_prefix_variable = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  HARNESS_CHECK=1 bash \"$SUITE\"\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(env_prefix_variable):
+        failures.append("synthetic probe falsely flagged a HARNESS_CHECK=1 env prefix on a variable suite invocation")
     missing_db_helper = '''
       pkgs.runCommandLocal "opencode-db-prune-tests" { } ''
         cp $src/opencode-db-prune.sh ./

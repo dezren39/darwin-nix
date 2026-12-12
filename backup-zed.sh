@@ -35,10 +35,66 @@ lock_dir="./.zed/.backup-zed.lock"
 # (the owner writes its pid in a separate step right after mkdir, so a
 # pid-less lock is only treated as stale once it has stayed pid-less —
 # about 2 seconds — well past that write window; #2313).
+# Print a lock directory's identity as device:inode, or nothing when
+# stat cannot supply one. GNU and BSD stat take different flags for
+# the same fields, so try both spellings (the first that succeeds
+# wins). Identity is what makes stale-lock reclamation conditional
+# (#2511): a pid can be re-verified and still be stale news by the
+# time of the rename, but a replacement lock directory is a different
+# directory and never shares the verified one's identity.
+lock_identity() {
+    stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null || echo ""
+}
+
+# try_reclaim <pid-state verified by the caller>: re-verify that the
+# lock still holds exactly that pid state AND is still the directory
+# the caller observed (lock_id), rename it away, then verify AGAIN
+# that the directory actually moved is the verified one. If the moved
+# directory is a newly acquired lock (a winning reclaimer re-acquired
+# the path between this process's verify and rename), put it back
+# untouched and report no reclaim: stealing it would let two backups
+# run at once (#2511). Sets reclaimed=1 only on a true reclaim.
+try_reclaim() {
+    local expected_pid="$1"
+    local verify_pid="" verify_id="" moved_id="" moved_pid=""
+    local stale_dir="${lock_dir}.stale.$$.$lock_wait"
+    if [[ -e "$lock_dir/pid" ]]; then
+        read -r verify_pid < "$lock_dir/pid" || verify_pid=""
+    fi
+    [[ "$verify_pid" == "$expected_pid" ]] || return 0
+    if [[ "$expected_pid" == <-> ]] && kill -0 "$expected_pid" 2>/dev/null; then
+        return 0
+    fi
+    verify_id=$(lock_identity "$lock_dir")
+    if [[ -n "$lock_id" && "$verify_id" != "$lock_id" ]]; then
+        return 0
+    fi
+    mv "$lock_dir" "$stale_dir" 2>/dev/null || return 0
+    moved_id=$(lock_identity "$stale_dir")
+    if [[ -e "$stale_dir/pid" ]]; then
+        read -r moved_pid < "$stale_dir/pid" || moved_pid=""
+    fi
+    if [[ ( -n "$lock_id" && "$moved_id" != "$lock_id" ) || "$moved_pid" != "$expected_pid" ]]; then
+        # Moved a live owner's lock, not the stale one: restore it.
+        # (If the path was re-taken in the same instant, the displaced
+        # directory is left in place rather than nested into the new
+        # lock; its owner addresses the lock by path, and the wait
+        # loop keeps this process out either way.)
+        if [[ ! -e "$lock_dir" ]]; then
+            mv "$stale_dir" "$lock_dir" 2>/dev/null || true
+        fi
+        return 0
+    fi
+    rm -f "$stale_dir/pid"
+    rmdir "$stale_dir" 2>/dev/null || true
+    reclaimed=1
+}
+
 lock_wait=0
 pidless_wait=0
 while ! mkdir "$lock_dir" 2>/dev/null; do
     lock_pid=""
+    lock_id=""
     lock_state="pid file missing"
     if [[ -e "$lock_dir/pid" ]]; then
         # Guard the read: an empty pid file makes read hit EOF and return
@@ -51,6 +107,7 @@ while ! mkdir "$lock_dir" 2>/dev/null; do
             lock_state="pid file empty"
         fi
     fi
+    lock_id=$(lock_identity "$lock_dir")
     reclaimed=0
     if [[ "$lock_pid" == <-> ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
         pidless_wait=0
@@ -58,18 +115,7 @@ while ! mkdir "$lock_dir" 2>/dev/null; do
         # Re-verify the pid immediately before removal and rename the
         # stale dir away atomically, so a lock a new owner has since
         # acquired is never deleted out from under it (#2313).
-        verify_pid=""
-        if [[ -e "$lock_dir/pid" ]]; then
-            read -r verify_pid < "$lock_dir/pid" || verify_pid=""
-        fi
-        if [[ "$verify_pid" == "$lock_pid" ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
-            stale_dir="${lock_dir}.stale.$$.$lock_wait"
-            if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
-                rm -f "$stale_dir/pid"
-                rmdir "$stale_dir" 2>/dev/null || true
-                reclaimed=1
-            fi
-        fi
+        try_reclaim "$lock_pid"
     elif [[ "$lock_pid" != <-> ]]; then
         # Missing, empty, or malformed pid: no live owner can be named.
         # After the grace period, re-verify the pid file is unchanged
@@ -77,18 +123,7 @@ while ! mkdir "$lock_dir" 2>/dev/null; do
         # via the same atomic rename-then-delete as the dead-pid case.
         pidless_wait=$((pidless_wait + 1))
         if [[ $pidless_wait -ge 20 ]]; then
-            verify_pid=""
-            if [[ -e "$lock_dir/pid" ]]; then
-                read -r verify_pid < "$lock_dir/pid" || verify_pid=""
-            fi
-            if [[ "$verify_pid" == "$lock_pid" ]]; then
-                stale_dir="${lock_dir}.stale.$$.$lock_wait"
-                if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
-                    rm -f "$stale_dir/pid"
-                    rmdir "$stale_dir" 2>/dev/null || true
-                    reclaimed=1
-                fi
-            fi
+            try_reclaim "$lock_pid"
             pidless_wait=0
         fi
     else

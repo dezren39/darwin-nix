@@ -877,10 +877,7 @@ rec {
         plugins-tests =
           pkgs.runCommandLocal "plugins-tests"
             {
-              nativeBuildInputs = [
-                pkgs.nodejs
-                pkgs.git
-              ];
+              nativeBuildInputs = [ pkgs.nodejs ];
               src = ./plugins;
             }
             ''

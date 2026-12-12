@@ -194,6 +194,34 @@ grep -q "^unload " "$work/calls7" 2>/dev/null; [ $? -ne 0 ]; check "2151 failed 
 grep -q "^load " "$work/calls7" 2>/dev/null; [ $? -ne 0 ]; check "2151 failed prep never loads" $?
 cmp -s "$home7/$PLIST_REL" "$work/old7.plist"; check "2151 failed prep leaves the old plist untouched" $?
 
+# failed Logs prep (#2493): mkdir stubbed to fail ONLY for
+# ~/Library/Logs while ~/Library/LaunchAgents stays writable. The
+# installer must exit non-zero naming the Logs directory, before any
+# unload: no success banner, no new plist, old plist untouched.
+stub10="$work/bin10"
+make_recording_stub "$stub10"
+cat > "$stub10/mkdir" <<'STUB'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in */Library/Logs) exit 1 ;;
+  esac
+done
+exec /bin/mkdir "$@"
+STUB
+chmod +x "$stub10/mkdir"
+home10="$work/home10"
+make_home "$home10"
+write_old_plist "$home10"
+cp "$home10/$PLIST_REL" "$work/old10.plist"
+HOME="$home10" PATH="$stub10:$PATH" STUB_CALLS_LOG="$work/calls10" bash "$INSTALLER" > "$work/out10" 2>&1
+rc=$?
+[ "$rc" -ne 0 ]; check "2493 failed Logs mkdir exits non-zero" $?
+grep -q "Could not create log directory $home10/Library/Logs" "$work/out10"; check "2493 failed Logs mkdir names the Logs directory" $?
+grep -q "Installed and loaded" "$work/out10"; [ $? -ne 0 ]; check "2493 failed Logs mkdir prints no success banner" $?
+grep -q "^unload " "$work/calls10" 2>/dev/null; [ $? -ne 0 ]; check "2493 failed Logs mkdir never unloads the old agent" $?
+cmp -s "$home10/$PLIST_REL" "$work/old10.plist"; check "2493 failed Logs mkdir leaves the old plist untouched" $?
+[ ! -e "$home10/Library/Logs" ]; check "2493 failed Logs mkdir leaves Logs absent" $?
+
 # failed load: existing plist; the stub load fails only for a plist
 # containing the new plist's WatchPaths marker, so the rollback load
 # of the restored previous plist succeeds. Assert the restore: exit

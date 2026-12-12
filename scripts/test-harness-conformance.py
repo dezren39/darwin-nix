@@ -79,6 +79,24 @@ def harness_check_violations(flake_text: str) -> list[str]:
     return violations
 
 
+def opencode_db_staging_violations(flake_text: str) -> list[str]:
+    """Every isolated check that stages prune/vacuum also stages their helper."""
+    violations: list[str] = []
+    checks = list(re.finditer(r'runCommandLocal\s+"([^"]+)"', flake_text))
+    for index, match in enumerate(checks):
+        end = checks[index + 1].start() if index + 1 < len(checks) else len(flake_text)
+        block = flake_text[match.end() : end]
+        stages_tool = re.search(
+            r"(?m)^\s*cp\s+[^\n]*\$src/opencode-db-(?:prune|vacuum)\.sh\b",
+            block,
+        )
+        if stages_tool and "cp $src/lib/opencode-db.sh lib/" not in block:
+            violations.append(
+                f"flake check {match.group(1)}: stages an opencode-db tool but omits lib/opencode-db.sh"
+            )
+    return violations
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         return usage()
@@ -151,6 +169,7 @@ def main() -> int:
         failures.append("flake.nix is missing")
     else:
         failures.extend(harness_check_violations(flake_path.read_text(errors="replace")))
+        failures.extend(opencode_db_staging_violations(flake_path.read_text(errors="replace")))
     missing_export = (
         'pkgs.runCommandLocal "probe-tests"\n'
         "  cp $src/lib/test-harness.sh lib/\n"
@@ -159,6 +178,16 @@ def main() -> int:
     )
     if not harness_check_violations(missing_export):
         failures.append("synthetic probe did not catch a flake check missing HARNESS_CHECK=1")
+    missing_db_helper = '''
+      pkgs.runCommandLocal "opencode-db-prune-tests" { } ''
+        cp $src/opencode-db-prune.sh ./
+        mkdir -p lib
+        cp $src/lib/common.sh lib/
+        touch $out
+      '';
+    '''
+    if "opencode-db-prune-tests" not in opencode_db_staging_violations(missing_db_helper):
+        failures.append("synthetic probe did not catch a DB fixture missing lib/opencode-db.sh")
 
     if failures:
         print("test-harness-conformance: FAIL")

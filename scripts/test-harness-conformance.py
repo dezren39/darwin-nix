@@ -186,7 +186,10 @@ def main() -> int:
         touch $out
       '';
     '''
-    if "opencode-db-prune-tests" not in opencode_db_staging_violations(missing_db_helper):
+    if not any(
+        "opencode-db-prune-tests" in violation
+        for violation in opencode_db_staging_violations(missing_db_helper)
+    ):
         failures.append("synthetic probe did not catch a DB fixture missing lib/opencode-db.sh")
 
     if failures:

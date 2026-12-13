@@ -287,9 +287,9 @@ def terminate_group(pid: int):
 
 
 def run_one(spec, timeout_s):
-    cwd = spec.get("cwd") or str(Path.home())
     if not isinstance(spec, dict):
         raise ValueError("command spec must be an object")
+    cwd = spec.get("cwd") or str(Path.home())
     if spec.get("env") is not None and not isinstance(spec.get("env"), dict):
         raise ValueError("command env must be an object")
     env = dict(os.environ)

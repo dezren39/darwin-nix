@@ -1072,6 +1072,41 @@ class JobSlotsTest(unittest.TestCase):
 
 
 
+class RunOneSpecValidationTest(unittest.TestCase):
+    """Issue #2519: run_one must validate the spec before reading fields.
+
+    Oracle: non-dict specs raise ValueError("command spec must be an
+    object") — the documented validation error — instead of leaking
+    AttributeError from spec.get() on an int/str/None/list. Valid dict
+    specs keep their existing behaviour (env validation included).
+    """
+
+    def _load_agent(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("spec-validation-test-token\n")
+            token_path = f.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        return la
+
+    def test_non_dict_specs_raise_value_error(self):
+        la = self._load_agent()
+        for bad in (2, "cmd", None, ["argv"], (1, 2)):
+            with self.subTest(spec=bad):
+                with self.assertRaises(ValueError) as cm:
+                    la.run_one(bad, 1)
+                self.assertEqual(str(cm.exception),
+                                 "command spec must be an object")
+
+    def test_dict_spec_env_validation_unchanged(self):
+        la = self._load_agent()
+        with self.assertRaises(ValueError) as cm:
+            la.run_one({"argv": ["true"], "env": "not-a-dict"}, 1)
+        self.assertEqual(str(cm.exception),
+                         "command env must be an object")
+
+
 class ExecSpoolFailureTest(unittest.TestCase):
     """Issue #1923: POST /exec spool-dir creation OSError escapes run_one.
 

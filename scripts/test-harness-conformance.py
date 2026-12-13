@@ -55,30 +55,55 @@ def suite_violations(text: str, path: str, production: dict[str, str]) -> set[st
     return violations
 
 
-def _harness_check_active_before_suite(span: str) -> bool:
-    """True only when an active (non-comment) `export HARNESS_CHECK=1`
-    takes effect before the first suite invocation in the span.
+def _is_suite_invocation(stripped: str) -> bool:
+    return bool(
+        re.match(
+            r"(?:HARNESS_CHECK=1\s+)?(?:bash|sh|zsh|python3?|bun|node)\s+(?:\S*\.test\.(?:sh|py)\b|[\"']?\$[A-Za-z_][A-Za-z0-9_]*[\"']?)",
+            stripped,
+        )
+        or (stripped.startswith("./") and ".test." in stripped)
+        or re.match(r"for\s+\w+\s+in\s+[^\n]*\.test\.[^\s;]+", stripped)
+    )
 
-    A commented-out export sets nothing, and an export after the suite
-    runs is too late for that suite (issue #2486): the old substring
-    check accepted both. An env prefix on the suite invocation itself
-    (`HARNESS_CHECK=1 bash ./x.test.sh`) is effective and accepted.
+
+def _harness_check_active_for_every_suite(span: str) -> bool:
+    """True only when HARNESS_CHECK=1 is in effect at every suite
+    invocation in the span.
+
+    An active (non-comment) `export HARNESS_CHECK=1` turns check mode
+    on; `unset HARNESS_CHECK` or an assignment/export of any other
+    value turns it back off. A commented-out export sets nothing, and
+    an export after a suite runs is too late for that suite (issue
+    #2486): the old substring check accepted both. Checking only the
+    first suite also accepted a reset before a later suite (issue
+    #2518), so the state is tracked across the whole span. An env
+    prefix on the suite invocation itself
+    (`HARNESS_CHECK=1 bash ./x.test.sh`) is effective for that
+    invocation and accepted.
     """
+    active = False
+    ever_active = False
+    saw_suite = False
     for line in span.splitlines():
         stripped = line.strip()
         if re.match(r"export\s+HARNESS_CHECK=1(?:\s|;|$)", stripped):
-            return True
-        suite_run = (
-            re.match(
-                r"(?:HARNESS_CHECK=1\s+)?(?:bash|sh|zsh|python3?|bun|node)\s+(?:\S*\.test\.(?:sh|py)\b|[\"']?\$[A-Za-z_][A-Za-z0-9_]*[\"']?)",
-                stripped,
-            )
-            or (stripped.startswith("./") and ".test." in stripped)
-            or re.match(r"for\s+\w+\s+in\s+[^\n]*\.test\.[^\s;]+", stripped)
-        )
-        if suite_run:
-            return bool(re.search(r"\bHARNESS_CHECK=1\b", line))
-    return False
+            active = True
+            ever_active = True
+            continue
+        if re.match(r"unset\s+HARNESS_CHECK\b", stripped) or re.match(
+            r"(?:export\s+)?HARNESS_CHECK=(?!1(?:\s|;|$))", stripped
+        ):
+            active = False
+            continue
+        if _is_suite_invocation(stripped):
+            saw_suite = True
+            if re.search(r"\bHARNESS_CHECK=1\b", line):
+                ever_active = True
+            if not (active or re.search(r"\bHARNESS_CHECK=1\b", line)):
+                return False
+    # A span with no suite invocation keeps the old verdict: it counts
+    # as covered only if check mode was activated somewhere in it.
+    return ever_active if not saw_suite else True
 
 
 def harness_check_violations(flake_text: str) -> list[str]:
@@ -94,7 +119,7 @@ def harness_check_violations(flake_text: str) -> list[str]:
             continue
         end = flake_text.find("touch $out", match.start())
         span = flake_text[match.start() : end if end != -1 else len(flake_text)]
-        if not _harness_check_active_before_suite(span):
+        if not _harness_check_active_for_every_suite(span):
             # Name the check from the nearest preceding runCommandLocal.
             head = flake_text.rfind("runCommandLocal", 0, match.start())
             name_match = re.search(r'"([^"]+)"', flake_text[head:]) if head != -1 else None
@@ -279,6 +304,45 @@ def main() -> int:
     )
     if harness_check_violations(env_prefix_variable):
         failures.append("synthetic probe falsely flagged a HARNESS_CHECK=1 env prefix on a variable suite invocation")
+    reset_between_suites = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  export HARNESS_CHECK=1\n"
+        "  bash ./first.test.sh\n"
+        "  unset HARNESS_CHECK\n"
+        "  bash ./second.test.sh\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(reset_between_suites):
+        failures.append(
+            "synthetic probe did not catch HARNESS_CHECK reset by unset between two suite invocations"
+        )
+    multi_suite_valid = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  export HARNESS_CHECK=1\n"
+        "  bash ./first.test.sh\n"
+        "  bash ./second.test.sh\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(multi_suite_valid):
+        failures.append(
+            "synthetic probe falsely flagged multiple suites with HARNESS_CHECK=1 continuously active"
+        )
+    reexport_after_reset = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  export HARNESS_CHECK=1\n"
+        "  bash ./first.test.sh\n"
+        "  unset HARNESS_CHECK\n"
+        "  export HARNESS_CHECK=1\n"
+        "  bash ./second.test.sh\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(reexport_after_reset):
+        failures.append(
+            "synthetic probe falsely flagged HARNESS_CHECK=1 re-exported after an unset before the second suite"
+        )
     missing_db_helper = '''
       pkgs.runCommandLocal "opencode-db-prune-tests" { } ''
         cp $src/opencode-db-prune.sh ./

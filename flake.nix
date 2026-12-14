@@ -380,7 +380,11 @@ rec {
             ''
               mkdir -p $out/bin
               ln -s ${opencode-unwrapped}/share $out/share
+              # Drewry/Lead Q23, 2026-12-14: local agent development servers are
+              # reachable, but LAN/link-local/cloud metadata remain denied. This
+              # flag belongs to OpenCode's wrapper, never the interactive shell.
               makeShellWrapper ${opencode-unwrapped}/bin/opencode $out/bin/opencode \
+                --set OPENCODE_CODEMODE_ALLOW_LOOPBACK 1 \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \
                 --run '${pkgs.coreutils}/bin/mkdir -p "$TMPDIR"'

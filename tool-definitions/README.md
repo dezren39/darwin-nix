@@ -25,3 +25,12 @@ Find more with `execute`'s `search`, or `mcpx search <task>` in the shell.
 Run `node plugins/tool-definitions.test.mjs` for isolated loader/hook regressions.
 No service starts, actual tool calls or live configuration edits occur. These
 tests are not a captured provider-request schema or a live rollout check.
+
+`scripts/context-diet-measurement-2026-12-14.json` records sanitized receipt and
+capture provenance, including the missing historical config-hash limitation.
+The old-runtime measurement moved four native tools, not all seven targeted;
+the three routing tools require the fork change. Future captures record config
+hashes, agent, request kind and fresh-history evidence in `.measurement.json`.
+The warming checker resolves model > provider > global config policy; pass
+project layers with repeated `--config`, or `--all-off` for an explicitly
+historical all-off window. An allowed Opus warm is not a failure.

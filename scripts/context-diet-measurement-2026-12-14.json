@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Sanitized provenance for provider receipts and independently tokenized first-request captures; no raw prompts, config values or credentials are included.",
+  "runtime": {
+    "binary": "/nix/store/mbkwy2hv7xx7rgp0ka4m9zksbfwnbzny-opencode-2.4.4+dbee52d/bin/opencode",
+    "sourceCommit": "dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34",
+    "agent": "build",
+    "requestKind": "primary",
+    "sessionKind": "root, not a child",
+    "freshHistory": true,
+    "freshHistoryEvidence": "Each command omitted --session and --continue; session_v2.parent_id is null and the first assistant receipt was selected by session_message.seq.",
+    "requestedModel": "github-copilot/gpt-6.1-sol",
+    "actualServingModel": "github-copilot/gpt-6.1-sol",
+    "workingDirectory": "$HOME/.local/share/opencode/lead",
+    "toolDefinitionSourceCommit": "263f55dd1c49b15df53bd52dbaf6cb2cb38d0e63"
+  },
+  "providerReceipts": {
+    "before": {
+      "sessionID": "ses_e5d8b4dce20ffeo5QDKHqtZ95i",
+      "input": 3,
+      "cacheRead": 0,
+      "cacheWrite": 16543,
+      "totalInputContext": 16546,
+      "endpoint": null,
+      "endpointEvidence": "The first plugin file path was ignored because a plugin must be a directory, so no HTTP capture exists for this exact receipt. The actual Sol serving model is recorded in route_attempt; the endpoint must not be reconstructed as a captured fact.",
+      "exactCaptureCommand": "CONTEXT_DIET_CAPTURE=/Users/drewry.pope/.local/share/opencode/tmp/opencode/context-diet-before OPENCODE_CONFIG_CONTENT='{\"plugins\":[\"/Users/drewry.pope/.local/share/opencode/tmp/opencode/context-diet-probe.mjs\"]}' /nix/store/mbkwy2hv7xx7rgp0ka4m9zksbfwnbzny-opencode-2.4.4+dbee52d/bin/opencode run --standalone --archived --model github-copilot/gpt-6.1-sol --format json 'Reply exactly OK. Do not call tools.'"
+    },
+    "after": {
+      "sessionID": "ses_e5d8aef0d0bffevqnDQFHutdgi",
+      "input": 3,
+      "cacheRead": 0,
+      "cacheWrite": 13584,
+      "totalInputContext": 13587,
+      "endpoint": "https://api.githubcopilot.com/responses",
+      "endpointEvidence": "Captured by the primary http.request hook; actual successful Sol route also recorded in route_attempt.",
+      "wireBodySha256": "e67276f60c8ebff5f8598d566146d74039aff8f84499694d987a33e2a65fd6e5",
+      "exactCaptureCommand": "CONTEXT_DIET_LIVE=1 CONTEXT_DIET_CUTS=1 TOOL_DEFINITIONS_DIR=/Users/drewry.pope/.local/share/opencode/worktree/context-diet-nix-20261214/tool-definitions CONTEXT_DIET_CAPTURE=/Users/drewry.pope/.local/share/opencode/tmp/opencode/context-diet-final-receipt OPENCODE_CONFIG_CONTENT='{\"plugins\":[\"/Users/drewry.pope/.local/share/opencode/worktree/context-diet-nix-20261214/scripts/context-diet-capture\"]}' /nix/store/mbkwy2hv7xx7rgp0ka4m9zksbfwnbzny-opencode-2.4.4+dbee52d/bin/opencode run --standalone --archived --model github-copilot/gpt-6.1-sol --format json 'Reply exactly OK. Do not call tools.'"
+    }
+  },
+  "serializedComparison": {
+    "encoding": "o200k_base",
+    "notProviderBilling": true,
+    "endpoint": "https://api.githubcopilot.com/responses",
+    "beforeSessionID": "ses_e5d8b39de8bffee1b38AY34TPr",
+    "beforeWireBodySha256": "324384d0ae3e0c0e03707fb71b875dd262afa5972a9b123a445b293fe87d9a63",
+    "afterSessionID": "ses_e5d8aef0d0bffevqnDQFHutdgi",
+    "tokensExcludingUserMessages": { "before": 18328, "after": 14884 },
+    "nativeTools": { "before": 22, "after": 18 },
+    "moves": {
+      "targeted": ["plan_info", "route_adjust", "route_stats", "route_usage", "mcpx_discover", "mcpx_project", "mcpx_retract"],
+      "measured": ["plan_info", "mcpx_discover", "mcpx_project", "mcpx_retract"],
+      "notMeasuredOnOldRuntime": "The three route_* registrations override the earlier global transform. Their separate fork placement change is not included in this receipt saving."
+    },
+    "regenerateCountsCommand": "python3 -I scripts/context-diet-budget.py BEFORE_PREFIX AFTER_PREFIX --allow-moved plan_info mcpx_discover mcpx_project mcpx_retract",
+    "captureCommandDifference": "The before proxy capture used the same directory-shaped capture plugin with CONTEXT_DIET_CUTS and CONTEXT_DIET_LIVE unset. Offline captures deliberately return HTTP 400 and can trigger fallback; only the first primary request is retained."
+  },
+  "configurationProvenance": {
+    "historicalConfigSha256": null,
+    "limitation": "The original provider-receipt runs did not record the user/inline configuration hashes. They cannot be backfilled honestly from today's mutable config. Full historical config replay fidelity is not claimed.",
+    "currentConfigObservation": {
+      "path": "$HOME/.opencode/opencode.jsonc",
+      "sha256": "4c4d7fcf9477c9dbdd35d080ca226fb7e5ec61b2c828750303508b2a7004029c",
+      "notTheHistoricalCaptureHash": true
+    },
+    "futureCaptureFix": "scripts/context-diet-capture/index.ts now writes .measurement.json with agent, primary kind, fresh-history premise, user config SHA-256 and inline config SHA-256 before the first request. The test verifies hashes and first-request identity without copying configuration values."
+  },
+  "safety": {
+    "historicalCommandNotApprovedForBlindReplay": "Do not run an opencode CLI command while service discovery is broken: a second server can resume busy sessions. Use the managed native API or independently verify standalone isolation first. These strings are provenance, not commands run by this manifest.",
+    "rawCaptures": "Private machine-local files only; not committed. They may contain model-facing instructions."
+  }
+}

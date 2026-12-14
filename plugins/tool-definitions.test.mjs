@@ -83,6 +83,17 @@ const fixtureDir = async (name, files) => {
 
 console.log("\n# tool-definitions: loading and aliases")
 
+await test("shipped search and file descriptions are concise, current v2 guidance", async () => {
+  const { readFile } = await import("node:fs/promises")
+  for (const name of ["edit", "write", "glob", "grep", "skill", "webfetch", "websearch"]) {
+    const body = await readFile(new URL(`../tool-definitions/${name}.txt`, import.meta.url), "utf8")
+    assert.ok(body.trim().length > 40, `${name}: positive control`)
+    const budget = name === "edit" ? 650 : 300
+    assert.ok(body.length <= budget, `${name}: description budget exceeded (${body.length} > ${budget})`)
+    assert.doesNotMatch(body, /\b(?:Bash tool|Task tool)\b|\{\{year\}\}|Domain filtering|live crawling|Search types/, `${name}: no unavailable fields/tools`)
+  }
+})
+
 await test("stale v1 shell/subagent descriptions never replace upstream v2 tools", async () => {
   const dir = await fixtureDir("stale-v1", [
     ["bash.txt", "${intro}\nOS: ${os}"],
@@ -223,6 +234,65 @@ await test("a directory named *.txt is skipped; its valid neighbours still load 
   assert.equal(rec.updates.get("zzz"), "ZZZ BODY")
   assert.equal(rec.updates.has("mid"), false)
   assert.equal(rec.updates.size, 2)
+})
+
+await test("search-only tools retain schemas, executors, namespace, idempotence and permission", async () => {
+  const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
+  const all = [...SEARCH_ONLY, ...NATIVE_TO_SEARCH]
+  const dir = await fixtureDir("visibility", [["skill.txt", "LOAD SKILL BODY"]])
+  const plugin = await loadPlugin(dir)
+  const execute = () => "oracle"
+  const tools = new Map(all.map(id => [id, { description: "original", input: { type: "object" }, execute,
+    options: { namespace: "comms", codemode: { pinned: true, idempotent: true }, permission: "edit" } }]))
+  tools.set("comms_msg", { options: { codemode: true, pinned: true } })
+  const original = new Map([...tools].map(([id, tool]) => [id, { ...tool, options: structuredClone(tool.options) }]))
+  await plugin.setup({ tool: { transform: async fn => fn({ get: id => tools.get(id), update: (id, fn) => {
+    if (tools.has(id)) fn(tools.get(id))
+  } }) }, session: { hook: async () => {} } })
+  for (const id of all) {
+    const tool = tools.get(id), old = original.get(id)
+    assert.equal(tool.options.codemode.pinned, false)
+    assert.equal(tool.options.pinned, false)
+    assert.equal(tool.input, old.input)
+    assert.equal(tool.execute, old.execute)
+    for (const field of ["namespace", "permission"]) assert.equal(tool.options[field], old.options[field])
+    assert.equal(tool.options.codemode.idempotent, true)
+  }
+  assert.deepEqual(tools.get("comms_msg"), original.get("comms_msg"), "coordination tool remains pinned")
+})
+
+await test("missing or empty skill descriptions are not promoted into default triggers", async () => {
+  for (const description of [undefined, "", "  "]) {
+    const skill = { id: "plan-tracking", description, content: "complete workflow", path: "/skills/plan-tracking/SKILL.md", autoinvoke: true }
+    const original = structuredClone(skill)
+    const dir = await fixtureDir(`hidden-skill-${importSeq}`, [["skill.txt", "LOAD SKILL BODY"]])
+    const plugin = await loadPlugin(dir)
+    const { ctx } = makeCtx()
+    ctx.skill = { transform: async fn => fn({ get: id => id === skill.id ? skill : undefined, update: (id, fn) => fn(skill) }) }
+    await plugin.setup(ctx)
+    assert.deepEqual(skill, original, "a trigger rewrite must not advertise a previously empty/missing description")
+  }
+})
+
+await test("compact skill triggers preserve bodies, paths and explicit invocation", async () => {
+  const { SKILL_DESCRIPTIONS } = await import("./tool-definitions.ts")
+  assert.ok(Object.keys(SKILL_DESCRIPTIONS).length >= 15, "positive control: shipped inventory")
+  const skills = new Map(Object.keys(SKILL_DESCRIPTIONS).map(id => [id, { id, description: "long trigger",
+    content: "complete unchanged workflow", path: `/skills/${id}/SKILL.md`, autoinvoke: true }]))
+  const original = structuredClone(skills)
+  const dir = await fixtureDir("skills", [["skill.txt", "LOAD SKILL BODY"]])
+  const plugin = await loadPlugin(dir)
+  const { ctx } = makeCtx()
+  ctx.skill = { transform: async fn => fn({ get: id => skills.get(id), update: (id, fn) => fn(skills.get(id)) }) }
+  await plugin.setup(ctx)
+  for (const [id, skill] of skills) {
+    assert.ok(skill.description.length <= 160, `${id}: compact trigger budget`)
+    assert.deepEqual({ ...skill, description: "long trigger" }, original.get(id), `${id}: only description changes`)
+  }
+  for (const [id, terms] of Object.entries({ opencode: ["V1-to-V2", "SDK/API"], "voice-transform-design": ["Wispr", "dictionary"],
+    "routing-config": ["weights", "budgets"], "stage-goals": ["design", "implementation"], "skill-writer": ["Codex", "trigger"] })) {
+    for (const term of terms) assert.ok(skills.get(id).description.includes(term), `${id}: trigger ${term}`)
+  }
 })
 
 console.log("\n# tool-definitions: session reapply hooks")

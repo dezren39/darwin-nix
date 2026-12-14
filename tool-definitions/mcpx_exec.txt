@@ -1,0 +1,1 @@
+Run TypeScript in the mcpx daemon: await tools.<server>.<tool>(args), top-level await allowed. Discover exact signatures first; only printed output returns. Find more with execute search or mcpx search <task>. Server secrets must be available before execution. Use execute for built-in comms/opencode/OpenChamber; those are not mcpx servers.

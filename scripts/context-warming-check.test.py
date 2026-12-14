@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Oracle: declared model/provider/global warming precedence, not zero for Opus."""
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+
+spec = importlib.util.spec_from_file_location('warming_check', pathlib.Path(__file__).with_name('context-warming-check.py'))
+check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check)
+
+
+class WarmingPolicyTests(unittest.TestCase):
+    policy = {'global': False, 'providers': {'github-copilot': False},
+              'models': {'github-copilot/claude-opus-5.5': True}}
+
+    def events(self, models):
+        markers = [(str(index), 2000, 'run') for index, _ in enumerate(models)]
+        generations = [{'session': str(index), 'at': 2050, 'run': 'run',
+                        'provider': 'github-copilot', 'model': model} for index, model in enumerate(models)]
+        first = {str(index): 1000 for index, _ in enumerate(models)}
+        return markers, generations, first
+
+    def test_allowed_opus_warm_passes(self):
+        result = check.evaluate_warming(*self.events(['claude-opus-5.5']), self.policy)
+        self.assertTrue(result['pass'])
+        self.assertEqual(result['allowed_warm_requests'], 1)
+        self.assertEqual(result['forbidden_warm_requests'], [])
+
+    def test_allowed_opus_plus_forbidden_sol_fails_only_for_sol(self):
+        result = check.evaluate_warming(*self.events(['claude-opus-5.5', 'gpt-6.1-sol']), self.policy)
+        self.assertFalse(result['pass'])
+        self.assertEqual(result['allowed_warm_requests'], 1)
+        self.assertEqual([event['model'] for event in result['forbidden_warm_requests']], ['gpt-6.1-sol'])
+
+    def test_provider_default_beats_global_and_model_beats_provider(self):
+        policy = {**self.policy, 'global': True}
+        self.assertFalse(check.warming_allowed(policy, 'github-copilot', 'gpt-6.1-sol'))
+        self.assertTrue(check.warming_allowed(policy, 'github-copilot', 'claude-opus-5.5'))
+        self.assertTrue(check.warming_allowed({'global': {}}, 'other', 'model'))
+
+    def test_unmatched_warm_is_unknown_not_success(self):
+        markers, _, first = self.events(['claude-opus-5.5'])
+        result = check.evaluate_warming(markers, [], first, self.policy)
+        self.assertFalse(result['pass'])
+        self.assertEqual(result['unmatched_warm_markers'], 1)
+
+    def test_jsonc_layers_keep_model_override_without_mutating_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory) / 'base.jsonc'
+            project = pathlib.Path(directory) / 'project.jsonc'
+            base.write_text('''{ // user intent
+              "warming": false,
+              "providers": { "github-copilot": {
+                "settings": {"cache":{"warming":false}},
+                "models": {"claude-opus-5.5":{"settings":{"cache":{"warming":true}}}},
+              } },
+            }''')
+            project.write_text('{"warming":true}')
+            original = base.read_bytes(), project.read_bytes()
+            policy = check.load_policy([str(base), str(project)])
+            self.assertTrue(check.warming_allowed(policy, 'github-copilot', 'claude-opus-5.5'))
+            self.assertFalse(check.warming_allowed(policy, 'github-copilot', 'gpt-6.1-sol'))
+            self.assertEqual((base.read_bytes(), project.read_bytes()), original)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -375,7 +375,11 @@ as successful retrievals.
 ### Arctic packaging and activation
 
 `/v1/embeddings` is a separate native Snowflake API, not the comms or tool-search
-model. The running build first lacked its HF snapshot, then failed loading
+model. Its existing in-process cache is not idle-evicted by this change; there
+is no new standalone embedding server. The opt-in document CLI ends its private
+inference process, but idle-unloading the native model in a long-lived OpenCode
+server remains unimplemented. The running build first lacked its HF snapshot,
+then failed loading
 `@rpath/libonnxruntime.1.dylib`. The locked Node dependency already contains the
 library; OpenCode's Nix derivation copied the Linux `.so` only. The fork fix
 ships the Darwin dylib and adds its loader directory. Its regression probe
@@ -388,7 +392,11 @@ path instead of relying on a user's mutable cache. No model code is executed.
 The snapshot and CodeDB packages built before the disk incident. The exact
 Darwin packaging fix also built against the installed locked source and
 passed its native-addon probe. The latest fork's new dependency build timed out;
-the full laptop build was canceled on the Lead's low-disk instruction. No
+the full laptop build was canceled on the Lead's low-disk instruction. The
+fresh fork worktree lacked the generated `.husky/_` pre-push wrapper even though
+Git was configured to use it; the plain push ran no hook and provides no root
+typecheck pass. The fork PR stays draft until the main repair lands, builds are
+cleared, the branch is rebased, and the executable hook actually runs. No
 switch, OpenCode/OpenChamber restart, or Nix GC was performed. Merge/re-pin the
 fork fix before activating the model default. Config/package activation and
 any running-server replacement remain the operator's decision.

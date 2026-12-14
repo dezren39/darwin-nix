@@ -70,10 +70,14 @@ for old, new in {
     "script='${start}'": 'script="$ROOT/start-script"',
     "target='${ocPkgs.opencode}/bin/opencode'": 'target="$ROOT/opencode-bin"',
     "${ocPkgs.service-events}/bin/service-event": "service-event",
+    "${toString port}": "3000",
+    "${serverUrl}": "http://127.0.0.1:3000",
 }.items():
     deploy = deploy.replace(old, new)
-for tool in ("id", "shasum", "awk", "readlink", "grep"):
+for tool in ("id", "shasum", "awk", "readlink", "grep", "curl"):
     deploy = deploy.replace(f"/usr/bin/{tool}", tool)
+for tool in ("lsof",):
+    deploy = deploy.replace(f"/usr/sbin/{tool}", tool)
 for tool in ("sleep", "launchctl", "mkdir", "ln", "cat", "sh"):
     deploy = deploy.replace(f"/bin/{tool}", tool)
 open(os.path.join(work, "deploy.sh"), "w").write(dedent_block(deploy))
@@ -305,33 +309,49 @@ prepare_case() { # $1 fixture root; $2 password text or missing; $3 previous mar
   fi
 }
 
-# Stateful launchctl stub:
+# Stateful launchctl + lsof + curl stubs for openchamberDeploy:
 #   INITIAL_STATE: running | not-running | parked | unloaded
+#   INITIAL_PID: initial job pid when running (default 4100)
+#   NEW_PID: job pid assigned on kickstart -k / bootstrap (default 4200)
 #   KICKSTART_RC: exit code for kickstart (default 0)
 #   BOOTSTRAP_RC: exit code for bootstrap (default 0)
 #   STUCK_LOADED: 1 keeps job loaded after bootout
 #   NEVER_RUNNING: 1 keeps job not-running after bootstrap
-#   RUN_AFTER_POLLS: transitions to running on Nth print after bootstrap (default 1)
+#   RUN_AFTER_POLLS: transitions to running on Nth print after start (default 1)
+#   PORT_OWNER_MODE: job (NEW_PID owns port once running) | none | foreign (FOREIGN_PID) | old (INITIAL_PID)
+#   FOREIGN_PID: unrelated pid owning port 3000 when PORT_OWNER_MODE=foreign (default 22457)
+#   DEPLOY_HTTP_CODE: HTTP status returned by curl once port has an owner (default 401; 000 simulates unresponsive)
 run_deploy_state() { # $1 root; $2 out file; $3 initial state
   local root=$1 out=$2 init_state=$3
   printf '%s\n' "$init_state" > "$root/job-state"
+  if [ "$init_state" = running ]; then
+    printf '%s\n' "${INITIAL_PID:-4100}" > "$root/job-pid"
+  else
+    rm -f "$root/job-pid"
+  fi
   ROOT="$root" HOME="$root/home" PATH="$work/bin:$PATH" \
     DEPLOY_SCRIPT="$work/deploy.sh" \
+    INITIAL_PID="${INITIAL_PID:-4100}" \
+    NEW_PID="${NEW_PID:-4200}" \
     KICKSTART_RC="${KICKSTART_RC:-0}" \
     BOOTSTRAP_RC="${BOOTSTRAP_RC:-0}" \
     STUCK_LOADED="${STUCK_LOADED:-0}" \
     NEVER_RUNNING="${NEVER_RUNNING:-0}" \
     RUN_AFTER_POLLS="${RUN_AFTER_POLLS:-1}" \
+    PORT_OWNER_MODE="${PORT_OWNER_MODE:-job}" \
+    FOREIGN_PID="${FOREIGN_PID:-22457}" \
+    DEPLOY_HTTP_CODE="${DEPLOY_HTTP_CODE:-401}" \
     bash -c '
       set -u
       launchctl() {
         local cmd=$1
         if [ "$cmd" = print ]; then
-          local st
+          local st cur_pid
           st=$(cat "$ROOT/job-state" 2>/dev/null || echo unloaded)
           case "$st" in
             running)
-              echo "state = running"
+              cur_pid=$(cat "$ROOT/job-pid" 2>/dev/null || echo "$INITIAL_PID")
+              printf "\tstate = running\n\tpid = %s\n" "$cur_pid"
               return 0
               ;;
             not-running)
@@ -348,7 +368,8 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
               echo "$p" > "$ROOT/post-boot-prints"
               if [ "$NEVER_RUNNING" != 1 ] && [ "$p" -ge "$RUN_AFTER_POLLS" ]; then
                 echo running > "$ROOT/job-state"
-                echo "state = running"
+                echo "$NEW_PID" > "$ROOT/job-pid"
+                printf "\tstate = running\n\tpid = %s\n" "$NEW_PID"
               else
                 echo "state = spawn scheduled"
               fi
@@ -362,17 +383,23 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
         printf "%s\n" "$*" >> "$ROOT/calls.log"
         case "$cmd" in
           kickstart)
+            if [ "$KICKSTART_RC" -eq 0 ]; then
+              echo starting > "$ROOT/job-state"
+              rm -f "$ROOT/post-boot-prints"
+            fi
             return "$KICKSTART_RC"
             ;;
           bootout)
             if [ "$STUCK_LOADED" != 1 ]; then
               echo unloaded > "$ROOT/job-state"
+              rm -f "$ROOT/job-pid"
             fi
             return 0
             ;;
           bootstrap)
             if [ "$BOOTSTRAP_RC" -eq 0 ]; then
               echo starting > "$ROOT/job-state"
+              rm -f "$ROOT/post-boot-prints"
             fi
             return "$BOOTSTRAP_RC"
             ;;
@@ -380,6 +407,43 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
             return 0
             ;;
         esac
+        return 0
+      }
+      lsof() {
+        local st cur_pid
+        st=$(cat "$ROOT/job-state" 2>/dev/null || echo unloaded)
+        cur_pid=$(cat "$ROOT/job-pid" 2>/dev/null || echo "")
+        case "$PORT_OWNER_MODE" in
+          job)
+            if [ "$st" = running ] && [ -n "$cur_pid" ]; then
+              echo "$cur_pid"
+              return 0
+            fi
+            return 1
+            ;;
+          foreign)
+            echo "$FOREIGN_PID"
+            return 0
+            ;;
+          old)
+            echo "$INITIAL_PID"
+            return 0
+            ;;
+          none)
+            return 1
+            ;;
+        esac
+      }
+      curl() {
+        if [ "$DEPLOY_HTTP_CODE" = 000 ]; then
+          printf "000"
+          return 7
+        fi
+        if [ "$PORT_OWNER_MODE" = none ]; then
+          printf "000"
+          return 7
+        fi
+        printf "%s" "$DEPLOY_HTTP_CODE"
         return 0
       }
       run() { "$@"; }
@@ -533,7 +597,7 @@ recover_never_runs="$work/recover-never-runs"
 prepare_case "$recover_never_runs" hunter2 "$recover_never_runs/start-script:$real_hash"
 rc=$(NEVER_RUNNING=1 run_deploy_state "$recover_never_runs" "$work/recover-never-runs.out" not-running)
 [ "$rc" -eq 1 ] && grep -q 'deploy.recover-failed cause=not-running' "$recover_never_runs/events.log" 2>/dev/null \
-  && [ "$(cat "$recover_never_runs/sleeps" 2>/dev/null)" = 50 ]
+  && [ "$(cat "$recover_never_runs/sleeps" 2>/dev/null)" = 150 ]
 check "deploy: recovery fails cleanly after bounded polls if job never reaches running" $?
 
 # 3m. Unchanged key + down job with missing plist fails loudly before mutating launchd.
@@ -553,6 +617,57 @@ rc=$(STUCK_LOADED=1 run_deploy_state "$recover_stuck" "$work/recover-stuck.out" 
   && ! grep -q 'bootstrap' "$recover_stuck/calls.log" 2>/dev/null \
   && [ "$(cat "$recover_stuck/sleeps" 2>/dev/null)" = 50 ]
 check "deploy: stuck-loaded job after bootout aborts recovery cleanly without racing bootstrap" $?
+
+# 3o. Running /bin/sh bootstrap with NO port-3000 listener must NOT false-pass recovery!
+recover_shell_only="$work/recover-shell-only"
+prepare_case "$recover_shell_only" hunter2 "$recover_shell_only/start-script:$real_hash"
+rc=$(PORT_OWNER_MODE=none NEW_PID=4301 run_deploy_state "$recover_shell_only" "$work/recover-shell-only.out" not-running)
+[ "$rc" -eq 1 ] && grep -q 'deploy.recover-failed cause=not-running' "$recover_shell_only/events.log" 2>/dev/null \
+  && ! grep -q 'deploy.recover ' "$recover_shell_only/events.log" 2>/dev/null \
+  && grep -Fq 'job_pid=4301' "$work/recover-shell-only.out" \
+  && grep -Fq 'port_3000_owners=none' "$work/recover-shell-only.out"
+check "deploy: running shell without port-3000 ownership fails recovery clearly" $?
+
+# 3p. Unrelated/manual server (e.g. PID 22457) owns port 3000 and answers HTTP 401:
+# recovery must fail naming the foreign port owner instead of false-passing!
+recover_foreign="$work/recover-foreign"
+prepare_case "$recover_foreign" hunter2 "$recover_foreign/start-script:$real_hash"
+rc=$(PORT_OWNER_MODE=foreign FOREIGN_PID=22457 NEW_PID=4401 DEPLOY_HTTP_CODE=401 run_deploy_state "$recover_foreign" "$work/recover-foreign.out" parked)
+[ "$rc" -eq 1 ] && grep -q 'deploy.recover-failed cause=parked' "$recover_foreign/events.log" 2>/dev/null \
+  && ! grep -q 'deploy.recover ' "$recover_foreign/events.log" 2>/dev/null \
+  && grep -Fq 'job_pid=4401' "$work/recover-foreign.out" \
+  && grep -Fq 'port_3000_owners=22457' "$work/recover-foreign.out"
+check "deploy: unrelated port-3000 owner answering HTTP 401 fails recovery naming owner PID" $?
+
+# 3q. Key changed + down job with unrelated port-3000 owner: must NOT write deployed marker!
+start_foreign="$work/start-foreign"
+prepare_case "$start_foreign" hunter2 "$start_foreign/start-script:$old_hash"
+rc=$(PORT_OWNER_MODE=foreign FOREIGN_PID=22457 NEW_PID=4402 DEPLOY_HTTP_CODE=401 run_deploy_state "$start_foreign" "$work/start-foreign.out" not-running)
+[ "$rc" -eq 1 ] && grep -q 'deploy.start-failed cause=ui-password-changed' "$start_foreign/events.log" 2>/dev/null \
+  && ! grep -q 'deploy.restart' "$start_foreign/events.log" 2>/dev/null \
+  && [ "$(cat "$start_foreign/state/deployed")" = "$start_foreign/start-script:$old_hash" ] \
+  && grep -Fq 'port_3000_owners=22457' "$work/start-foreign.out"
+check "deploy: key-changed start fails without writing marker when foreign PID owns port 3000" $?
+
+# 3r. Key changed + running job kickstart -k where foreign/old PID still owns port 3000:
+# must NOT write deployed marker!
+restart_foreign="$work/restart-foreign"
+prepare_case "$restart_foreign" hunter2 "$restart_foreign/start-script:$old_hash"
+rc=$(PORT_OWNER_MODE=foreign FOREIGN_PID=22457 INITIAL_PID=4100 NEW_PID=4403 DEPLOY_HTTP_CODE=401 run_deploy_state "$restart_foreign" "$work/restart-foreign.out" running)
+[ "$rc" -eq 1 ] && grep -q 'deploy.start-failed cause=ui-password-changed' "$restart_foreign/events.log" 2>/dev/null \
+  && ! grep -q 'deploy.restart' "$restart_foreign/events.log" 2>/dev/null \
+  && [ "$(cat "$restart_foreign/state/deployed")" = "$restart_foreign/start-script:$old_hash" ] \
+  && grep -Fq 'port_3000_owners=22457' "$work/restart-foreign.out"
+check "deploy: kickstart -k restart fails without writing marker when foreign PID owns port 3000" $?
+
+# 3s. True job PID owns port 3000, but HTTP never answers (000) -> fails cleanly!
+recover_no_http="$work/recover-no-http"
+prepare_case "$recover_no_http" hunter2 "$recover_no_http/start-script:$real_hash"
+rc=$(PORT_OWNER_MODE=job NEW_PID=4501 DEPLOY_HTTP_CODE=000 run_deploy_state "$recover_no_http" "$work/recover-no-http.out" not-running)
+[ "$rc" -eq 1 ] && grep -q 'deploy.recover-failed cause=not-running' "$recover_no_http/events.log" 2>/dev/null \
+  && grep -Fq 'job_pid=4501' "$work/recover-no-http.out" \
+  && grep -Fq 'http_code=000' "$work/recover-no-http.out"
+check "deploy: job owning port 3000 without HTTP response fails readiness gate" $?
 
 # ---------------------------------------------------------------------------
 # 4. openchamber-serve (start script) behavioral tests

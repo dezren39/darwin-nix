@@ -54,7 +54,9 @@ until `127.0.0.1:3000` answers HTTP and launches the app via stock
 does not rely on store-backed shell initialization; `KeepAlive = {
 SuccessfulExit = false; }` with `ThrottleInterval = 5` retries across slow cold
 boots until the open succeeds with exit `0`, after which launchd ends the job
-so quitting the app manually does not reopen it. For interactive launches (Spotlight, Dock, Finder), both variables
+so quitting the app manually stays quit until the next login (or a switch whose
+`org.nixos.openchamber-desktop` plist changes and reloads once with
+`RunAtLoad`). For interactive launches (Spotlight, Dock, Finder), both variables
 are also set in `environment.variables`; `launchd.user.envVariables` alone is
 applied by `launchctl setenv` during activation and is gone after every reboot.
 Without them the app runs its own server (`0.0.0.0:<random port>`, reachable from
@@ -126,10 +128,18 @@ decides on every switch instead:
 - Key changed while down/parked/unloaded, or key unchanged while
   down/parked/unloaded: bounded, checked recovery via `launchctl bootout` (only
   when loaded, waiting for unload) and `launchctl bootstrap` through
-  `~/Library/LaunchAgents/org.nixos.openchamber.plist`, then polling until
-  `launchctl print` reports `state = running`. This avoids `launchctl kickstart`
-  hanging on jobs launchd parked after `EX_CONFIG` (78) and prevents a down job
-  from staying stopped behind `deploy.unchanged running=0`.
+  `~/Library/LaunchAgents/org.nixos.openchamber.plist`. This avoids `launchctl
+  kickstart` hanging on jobs launchd parked after `EX_CONFIG` (78) and prevents
+  a down job from staying stopped behind `deploy.unchanged running=0`.
+- After every start, restart, or recovery — before emitting `deploy.restart` /
+  `deploy.recover` or writing `~/.local/state/openchamber/deployed` — a bounded
+  readiness gate (up to 30 s: 150 x 0.2 s) verifies that launchd's tracked job
+  `pid` (different from the previous `pid` on restart) owns TCP `LISTEN` port
+  `3000` via `/usr/sbin/lsof` (in-process `startWebUiServer`,
+  `commands-serve.ts:221-300`) **and** `http://127.0.0.1:3000/` answers HTTP
+  (`401` counts as up). If an unrelated process holds port `3000`, activation
+  never kills it: it fails naming the job PID and actual port owner so the
+  deploy operator handles transition explicitly.
 - Key unchanged while running and the OpenCode link target changed: `launchctl
   kill SIGHUP`, and OpenChamber hands its OpenCode over to the new binary in
   place.
@@ -211,7 +221,8 @@ unavailable right at login:
   becoming ready minutes after GUI login). Once ready it opens the app via
   `/usr/bin/open --env` with `OPENCHAMBER_SERVER_URL` and
   `OPENCHAMBER_SKIP_LOCAL_SERVER=1` and exits `0`, ending the job so quitting
-  the app manually does not reopen it.
+  the app manually stays quit until the next login (or a switch whose
+  `org.nixos.openchamber-desktop` plist changes and triggers `RunAtLoad` once).
 
 ## Only one of each
 

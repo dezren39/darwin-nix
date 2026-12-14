@@ -51,10 +51,11 @@
 # `OPENCHAMBER_SKIP_LOCAL_SERVER=1`), so early login does not depend on
 # store-backed shell initialization. Non-zero exit retries across slow cold
 # boots (e.g. store/daemon taking >90 s after GUI login), while exit 0 after
-# opening ends the job so quitting the app manually does not reopen it.
-# Interactive launches also read the same variables from the login shell
-# (`environment.variables` in `configuration.nix`); `launchd.user.envVariables`
-# alone is lost at reboot.
+# opening ends the job so quitting the app manually stays quit until the next
+# login (or a switch whose `org.nixos.openchamber-desktop` plist changes and
+# triggers `RunAtLoad` once). Interactive launches also read the same variables
+# from the login shell (`environment.variables` in `configuration.nix`);
+# `launchd.user.envVariables` alone is lost at reboot.
 {
   config,
   lib,
@@ -135,7 +136,8 @@ let
   # `/nix/store` or the Nix daemon takes minutes after GUI login. Once ready, it
   # opens the app once with attach-only variables passed both in the process
   # environment and via `/usr/bin/open --env` and exits 0, ending the job so
-  # quitting the app manually stays quit.
+  # quitting the app manually stays quit until the next login (or a switch that
+  # changes this agent's plist and reloads it once with RunAtLoad).
   desktopLaunchBootstrap = ''
     app='${desktopApp}'
     server_url='${serverUrl}'
@@ -424,12 +426,14 @@ in
         loaded=0
         running=0
         parked=0
+        old_pid=""
         print_out=""
         if print_out="$(/bin/launchctl print "$job" 2>/dev/null)"; then
           loaded=1
           if printf '%s\n' "$print_out" | /usr/bin/grep -q 'state = running'; then
             running=1
           fi
+          old_pid="$(printf '%s\n' "$print_out" | /usr/bin/awk -F' = ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }')"
           if printf '%s\n' "$print_out" | /usr/bin/grep -Eq 'event triggers|last exit code = 78'; then
             parked=1
           fi
@@ -449,12 +453,65 @@ in
         event() {
           [[ -v DRY_RUN ]] || ${ocPkgs.service-events}/bin/service-event openchamber-deploy "$@" || true
         }
+        # Bounded readiness gate run after every start, restart, or recovery
+        # before recording success or updating $state/deployed. Because
+        # org.nixos.openchamber execs `/bin/sh -> start -> openchamber serve
+        # --foreground` (in-process `startWebUiServer`, commands-serve.ts:221-300),
+        # launchd's `state = running` alone only proves the bootstrap shell
+        # spawned, and HTTP alone can be answered by an unrelated manual server
+        # holding port 3000. Require launchd's tracked job PID (distinct from
+        # $exclude_pid on restart) to own TCP LISTEN port 3000 via
+        # /usr/sbin/lsof AND http://127.0.0.1:3000/ to answer HTTP (401 counts).
+        # Never kill unrelated processes here: fail naming the port owner and
+        # leave transition to the deploy operator.
+        wait_for_job_ready() {
+          local exclude_pid="''${1:-}"
+          if [[ -v DRY_RUN ]]; then
+            return 0
+          fi
+          local waited=0 last_pid=none last_owners=none last_code=none
+          local p cur_pid owners owners_csv code
+          while :; do
+            last_pid=none
+            last_owners=none
+            last_code=none
+            p="$(/bin/launchctl print "$job" 2>/dev/null || true)"
+            cur_pid=""
+            if printf '%s\n' "$p" | /usr/bin/grep -q 'state = running'; then
+              cur_pid="$(printf '%s\n' "$p" | /usr/bin/awk -F' = ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }')"
+              if [ -n "$cur_pid" ]; then
+                last_pid="$cur_pid"
+              fi
+            fi
+            owners="$(/usr/sbin/lsof -nP -iTCP:${toString port} -sTCP:LISTEN -t 2>/dev/null || true)"
+            if [ -n "$owners" ]; then
+              owners_csv="$(printf '%s\n' "$owners" | /usr/bin/awk 'NR == 1 { s = $1 } NR > 1 { s = s "," $1 } END { print s }')"
+              last_owners="$owners_csv"
+            fi
+            if [ -n "$cur_pid" ] && [ "$cur_pid" != "$exclude_pid" ] \
+              && [ -n "$owners" ] && printf '%s\n' "$owners" | /usr/bin/grep -qx "$cur_pid"; then
+              code="$(/usr/bin/curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 2 '${serverUrl}/' 2>/dev/null || true)"
+              if [ -n "$code" ]; then
+                last_code="$code"
+              fi
+              case "$code" in
+                [1-5][0-9][0-9]) return 0 ;;
+              esac
+            fi
+            if [ "$waited" -ge 150 ]; then
+              echo "openchamberDeploy: $job did not own port ${toString port} and answer HTTP after $waited polls (job_pid=$last_pid, port_${toString port}_owners=$last_owners, http_code=$last_code)" >&2
+              return 1
+            fi
+            /bin/sleep 0.2
+            waited=$((waited + 1))
+          done
+        }
         # Safe bounded recovery for a down, parked, or unloaded job:
         # `launchctl kickstart` hangs on jobs launchd parked after EX_CONFIG
         # (78) on a missing executable (docs/services.md) and fails when the
         # job is unloaded. Booting out (only if loaded), waiting for unload,
-        # bootstrapping the installed plist, and verifying `state = running`
-        # handles all three without touching a healthy running job.
+        # bootstrapping the installed plist, and verifying port ownership +
+        # HTTP readiness handles all three without touching a healthy running job.
         recover_down_job() {
           if [[ ! -v DRY_RUN ]] && [ ! -r "$plist" ]; then
             echo "openchamberDeploy: installed plist $plist is not readable; cannot recover $job" >&2
@@ -477,18 +534,7 @@ in
           if ! run /bin/launchctl bootstrap "$domain" "$plist"; then
             return 1
           fi
-          if [[ ! -v DRY_RUN ]]; then
-            waited=0
-            while ! /bin/launchctl print "$job" 2>/dev/null | /usr/bin/grep -q 'state = running'; do
-              if [ "$waited" -ge 50 ]; then
-                echo "openchamberDeploy: $job did not reach state = running after bootstrap ($waited polls)" >&2
-                return 1
-              fi
-              /bin/sleep 0.1
-              waited=$((waited + 1))
-            done
-          fi
-          return 0
+          wait_for_job_ready ""
         }
         deployed="$(/bin/cat "$state/deployed" 2>/dev/null || true)"
         if [ -z "$deployed" ]; then
@@ -502,13 +548,13 @@ in
           # New OpenChamber (or start script, or UI password): restart.
           # SIGTERM leaves the managed OpenCode running and the new process
           # adopts it.
-          # Only record the deploy (event + marker) after the start
-          # succeeds: writing $state/deployed on a failed start made the
-          # next activation take the deploy.unchanged branch and never
-          # retry the start until the key changed (#2000).
+          # Only record the deploy (event + marker) after the new job PID
+          # owns port 3000 and answers HTTP: writing $state/deployed on a
+          # failed start or port conflict made the next activation take the
+          # deploy.unchanged branch and never retry (#2000).
           if [ "$running" = 1 ]; then
             start_cmd="/bin/launchctl kickstart -k $job"
-            if ! run /bin/launchctl kickstart -k "$job"; then
+            if ! run /bin/launchctl kickstart -k "$job" || ! wait_for_job_ready "$old_pid"; then
               event deploy.start-failed cause="$why" running="$running" \
                 previous_script="''${deployed%%:*}" script="$script"
               echo "openchamberDeploy: failed to restart OpenChamber ($start_cmd); deployed marker not updated, will retry on next activation" >&2

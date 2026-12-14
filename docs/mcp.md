@@ -285,7 +285,10 @@ Agents in OpenCode also see these plugins:
 These are frozen run results, also saved in
 `scripts/retrieval-results-2026-12-14.json`, not a live status inventory. The
 retrieval fixture was measured before this report section was appended; a new
-run also indexes changed documentation and may produce different ranks.
+run also indexes changed documentation and may produce different ranks. These
+small results are preliminary: the user requested a larger independent-gold,
+weight-swept comparison with confidence intervals, queued after the native
+backend's remaining deployment-hash gate.
 
 `ARCTIC_RUNTIME_DIR=<locked Darwin runtime> node scripts/retrieval-bench.mjs`
 compared ten literal queries captured from the Lead and search lane logs:
@@ -375,11 +378,26 @@ as successful retrievals.
 ### Arctic packaging and activation
 
 `/v1/embeddings` is a separate native Snowflake API, not the comms or tool-search
-model. Its existing in-process cache is not idle-evicted by this change; there
-is no new standalone embedding server. The opt-in document CLI ends its private
-inference process, but idle-unloading the native model in a long-lived OpenCode
-server remains unimplemented. The running build first lacked its HF snapshot,
-then failed loading
+model. Follow-up fork work now runs it in a supervised local stdio process:
+ten idle minutes (`LOCAL_EMBED_IDLE_MS`) terminate that worker, while active calls
+are protected and the next concurrent calls share one reload. No HTTP sidecar
+or hosted provider is added. The original in-process release and disabled CPU
+arena/pattern options both left roughly a gigabyte resident, so neither was
+called a memory-reclamation fix.
+
+The source-only `NODE_PATH=<existing deps> bun test/embeddings-idle-memory.ts
+<snapshot>` harness uses independent `/bin/ps` RSS for parent plus model child.
+Its fork fixture `packages/core/test/fixtures/embeddings-idle-memory.json`
+records (Python conversion of byte RSS by 1,048,576) 19.2 MiB baseline,
+1073.3 MiB loaded, 20.9 MiB after
+first idle, 1083.9 MiB during concurrent reload (one worker), and 21.4 MiB after
+second idle (zero workers). These are isolated source-harness measurements, not
+whole managed-server RSS; the fresh compiled-worker build still needs the
+operator's approval. Clock tests and a failing-expiry mutation cover the
+production resource path, and the CLI bootstrap oracle excludes normal CLI/TUI
+startup from the private worker.
+
+The running build first lacked its HF snapshot, then failed loading
 `@rpath/libonnxruntime.1.dylib`. The locked Node dependency already contains the
 library; OpenCode's Nix derivation copied the Linux `.so` only. The fork fix
 ships the Darwin dylib and adds its loader directory. Its regression probe
@@ -393,10 +411,24 @@ The snapshot and CodeDB packages built before the disk incident. The exact
 Darwin packaging fix also built against the installed locked source and
 passed its native-addon probe. The latest fork's new dependency build timed out;
 the full laptop build was canceled on the Lead's low-disk instruction. The
-fresh fork worktree lacked the generated `.husky/_` pre-push wrapper even though
-Git was configured to use it; the plain push ran no hook and provides no root
-typecheck pass. The fork PR stays draft until the main repair lands, builds are
-cleared, the branch is rebased, and the executable hook actually runs. No
-switch, OpenCode/OpenChamber restart, or Nix GC was performed. Merge/re-pin the
-fork fix before activating the model default. Config/package activation and
-any running-server replacement remain the operator's decision.
+historical first fork push lacked the generated `.husky/_` wrapper; it was not
+a root-typecheck pass. After the main repair, a normal `origin/main` merge and
+read-only reuse of the permission-zero dependency store, the real executable
+`.husky/pre-push` passed: 38 successful / 38 total, using
+`PATH=/run/current-system/sw/bin:$PATH git push origin arctic-darwin`. The exact
+footer is posted on OpenCode PR #3184. The user approved keeping the packaging
+and worker parts combined. Review then caught an undeclared CLI Core dependency
+and a root-linked test that masked it; head `904899842c` fixes the manifest,
+lock and clean CLI-only resolution oracle (old manifest red, fixed green), with
+a new real-hook 38/38 pass. Merge remains blocked on a real node_modules FOD hash,
+whose build is allowed only after the deploy lane finishes.
+
+Determinate Nix automatic low-disk GC reclaimed the unrooted model snapshot.
+The narrowly approved `nix build .#arctic-snapshot --out-link
+result-arctic-snapshot` re-fetched only fixed assets and copy assembly, no
+compile. Python file-size sum and `nix-store -q --roots` verify 328,001,380 bytes
+in four files and an owned persistent GC root. The memory repeat used that root.
+No agent-triggered switch, OpenCode/OpenChamber restart, dependency install, or
+Nix GC was performed. Merge/re-pin the fork fix before activating the model
+default. Final compiled/system builds and activation remain the operator's
+decision.

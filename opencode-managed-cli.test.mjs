@@ -11,12 +11,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const helperPath = fileURLToPath(new URL("./opencode-managed-cli.mjs", import.meta.url));
-const scratchBase = "/Users/drewry.pope/.local/share/opencode/tmp/opencode";
+const scratchBase = process.env.TMPDIR || tmpdir();
 
 function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -439,13 +440,22 @@ test("fails closed without invoking child on missing, symlink, malformed, closed
     assert.equal(res.stderr.includes(fx.secret), false);
   }
 
-  // 8. PID reused by non-opencode process
+  // 8. PID reused by non-opencode process carrying argv secrets must not echo observed cmdline
   {
-    const fx = makeFixture(t, { psLine: "/bin/sleep 3600" });
+    const foreignSecret = "foreign-proc-argv-secret-99887766";
+    const fx = makeFixture(t, {
+      psLine: `/usr/bin/curl -u admin:${foreignSecret} https://internal.example/api`,
+    });
     const res = fx.runCli(["api", "get", "/api/info"]);
     assert.equal(res.status, 1);
     assert.equal(res.childRecord, null);
-    assert.match(res.stderr, /does not match/);
+    assert.match(res.stderr, /PID 42424.*--port 52580/);
+    assert.equal(
+      res.stderr.includes(foreignSecret),
+      false,
+      "stderr must never echo observed cmdline of a reused PID",
+    );
+    assert.equal(res.stderr.includes("/usr/bin/curl"), false);
   }
 
   // 9. PID is a stray `opencode serve --service` or wrong port

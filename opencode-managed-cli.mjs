@@ -397,7 +397,7 @@ export function verifyManagedProcess(pid, port, { psBin = DEFAULT_PS_BIN } = {})
   const isSharedService = /(?:^|\s)--service(?:\s|$)/.test(cmdline);
   if (!hasOpenCode || !hasServe || !hasPort || isSharedService) {
     throw new Error(
-      `Managed OpenCode PID ${pid} does not match an active managed 'opencode serve --port ${port}' process (observed: ${cmdline})`,
+      `Managed OpenCode PID ${pid} does not match an active managed 'opencode serve --port ${port}' process`,
     );
   }
   return cmdline;

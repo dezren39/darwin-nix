@@ -291,7 +291,9 @@ run also indexes changed documentation and may produce different ranks.
 compared ten literal queries captured from the Lead and search lane logs:
 Code Mode **8/10** top-three hits, Arctic dense **7/10**, rank fusion **8/10**.
 The experiment embedded all **65** current Code Mode tools, **516** mcpx tools,
-and tracked local instruction/skill/doc/JSON/code chunks. The expanded dense
+and tracked local instruction/skill/doc/JSON/code chunks. Tool vectors used
+names/paths and descriptions, not full input schemas; global skills/commands
+outside this repository were not scored. The expanded dense
 catalog includes unprojected mcpx tools, so finding Datadog also reflects a
 larger discovery surface, not just a better ranker. Bare `wait` and native model
 switching accept their documented native tools; an earlier overly narrow

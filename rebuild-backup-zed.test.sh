@@ -90,6 +90,10 @@ exec "$REAL_CP" "$@"
 EOF
 cat > "$HOME_DIR/.nix-profile/bin/mv" <<'EOF'
 #!/bin/sh
+if [ -n "${RECLAIM_GATE:-}" ] && [ "${BACKUP_GENERATION:-}" = B ] && [ "$1" = "./.zed/.backup-zed.lock" ]; then
+  : > "$RECLAIM_GATE/b-paused"
+  while [ ! -e "$RECLAIM_GATE/release-b" ]; do sleep 0.02; done
+fi
 if [ -n "${CONCURRENCY_GATE:-}" ] && [ "${BACKUP_GENERATION:-}" = A ] && [ "$3" = "./.zed/settings.json" ]; then
   : > "$CONCURRENCY_GATE/a-paused"
   while [ ! -e "$CONCURRENCY_GATE/release" ]; do sleep 0.02; done
@@ -428,6 +432,80 @@ check "backup-zed.sh stale lock with dead pid still publishes settings" \
   grep -qx 'NEW settings' "$ZED_OUT/settings.json"
 check "backup-zed.sh stale lock with dead pid leaves no lock behind" \
   test ! -e "$LOCK_DIR"
+
+# --- backup-zed.sh: two reclaimers racing one stale lock (#2511) -------------
+# B verifies the stale lock and pauses inside its reclaim rename; A
+# then reclaims the same stale lock, acquires the path and pauses at
+# its publish rename holding a LIVE lock. Releasing B makes its rename
+# land on A's lock instead of the stale one. Oracle: B must put A's
+# lock back (the lock still stands, with A's pid, while A is paused),
+# wait for A, and only then run: both exit 0 and the final snapshot is
+# B's generation, whole. Run for both stale shapes: dead pid (fast
+# path) and pid-less (grace-period path).
+RACE_HOME_A="$TMP_ROOT/race-home-a"
+RACE_HOME_B="$TMP_ROOT/race-home-b"
+for race_home in "$RACE_HOME_A" "$RACE_HOME_B"; do
+  mkdir -p "$race_home/.config/zed" \
+    "$race_home/Library/Application Support/Zed/extensions/installed" \
+    "$race_home/.nix-profile/bin"
+  cp "$HOME_DIR/.nix-profile/bin/mv" "$race_home/.nix-profile/bin/mv"
+done
+mkdir -p "$RACE_HOME_A/Library/Application Support/Zed/extensions/installed/a-ext" \
+  "$RACE_HOME_B/Library/Application Support/Zed/extensions/installed/b-ext"
+echo 'race A settings' > "$RACE_HOME_A/.config/zed/settings.json"
+echo 'race A index' > "$RACE_HOME_A/Library/Application Support/Zed/extensions/index.json"
+echo 'race B settings' > "$RACE_HOME_B/.config/zed/settings.json"
+echo 'race B index' > "$RACE_HOME_B/Library/Application Support/Zed/extensions/index.json"
+
+run_reclaim_race() { # run_reclaim_race <shape: deadpid|pidless>
+  local shape="$1"
+  local gate="$TMP_ROOT/reclaim-gate-$shape"
+  local pubgate="$TMP_ROOT/reclaim-pub-$shape"
+  mkdir -p "$gate" "$pubgate"
+  rm -rf "$LOCK_DIR"
+  mkdir -p "$LOCK_DIR"
+  if [ "$shape" = deadpid ]; then echo 999999 > "$LOCK_DIR/pid"; fi
+  RECLAIM_GATE="$gate" BACKUP_GENERATION=B HOME="$RACE_HOME_B" PATH="$BIN:$PATH" \
+    zsh "$BACKUP_WORK/backup-zed.sh" > "$TMP_ROOT/race-b-$shape.out" 2>&1 &
+  local pid_b=$!
+  local i
+  for i in $(seq 1 600); do [ -e "$gate/b-paused" ] && break; sleep 0.02; done
+  if [ ! -e "$gate/b-paused" ]; then
+    fail "reclaim race ($shape): B reached the controlled reclaim pause"
+    : > "$gate/release-b"; : > "$pubgate/release"
+    wait "$pid_b" 2>/dev/null || true
+    return
+  fi
+  RECLAIM_GATE="$gate" CONCURRENCY_GATE="$pubgate" BACKUP_GENERATION=A \
+    HOME="$RACE_HOME_A" PATH="$BIN:$PATH" \
+    zsh "$BACKUP_WORK/backup-zed.sh" > "$TMP_ROOT/race-a-$shape.out" 2>&1 &
+  local pid_a=$!
+  for i in $(seq 1 600); do [ -e "$pubgate/a-paused" ] && break; sleep 0.02; done
+  if [ ! -e "$pubgate/a-paused" ]; then
+    fail "reclaim race ($shape): A reclaimed, acquired and reached the publish pause"
+    : > "$gate/release-b"; : > "$pubgate/release"
+    wait "$pid_a" 2>/dev/null || true; wait "$pid_b" 2>/dev/null || true
+    return
+  fi
+  : > "$gate/release-b"
+  sleep 1
+  check "reclaim race ($shape): A's lock still stands after B's rename" \
+    test -d "$LOCK_DIR"
+  check "reclaim race ($shape): the standing lock is A's" \
+    test "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$pid_a"
+  : > "$pubgate/release"
+  wait "$pid_a" || fail "reclaim race ($shape): A exits successfully"
+  wait "$pid_b" || fail "reclaim race ($shape): B exits successfully"
+  check "reclaim race ($shape): final settings belong to B" \
+    grep -qx 'race B settings' "$ZED_OUT/settings.json"
+  check "reclaim race ($shape): final index belongs to B" \
+    grep -qx 'race B index' "$ZED_OUT/index.json"
+  check "reclaim race ($shape): final installed list belongs to B" \
+    grep -qx 'b-ext' "$ZED_OUT/installed.txt"
+  check_no_zed_leftovers "reclaim race ($shape): no lock or stale dirs left behind"
+}
+run_reclaim_race deadpid
+run_reclaim_race pidless
 
 # Deterministic concurrent publish: A pauses at its first rename, B starts,
 # then A resumes. Without a whole-run lock B publishes between A's renames,

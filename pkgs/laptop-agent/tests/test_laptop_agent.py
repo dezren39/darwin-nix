@@ -1072,6 +1072,41 @@ class JobSlotsTest(unittest.TestCase):
 
 
 
+class RunOneSpecValidationTest(unittest.TestCase):
+    """Issue #2519: run_one must validate the spec before reading fields.
+
+    Oracle: non-dict specs raise ValueError("command spec must be an
+    object") — the documented validation error — instead of leaking
+    AttributeError from spec.get() on an int/str/None/list. Valid dict
+    specs keep their existing behaviour (env validation included).
+    """
+
+    def _load_agent(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("spec-validation-test-token\n")
+            token_path = f.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        return la
+
+    def test_non_dict_specs_raise_value_error(self):
+        la = self._load_agent()
+        for bad in (2, "cmd", None, ["argv"], (1, 2)):
+            with self.subTest(spec=bad):
+                with self.assertRaises(ValueError) as cm:
+                    la.run_one(bad, 1)
+                self.assertEqual(str(cm.exception),
+                                 "command spec must be an object")
+
+    def test_dict_spec_env_validation_unchanged(self):
+        la = self._load_agent()
+        with self.assertRaises(ValueError) as cm:
+            la.run_one({"argv": ["true"], "env": "not-a-dict"}, 1)
+        self.assertEqual(str(cm.exception),
+                         "command env must be an object")
+
+
 class ExecSpoolFailureTest(unittest.TestCase):
     """Issue #1923: POST /exec spool-dir creation OSError escapes run_one.
 
@@ -3441,3 +3476,79 @@ class FileRoutesTest(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(result["data_b64"], "")
         self.assertEqual(self._call("/health")[0], 200)
+
+    def test_declared_size_is_enforced(self):
+        # darwin-nix#2509: the size declared at /files/begin is an
+        # integrity bound. Writes may not extend past it (including
+        # after a resume re-begin), and commit must reject a temp whose
+        # byte count differs from the declaration without replacing an
+        # existing destination.
+        data = b"hello world!"
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.root / "overshoot.bin"
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(target), "size": 1, "sha256": digest}),
+            (200, {"ok": True}))
+        status, body = self._call("/files/write", {
+            "path": str(target), "sha256": digest, "offset": 0,
+            "data_b64": base64.b64encode(data).decode("ascii")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("beyond size declared", body["error"])
+        self.assertFalse(target.exists())
+        self.assertEqual(self._call("/files/abort", {
+            "path": str(target), "sha256": digest}), (200, {"ok": True}))
+
+        resumed = self.root / "resumed.bin"
+        payload = b"hello world"
+        payload_digest = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(resumed), "size": len(payload),
+            "sha256": payload_digest}), (200, {"ok": True}))
+        self.assertEqual(self._call("/files/write", {
+            "path": str(resumed), "sha256": payload_digest, "offset": 0,
+            "data_b64": base64.b64encode(payload[:5]).decode("ascii")}),
+            (200, {"size": 5}))
+        # Resume re-issues begin; the bound still applies afterwards.
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(resumed), "size": len(payload),
+            "sha256": payload_digest}), (200, {"ok": True}))
+        status, body = self._call("/files/write", {
+            "path": str(resumed), "sha256": payload_digest, "offset": 5,
+            "data_b64": base64.b64encode(b" world!").decode("ascii")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("beyond size declared", body["error"])
+        self.assertEqual(self._call("/files/write", {
+            "path": str(resumed), "sha256": payload_digest, "offset": 5,
+            "data_b64": base64.b64encode(payload[5:]).decode("ascii")}),
+            (200, {"size": len(payload)}))
+        status, body = self._call("/files/commit", {
+            "path": str(resumed), "sha256": payload_digest})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"size": len(payload),
+                                "sha256": payload_digest})
+        self.assertEqual(resumed.read_bytes(), payload)
+
+        short_target = self.root / "short.bin"
+        short_target.write_bytes(b"original")
+        short = b"short"
+        short_digest = hashlib.sha256(short).hexdigest()
+        short_temp = short_target.with_name(
+            f".{short_target.name}.fleet-part-{short_digest[:12]}")
+        self.assertEqual(self._call("/files/begin", {
+            "path": str(short_target), "size": 9,
+            "sha256": short_digest}), (200, {"ok": True}))
+        self.assertEqual(self._call("/files/write", {
+            "path": str(short_target), "sha256": short_digest, "offset": 0,
+            "data_b64": base64.b64encode(short).decode("ascii")}),
+            (200, {"size": len(short)}))
+        status, body = self._call("/files/commit", {
+            "path": str(short_target), "sha256": short_digest})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"error": "size mismatch", "expected": 9,
+                                "actual_size": len(short)})
+        self.assertEqual(short_target.read_bytes(), b"original")
+        self.assertTrue(short_temp.exists())
+        self.assertEqual(self._call("/files/abort", {
+            "path": str(short_target), "sha256": short_digest}),
+            (200, {"ok": True}))
+        self.assertFalse(short_temp.exists())

@@ -688,6 +688,42 @@ out_t3="$(run_t "$SRC_T_W" "$TGT_T_W")"; rc_t3=$?
 grep -q "Done (mount 1 target(s))" <<<"$out_t3" || fail "T: writable control missing the Done line"
 [[ $failures -eq $start ]] && ok "T: failed source plans/ mkdir names the source plans dir, counts the target, no overlay blame or attempt (privileged-proof); multi-target peer still mounts; writable control unchanged"
 
+# ─── Scenario U (#2495): a target path with a literal backslash-n survives ──
+# mount_source passed the " on <target> (" delimiter to awk with -v,
+# which applies awk escape processing to the value: a target directory
+# whose name contains a literal backslash followed by the letter n had
+# those two bytes rewritten to a newline inside the delimiter, so the
+# delimiter never matched the mount-table line, mount_source returned
+# empty, and do_mount's foreign-source guard (which only rejects a
+# non-empty source) failed open -- fully mounted from A + --source B
+# printed "Already fully mounted" and exited 0. The delimiter now
+# reaches awk via ENVIRON, which is not escape-processed. This drives
+# the REAL (non-dry-run) mount path reusing scenario R's stub mode.
+start=$failures
+SRC_A_U="$TMP_ROOT/src-a-u"; mkdir -p "$SRC_A_U/plans"
+SRC_B_U="$TMP_ROOT/src-b-u"; mkdir -p "$SRC_B_U"
+U_TGT="$TMP_ROOT/"'u-tgt-\n'; mkdir -p "$U_TGT/.opencode"
+# U1: fully mounted from A at the backslash-n target, requested B ->
+# error naming both sources, no bindfs, target counted.
+printf '%s %s\n%s %s\n' "$SRC_A_U" "$U_TGT/.opencode" "$U_TGT/plans" "$U_TGT/.opencode/plans" > "$MOUNT_STATE_R"
+out_u1="$(run_r "$SRC_B_U" "$U_TGT")"; rc_u1=$?
+[[ $rc_u1 -ne 0 ]] || fail "U: backslash-n target fully-mounted-from-A + --source B expected non-zero exit, got $rc_u1"
+grep -q "serves a different source" <<<"$out_u1" || fail "U: backslash-n mismatch not named; output: $out_u1"
+grep -qF "mounted source is $SRC_A_U" <<<"$out_u1" || fail "U: error did not name the mounted source A"
+grep -qF "requested source is $SRC_B_U" <<<"$out_u1" || fail "U: error did not name the requested source B"
+grep -q "1 target(s) had errors" <<<"$out_u1" || fail "U: backslash-n mismatch not counted in the summary"
+if grep -q "Already fully mounted" <<<"$out_u1"; then
+  fail "U: backslash-n target still claimed as Already fully mounted for B (regression)"
+fi
+[[ ! -s "$BINDFS_LOG" ]] || fail "U: bindfs invoked on the backslash-n mismatch path"
+# U2 control: fully mounted from the REQUESTED source at the same
+# backslash-n target is still a successful skip.
+printf '%s %s\n%s %s\n' "$SRC_A_U" "$U_TGT/.opencode" "$U_TGT/plans" "$U_TGT/.opencode/plans" > "$MOUNT_STATE_R"
+out_u2="$(run_r "$SRC_A_U" "$U_TGT")"; rc_u2=$?
+[[ $rc_u2 -eq 0 ]] || fail "U: same-source backslash-n control expected exit 0, got $rc_u2; output: $out_u2"
+grep -q "Already fully mounted" <<<"$out_u2" || fail "U: same-source backslash-n control lost the Already fully mounted skip"
+[[ $failures -eq $start ]] && ok "U: target path containing a literal backslash-n preserves its bytes in the mount-source match; foreign source errors naming both, same-source control unchanged"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-share tests passed"
 harness_summary

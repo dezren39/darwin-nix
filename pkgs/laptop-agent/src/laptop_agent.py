@@ -174,6 +174,13 @@ FILES_LOCK = threading.Lock()
 # restrictive destination mode (e.g. 0444) cannot make /files/write or
 # the commit hash check fail with PermissionError.
 FILE_MODES = {}
+# temp path -> size declared at /files/begin (darwin-nix#2509). The
+# declared size is an integrity bound, not metadata: /files/write must
+# not extend a temp past it and /files/commit must reject a temp whose
+# verified byte count differs from it. A resumed transfer re-issues
+# begin, which refreshes the entry. Transfers begun before this record
+# existed (no entry) keep the legacy hash-only behaviour.
+FILE_SIZES = {}
 
 
 def file_temp_path(path, sha256):
@@ -280,9 +287,9 @@ def terminate_group(pid: int):
 
 
 def run_one(spec, timeout_s):
-    cwd = spec.get("cwd") or str(Path.home())
     if not isinstance(spec, dict):
         raise ValueError("command spec must be an object")
+    cwd = spec.get("cwd") or str(Path.home())
     if spec.get("env") is not None and not isinstance(spec.get("env"), dict):
         raise ValueError("command env must be an object")
     env = dict(os.environ)
@@ -1271,6 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
                 temp.chmod(0o600)
                 if mode is not None:
                     FILE_MODES[str(temp)] = mode
+                FILE_SIZES[str(temp)] = body["size"]
             return self._send(200, {"ok": True})
 
         if route == "/files/write":
@@ -1289,6 +1297,10 @@ class Handler(BaseHTTPRequestHandler):
             with FILES_LOCK:
                 if temp.is_symlink() or not temp.is_file():
                     raise ValueError("transfer temp does not exist")
+                declared = FILE_SIZES.get(str(temp))
+                if declared is not None and offset + len(data) > declared:
+                    raise ValueError(
+                        "write extends beyond size declared at begin")
                 with temp.open("r+b") as f:
                     size = os.fstat(f.fileno()).st_size
                     if offset > size:
@@ -1321,6 +1333,15 @@ class Handler(BaseHTTPRequestHandler):
                 if actual != sha:
                     return self._send(200, {"error": "sha256 mismatch",
                                             "actual": actual})
+                declared = FILE_SIZES.get(str(temp))
+                if declared is not None and size != declared:
+                    # Declared/actual size mismatch (darwin-nix#2509):
+                    # never replace the destination; keep the temp so
+                    # the caller can inspect or abort, like a hash
+                    # mismatch.
+                    return self._send(200, {"error": "size mismatch",
+                                            "expected": declared,
+                                            "actual_size": size})
                 # Hash verified: now apply the requested mode (sent at
                 # commit, or recorded at begin) before the atomic rename.
                 mode = commit_mode if commit_mode is not None \
@@ -1329,6 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
                     FILE_MODES.pop(str(temp), None)
                 if mode is not None:
                     temp.chmod(mode)
+                FILE_SIZES.pop(str(temp), None)
                 os.replace(temp, target)
                 try:
                     directory_fd = os.open(target.parent or Path("."),
@@ -1346,6 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
             temp = file_temp_path(path, sha)
             with FILES_LOCK:
                 FILE_MODES.pop(str(temp), None)
+                FILE_SIZES.pop(str(temp), None)
                 if temp.is_symlink():
                     temp.unlink()
                 else:

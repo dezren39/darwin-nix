@@ -667,6 +667,30 @@ run --path "$COUNT_SCAN" --find trash
 [ "$STATUS" -eq 0 ] || fail "--find trash alone exited $STATUS (#1590)"
 case "$OUT" in *"FOUND"$'\t'"trash"*) echo "ok: --find alone still emits FOUND records" ;; *) fail "--find alone lost its FOUND record (got: $OUT) (#1590)" ;; esac
 
+# ─── --find malformed tokens are judged at parse time (#2489) ───
+# Empty tokens (",", ",,", a trailing comma) and whitespace-only or
+# whitespace-padded tokens used to become -name '' terms that never
+# match: the sweep exited 0 with zero FOUND records and no stderr, so
+# a spec built from a variable silently degraded to a no-op. Each
+# malformed shape must now exit 2, name the token on stderr, and print
+# no records; the documented valid specs keep working unchanged.
+for bad_spec in "," ",," "node_modules," ",node_modules" " " " ,node_modules" "node_modules, " "cache,,trash"; do
+  run --path "$COUNT_SCAN" --find "$bad_spec"
+  [ "$STATUS" -eq 2 ] || fail "--find '$bad_spec' exited $STATUS (want 2) (#2489)"
+  case "$ERR" in
+    *"git-discover-repos: invalid --find token:"*) echo "ok: --find '$bad_spec' rejected naming the token" ;;
+    *) fail "--find '$bad_spec' was not named as an invalid token on stderr (got: $ERR) (#2489)" ;;
+  esac
+  [ -z "$OUT" ] || fail "--find '$bad_spec' printed stdout: $OUT (#2489)"
+done
+
+run --path "$COUNT_SCAN" --find cache,risky,trash
+[ "$STATUS" -eq 0 ] || fail "--find cache,risky,trash exited $STATUS (#2489)"
+case "$OUT" in *"FOUND"*) echo "ok: --find cache,risky,trash still emits FOUND records" ;; *) fail "--find cache,risky,trash lost its FOUND records (got: $OUT) (#2489)" ;; esac
+
+run --path "$COUNT_SCAN" --find all
+[ "$STATUS" -eq 0 ] || fail "--find all exited $STATUS (#2489)"
+
 # ─── --status without --find is judged, not silently ignored (#1657) ───
 # --status only annotates --find hits (status_for runs solely from the
 # find sweep), so without --find the flag was never read: the run exited

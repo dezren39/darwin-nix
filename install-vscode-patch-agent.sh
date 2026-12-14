@@ -64,7 +64,14 @@ fi
 # success banner and exited 0.
 # launchd does not create StandardOutPath directories; the agent log lives
 # under ~/Library/Logs (never a fixed /tmp name, dezren39/darwin-nix#2416).
-mkdir -p "$HOME/Library/Logs"
+# Checked (#2493): ignoring this mkdir let the installer write a plist
+# pointing both log streams at a missing directory and still report
+# success. Fail here, before any unload or plist replacement, naming
+# the directory that could not be created.
+if ! mkdir -p "$HOME/Library/Logs"; then
+  echo "ERROR: Could not create log directory $HOME/Library/Logs" >&2
+  exit 1
+fi
 
 if ! mkdir -p "$PLIST_DIR"; then
   echo "ERROR: Could not create LaunchAgents directory $PLIST_DIR" >&2

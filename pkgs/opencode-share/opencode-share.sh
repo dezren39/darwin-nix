@@ -145,7 +145,16 @@ mount_source() {
   # (#2249). awk without exit reads the whole stream (the #1455
   # SIGPIPE reason a grep -q / head form would reintroduce) and only
   # the first matching line is printed.
-  mount | awk -v delim=" on $1 (" '
+  # The delimiter reaches awk through the environment, NOT -v: -v
+  # values get awk escape processing, so a target path containing a
+  # literal backslash followed by an escape letter (the two bytes
+  # backslash + n in a directory name, not a newline) was rewritten
+  # before matching, the delimiter never matched, and the source read
+  # back empty -- the #2244 foreign-source guard, which only rejects a
+  # non-empty source, then failed open (#2495). ENVIRON values reach
+  # awk byte-for-byte.
+  mount | OPENCODE_SHARE_DELIM=" on $1 (" awk '
+    BEGIN { delim = ENVIRON["OPENCODE_SHARE_DELIM"] }
     !found && index($0, delim) { print substr($0, 1, index($0, delim) - 1); found = 1 }
   '
 }

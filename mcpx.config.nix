@@ -94,9 +94,10 @@ let
       args = [ ];
     };
     codedb = {
-      command = bin "codedb";
-      args = [ "mcp" ];
+      command = bin "codedb-mcp-auto";
+      args = [ ];
       env.CODEDB_NO_TELEMETRY = "1";
+      env.CODEDB_IDLE_MS = "300000";
     };
     fff = fff "/Users/drewry.pope/git";
     fff-nix = fff "/Users/drewry.pope/.config/nix";

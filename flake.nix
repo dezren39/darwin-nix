@@ -375,7 +375,7 @@ rec {
         # OPENCODE_DB, triggering SessionRestart.resumeSuspendedSessions against
         # OpenChamber's live busy sessions. The Node 24 helper dynamically reads
         # OpenChamber's active store.json generation, validates PID/port via
-        # /bin/ps, injects --server <url> at the command-valid position with
+        # ps, injects --server <url> at the command-valid position with
         # OPENCODE_PASSWORD in child env only, fails closed on stale/ambiguous
         # state, passes serve/meta/local/explicit overrides through, and hands
         # off in place via POSIX process.execve (see docs/opencode-managed-cli.md).
@@ -399,7 +399,9 @@ rec {
               makeShellWrapper ${pkgs.nodejs_24}/bin/node $out/bin/opencode \
                 --add-flags "$out/libexec/opencode-managed-cli.mjs" \
                 --set OPENCODE_MANAGED_CLI_TARGET "${opencode-unwrapped}/bin/opencode" \
-                --set OPENCODE_MANAGED_PS_BIN "${if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"}" \
+                --set OPENCODE_MANAGED_PS_BIN "${
+                  if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
+                }" \
                 --set OPENCODE_CODEMODE_ALLOW_LOOPBACK 1 \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \
@@ -982,18 +984,23 @@ rec {
         orphaned-node-suites-tests =
           pkgs.runCommandLocal "orphaned-node-suites-tests"
             {
-              nativeBuildInputs = [ pkgs.nodejs ];
+              nativeBuildInputs = [ pkgs.nodejs_24 ] ++ pkgs.lib.optional (!pkgs.stdenv.isDarwin) pkgs.procps;
               src = inputs.self;
             }
             ''
               mkdir -p scripts .agents/skills/delegate/scripts
               cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
               cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
-              chmod -R u+w scripts .agents
+              cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
+              chmod -R u+w scripts .agents opencode-managed-cli.mjs opencode-managed-cli.test.mjs
               export HOME="$TMPDIR/home"
+              export OPENCODE_MANAGED_PS_BIN="${
+                if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
+              }"
               mkdir -p "$HOME"
               node scripts/skill-trigger-eval.test.mjs
               node .agents/skills/delegate/scripts/pools.test.mjs
+              node --test opencode-managed-cli.test.mjs
               touch $out
             '';
         # #472: opencode-db-pids.test.sh (the #467 regression test for the

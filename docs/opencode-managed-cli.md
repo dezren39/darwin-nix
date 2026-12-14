@@ -112,9 +112,9 @@ so `/run/current-system/sw/bin/opencode` is the single authoritative entrypoint.
 ```sh
 node --check opencode-managed-cli.mjs
 node --test opencode-managed-cli.test.mjs
+python3 -I scripts/test-harness-conformance.py .
 nix-instantiate --parse flake.nix >/dev/null
 ```
 
-Note: wiring `opencode-managed-cli.test.mjs` into `flake.nix`'s `orphaned-node-suites-tests`
-check and `lib/test-suite-inventory.tsv` lives outside the `opencode` wrapper hunk and should
-be added in a follow-up once `flake.nix` check ownership is open.
+The test suite is inventoried in `lib/test-suite-inventory.tsv` and run by the
+`orphaned-node-suites-tests` flake check in `flake.nix`.

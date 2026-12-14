@@ -72,15 +72,45 @@ payload="$(jq -n \
   --arg prompt "$resolved_prompt" \
   --argjson wait true \
   '{repo: $repo, title: $title, prompt: $prompt, wait: $wait}')"
-if ! response="$(curl -sS --connect-timeout 10 --max-time 300 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
-  -H "Authorization: Bearer $oidc_token" \
-  -H "Content-Type: application/json" \
-  -d "$payload")"; then
-  echo "::error::agents dispatch: pm-dispatch POST /v1/sessions failed or timed out (no HTTP response)." >&2
-  exit 1
-fi
-http_code="${response##*$'\n'}"
-body="${response%$'\n'*}"
+http_code=""
+body=""
+# The dispatch gateway intermittently returns 502/503/504 for a healthy
+# service (#6992; this workflow also failed on three consecutive daily runs
+# with 502). Retry only transient responses/transport failures, matching
+# pm-dispatch-start's bounded policy. A 60-second per-attempt cap plus the
+# backoff stays below this workflow's 10-minute job timeout.
+attempt=1
+max_attempts=4
+while :; do
+  curl_rc=0
+  response="$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
+    -H "Authorization: Bearer $oidc_token" \
+    -H "Content-Type: application/json" \
+    -d "$payload")" || curl_rc=$?
+  if [ "$curl_rc" -ne 0 ]; then
+    http_code="000"
+    body="curl transport error (exit $curl_rc)"
+  else
+    http_code="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+  fi
+  if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+    break
+  fi
+  case "$http_code" in
+    000|429|502|503|504) ;;
+    *) break ;;
+  esac
+  if [ "$attempt" -ge "$max_attempts" ]; then
+    break
+  fi
+  delay=5
+  if [ "$attempt" -eq 2 ]; then delay=15; fi
+  if [ "$attempt" -ge 3 ]; then delay=30; fi
+  echo "::warning::agents dispatch: pm-dispatch POST /v1/sessions attempt $attempt/$max_attempts failed (HTTP $http_code); retrying in ${delay}s" >&2
+  sleep "$delay"
+  attempt=$(( attempt + 1 ))
+done
 if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
   echo "::error::agents dispatch: pm-dispatch POST /v1/sessions failed (HTTP $http_code):" >&2
   echo "$body" >&2

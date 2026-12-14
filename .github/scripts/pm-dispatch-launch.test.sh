@@ -42,6 +42,11 @@ check() { # $1 name, $2 condition-result (0 = pass)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin"
+cat > "$work/bin/sleep" <<'SLEEP'
+#!/bin/sh
+printf '%s\n' "$1" >> "$STUB_SLEEP_FILE"
+SLEEP
+chmod +x "$work/bin/sleep"
 
 # Stub curl: answers the script's three call shapes by URL, records the
 # POST payload, and is steered per-case by STUB_* env. The shebang names
@@ -50,10 +55,14 @@ mkdir -p "$work/bin"
 url=""
 payload=""
 output_file=""
+idempotency_key=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = "-d" ]; then payload=$a; fi
   if [ "$prev" = "-o" ]; then output_file=$a; fi
+  if [ "$prev" = "-H" ]; then
+    case "$a" in 'Idempotency-Key: '*) idempotency_key=${a#'Idempotency-Key: '} ;; esac
+  fi
   case "$a" in http*) url=$a ;; esac
   prev=$a
 done
@@ -95,7 +104,16 @@ case "$url" in
     ;;
   *dispatch.security.cab*)
     printf '%s' "$payload" > "$STUB_PAYLOAD_FILE"
-    printf '%s\n%s' "${STUB_RESPONSE_BODY:-{\}}" "${STUB_HTTP_CODE:-201}"
+    printf '%s\n' "$idempotency_key" >> "$STUB_IDEMPOTENCY_KEYS_FILE"
+    count=0
+    [ ! -f "$STUB_DISPATCH_COUNT_FILE" ] || count=$(cat "$STUB_DISPATCH_COUNT_FILE")
+    count=$((count + 1))
+    printf '%s' "$count" > "$STUB_DISPATCH_COUNT_FILE"
+    if [ "$count" -le "${STUB_TRANSIENT_FAILURES:-0}" ]; then
+      printf '%s\n%s' '{"error":"transient gateway failure"}' "${STUB_TRANSIENT_HTTP_CODE:-502}"
+    else
+      printf '%s\n%s' "${STUB_RESPONSE_BODY:-{\}}" "${STUB_HTTP_CODE:-201}"
+    fi
     ;;
   *)
     echo "stub curl: unexpected URL: $url" >&2
@@ -110,6 +128,9 @@ run_launch() { # extra env assignments as args; sets rc, out, err
   : > "$work/github-output"
   : > "$work/deadline-validation"
   : > "$work/payload.json"
+  : > "$work/sleep"
+  : > "$work/idempotency-keys"
+  rm -f "$work/dispatch-count"
   env -i PATH="$work/bin:$PATH" HOME="$work" \
     INPUT_REPO="dezren39/darwin-nix" INPUT_TASK="bolt" \
     INPUT_PROMPT_URL="https://example.test/prompts/bolt.md" \
@@ -119,6 +140,9 @@ run_launch() { # extra env assignments as args; sets rc, out, err
     GITHUB_OUTPUT="$work/github-output" \
     STUB_PAYLOAD_FILE="$work/payload.json" \
     STUB_DEADLINE_VALIDATION_FILE="$work/deadline-validation" \
+    STUB_DISPATCH_COUNT_FILE="$work/dispatch-count" \
+    STUB_SLEEP_FILE="$work/sleep" \
+    STUB_IDEMPOTENCY_KEYS_FILE="$work/idempotency-keys" \
     STUB_RESPONSE_BODY='{"task_id":"T-1","session_id":"S-1","issue_number":42}' \
     "$@" bash "$SCRIPT" > "$work/out" 2> "$work/err"
   echo $?
@@ -143,6 +167,39 @@ rc=$(run_launch STUB_HTTP_CODE=500 STUB_RESPONSE_BODY='{"error":"boom"}')
 [ "$rc" -eq 1 ]; check "non-2xx exits 1" "$?"
 grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 500)' "$work/err"
 check "non-2xx error names the HTTP code" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 1 ]; check "permanent HTTP error fails fast" "$?"
+
+# --- transient gateway retry --------------------------------------------------
+rc=$(run_launch STUB_TRANSIENT_FAILURES=1 STUB_TRANSIENT_HTTP_CODE=502)
+[ "$rc" -eq 0 ]; check "transient 502 retries and succeeds" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 2 ]; check "transient 502 makes exactly one retry" "$?"
+grep -q 'attempt 1/4 failed (HTTP 502); retrying in 5s' "$work/err"
+check "transient retry logs its bounded backoff" "$?"
+[ "$(cat "$work/sleep")" = "5" ]; check "first retry delay is 5 seconds" "$?"
+
+# --- transient retries are bounded -------------------------------------------
+rc=$(run_launch STUB_TRANSIENT_FAILURES=4 STUB_TRANSIENT_HTTP_CODE=502)
+[ "$rc" -eq 1 ]; check "four transient failures end with exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 4 ]; check "transient failures stop at four attempts" "$?"
+[ "$(cat "$work/sleep")" = "5
+15
+30" ]; check "transient retries use bounded backoff" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 502)' "$work/err"
+check "exhausted retries preserve the final HTTP error" "$?"
+
+# Oracle: every captured retry header has one nonempty identity; a separate
+# invocation must not replay the preceding invocation's dispatch receipt.
+retry_key=$(head -n 1 "$work/idempotency-keys")
+[[ "$retry_key" =~ ^[0-9a-f]{32}$ ]]; check "retry identity is a nonempty 128-bit key" "$?"
+[ "$(cat "$work/idempotency-keys")" = "$retry_key
+$retry_key
+$retry_key
+$retry_key" ]; check "all four attempts send the same Idempotency-Key" "$?"
+rc=$(run_launch)
+[ "$rc" -eq 0 ]; check "separate invocation succeeds" "$?"
+next_key=$(cat "$work/idempotency-keys")
+[[ "$next_key" =~ ^[0-9a-f]{32}$ ]]; check "separate invocation sends a nonempty key" "$?"
+[ "$next_key" != "$retry_key" ]; check "separate invocation uses a fresh Idempotency-Key" "$?"
 
 # --- prompt fetch failure -----------------------------------------------------
 rc=$(run_launch STUB_PROMPT_FAIL=1)
@@ -218,7 +275,7 @@ grep -q "failed to fetch prompt for task 'bolt'" "$work/err"; check "hung prompt
 rc=$(run_launch STUB_HANG=oidc)
 grep -q 'OIDC token request failed or timed out' "$work/err"; check "hung OIDC request names the stage" "$?"
 rc=$(run_launch STUB_HANG=dispatch)
-grep -q 'pm-dispatch POST /v1/sessions failed or timed out' "$work/err"; check "hung dispatch POST names the stage" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 000)' "$work/err"; check "hung dispatch POST names the stage" "$?"
 
 if [ "$failures" -gt 0 ]; then
   echo "FAILURES: $failures"

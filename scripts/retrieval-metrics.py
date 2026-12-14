@@ -54,6 +54,12 @@ if ARCTIC:
     report['resources']['Arctic'] = ARCTIC['resources']
     report['resources']['ArcticMemorySamples'] = [row for file in sorted(BASE.glob('arctic-memory-*.json')) for row in json.loads(file.read_text())]
     report['resources']['Fusion'] = {}
+    manifest = json.loads((BASE / 'arctic-vector-manifest.json').read_text())
+    report['resources']['ArcticPreparation'] = {'uniqueInputs': len(manifest['offsets']), 'batches': len(manifest['batches']), 'batchWallSeconds': sum(row['ms'] for row in manifest['batches']) / 1000, 'vectorBinaryBytes': (BASE / 'arctic-vectors.f32').stat().st_size}
+    latency_path = BASE / 'arctic-query-latency.json'
+    if latency_path.exists():
+        query_latency = json.loads(latency_path.read_text())
+        report['resources']['ArcticQueryColdStarts'] = query_latency['starts']
 for corpus in ['tools', 'documents']:
     cases = BM25['corpora'][corpus]
     queries = DATA['queries'][corpus]

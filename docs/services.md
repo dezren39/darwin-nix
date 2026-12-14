@@ -38,7 +38,7 @@ the Mac's deploy path, which is unchanged.
 | Service | launchd label | Program | Listens | Logs |
 |---|---|---|---|---|
 | OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | Stock `/bin/sh -c` bootstrap (no store paths) that waits for `~/.local/state/openchamber/start`, its store target, and its `#!` interpreter, then `exec`s it | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
-| OpenChamber desktop auto-open | `org.nixos.openchamber-desktop` (`openchamber.nix`, one-shot: `RunAtLoad = true`, `KeepAlive = false`) | Stock `/bin/sh -c` launcher that waits for `/Applications/Nix Apps/OpenChamber.app` and `http://127.0.0.1:3000/`, then runs `/usr/bin/open --env` with attach-only variables | nothing | `~/Library/Logs/openchamber-desktop-launch.log` |
+| OpenChamber desktop auto-open | `org.nixos.openchamber-desktop` (`openchamber.nix`, `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) | Stock `/bin/sh -c` launcher that waits for `/Applications/Nix Apps/OpenChamber.app` and `http://127.0.0.1:3000/`, retrying on failure until `/usr/bin/open --env` succeeds and exits `0` | nothing | `~/Library/Logs/openchamber-desktop-launch.log` |
 | OpenCode (the one OpenChamber manages) | none: a child of OpenChamber, left running across OpenChamber restarts (`AbandonProcessGroup = true`) | `~/.local/state/openchamber/bin/opencode`, a link to the wrapped fork build | a random `127.0.0.1` port | `~/.local/share/opencode/log/` |
 | mcpx | `org.nixos.mcpx` (canonical darwin module, program overridden in `mcpx-agent.nix`) | `/usr/local/libexec/mcpx-user/mcpx`, a root-owned copy of a store wrapper refreshed at activation (fixed path, so macOS lists it as "mcpx"; activation restarts the agent when it or the module's copy changes), that runs `mcpx --config ~/.config/mcpx/config.json stop`, then `exec mcpx daemon --config ~/.config/mcpx/config.json` | a unix socket `~/.local/state/mcpx/daemon-<hash>.sock`, plus a loopback HTTP port | `~/Library/Logs/mcpx.log` (was `/tmp/mcpx.err.log`, emptied at boot), `~/.local/state/mcpx/logs/mcpx-<date>.jsonl` |
 | service-monitor | `org.nixos.service-events` (`configuration.nix`) | `service-monitor` from `pkgs/service-events` | nothing | `~/Library/Logs/nix-services/events.jsonl` (see [the service event log](#the-service-event-log)) |
@@ -48,12 +48,13 @@ window onto the server at port 3000. It decides that from
 `OPENCHAMBER_SERVER_URL` and `OPENCHAMBER_SKIP_LOCAL_SERVER=1`, which it reads
 from its own environment first and fills in from the **login shell's**
 environment only when unset (`packages/electron/main.mjs`, `inheritUserShellEnv`,
-then `shouldSkipLocalServer`). At login, the one-shot agent
-`org.nixos.openchamber-desktop` waits until `127.0.0.1:3000` answers HTTP and
-launches the app via stock `/usr/bin/open --env` with both variables set
-explicitly, so login auto-open does not rely on store-backed shell
-initialization; `KeepAlive = false` ensures quitting the app manually does not
-reopen it. For interactive launches (Spotlight, Dock, Finder), both variables
+then `shouldSkipLocalServer`). At login, `org.nixos.openchamber-desktop` waits
+until `127.0.0.1:3000` answers HTTP and launches the app via stock
+`/usr/bin/open --env` with both variables set explicitly, so login auto-open
+does not rely on store-backed shell initialization; `KeepAlive = {
+SuccessfulExit = false; }` with `ThrottleInterval = 5` retries across slow cold
+boots until the open succeeds with exit `0`, after which launchd ends the job
+so quitting the app manually does not reopen it. For interactive launches (Spotlight, Dock, Finder), both variables
 are also set in `environment.variables`; `launchd.user.envVariables` alone is
 applied by `launchctl setenv` during activation and is gone after every reboot.
 Without them the app runs its own server (`0.0.0.0:<random port>`, reachable from
@@ -196,16 +197,21 @@ unavailable right at login:
   is fatal (`exit 1` and `agent.no-ui-password`) so OpenChamber never serves
   without a password.
 - `openchamber-serve` exports `OPENCODE_MCPX_DAEMON=0` so launchd solely owns
-  the mcpx gateway, then gives `mcpx --config "$MCPX_CONFIG" health` a bounded
-  grace period (10 s: 100 x 0.1 s). If mcpx stays unavailable it logs degraded
-  mode, records `agent.mcpx-degraded`, and still `exec`s OpenChamber so the UI
-  comes up with a visible warning rather than blocking login.
-- `org.nixos.openchamber-desktop` (`KeepAlive = false`, one-shot) starts via
-  stock `/bin/sh`, waits up to 90 s (180 x 0.5 s) for
+  the mcpx gateway regardless of agent start order, with no `mcpx health`
+  startup precondition (avoiding `mcpx health`'s `autostart.pingTimeout = 2s`
+  and `http.requestTimeout = 10m` blocking startup against a wedged daemon).
+  OpenChamber starts even if mcpx is down, and the UI surfaces mcpx
+  unavailability directly.
+- `org.nixos.openchamber-desktop` (`RunAtLoad = true`,
+  `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) starts via
+  stock `/bin/sh`, polls up to 90 s (180 x 0.5 s) per attempt for
   `/Applications/Nix Apps/OpenChamber.app/Contents/MacOS/OpenChamber` and an
-  HTTP response from `http://127.0.0.1:3000/` (any status, including `401`), and
-  opens the app once via `/usr/bin/open --env` with `OPENCHAMBER_SERVER_URL` and
-  `OPENCHAMBER_SKIP_LOCAL_SERVER=1`.
+  HTTP response from `http://127.0.0.1:3000/` (any status, including `401`),
+  exiting `1` so launchd retries across slower cold boots (e.g. store/daemon
+  becoming ready minutes after GUI login). Once ready it opens the app via
+  `/usr/bin/open --env` with `OPENCHAMBER_SERVER_URL` and
+  `OPENCHAMBER_SKIP_LOCAL_SERVER=1` and exits `0`, ending the job so quitting
+  the app manually does not reopen it.
 
 ## Only one of each
 
@@ -363,7 +369,7 @@ pids, ports, exit codes and store paths, never secrets.
 | service-monitor | `log.rotate` | an agent log passed 20 MB and was rotated (copy, then truncate; 3 kept) |
 | rebuild | `switch.begin`, `switch.activated`, `switch.fail`, `switch.incomplete`, `switch.recorded` | a `just switch`. Activation output goes to `~/Library/Logs/nix-services/switch-<time>.log`; `switch.incomplete` means `/run/current-system` did not move (#656) |
 | openchamber-deploy | `deploy.restart`, `deploy.start-failed`, `deploy.recover`, `deploy.recover-failed`, `deploy.opencode-handover`, `deploy.unchanged` | what the switch decided for OpenChamber, with `cause` (`first-deploy`, `start-script-changed`, `ui-password-changed`, `opencode-changed`, or for down-job recovery `not-running`, `parked`, `unloaded`); `deploy.start-failed` means the start failed, the deployed marker was not updated, and the next activation retries |
-| openchamber-agent, mcpx-agent | `agent.start`, `agent.no-ui-password`, `agent.mcpx-degraded` | the agent's start script ran (`pid`, store path), exited waiting for sops-nix UI password, or continued in degraded mode after mcpx grace timeout |
+| openchamber-agent, mcpx-agent | `agent.start`, `agent.no-ui-password` | the agent's start script ran (`pid`, store path), or exited waiting for sops-nix UI password |
 
 Limits:
 - It samples, so a connection shorter than about 5 s may never be seen.

@@ -43,15 +43,18 @@
 #     model therefore also reaps leftover servers in its start script
 #     (developing-today/code#2465).
 #
-# A separate one-shot LaunchAgent (`org.nixos.openchamber-desktop`,
-# `RunAtLoad = true`, `KeepAlive = false`) waits for `127.0.0.1:3000` to
-# answer at login and opens `/Applications/Nix Apps/OpenChamber.app` once via
-# `/usr/bin/open` with explicit `--env` attach-only variables
-# (`OPENCHAMBER_SERVER_URL` and `OPENCHAMBER_SKIP_LOCAL_SERVER=1`), so early
-# login does not depend on store-backed shell initialization and quitting the
-# app manually does not cause launchd to reopen it. Interactive launches also
-# read the same variables from the login shell (`environment.variables` in
-# `configuration.nix`); `launchd.user.envVariables` alone is lost at reboot.
+# A separate login LaunchAgent (`org.nixos.openchamber-desktop`,
+# `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false; }`,
+# `ThrottleInterval = 5`) waits for `127.0.0.1:3000` to answer at login and
+# opens `/Applications/Nix Apps/OpenChamber.app` once via `/usr/bin/open` with
+# explicit `--env` attach-only variables (`OPENCHAMBER_SERVER_URL` and
+# `OPENCHAMBER_SKIP_LOCAL_SERVER=1`), so early login does not depend on
+# store-backed shell initialization. Non-zero exit retries across slow cold
+# boots (e.g. store/daemon taking >90 s after GUI login), while exit 0 after
+# opening ends the job so quitting the app manually does not reopen it.
+# Interactive launches also read the same variables from the login shell
+# (`environment.variables` in `configuration.nix`); `launchd.user.envVariables`
+# alone is lost at reboot.
 {
   config,
   lib,
@@ -124,13 +127,15 @@ let
     done
   '';
 
-  # One-shot stock /bin/sh login launcher for the OpenChamber desktop client.
-  # Waits up to 90 s (180 x 0.5 s) for the app bundle and for the local
-  # OpenChamber server to answer HTTP (including 401 when UI password auth is
-  # enabled), then opens the app once with attach-only variables passed both in
-  # the process environment and via `/usr/bin/open --env` so the app never
-  # spawns a competing local server even if store-backed login shell init has
-  # not settled yet. KeepAlive is false so quitting the app manually stays quit.
+  # Stock /bin/sh login launcher for the OpenChamber desktop client.
+  # Polls up to 90 s (180 x 0.5 s) per attempt for the app bundle and for the
+  # local OpenChamber server to answer HTTP (including 401 when UI password auth
+  # is enabled), exiting 1 on timeout so launchd (`KeepAlive.SuccessfulExit =
+  # false`, `ThrottleInterval = 5`) keeps retrying across slow cold boots when
+  # `/nix/store` or the Nix daemon takes minutes after GUI login. Once ready, it
+  # opens the app once with attach-only variables passed both in the process
+  # environment and via `/usr/bin/open --env` and exits 0, ending the job so
+  # quitting the app manually stays quit.
   desktopLaunchBootstrap = ''
     app='${desktopApp}'
     server_url='${serverUrl}'
@@ -142,7 +147,7 @@ let
         echo "openchamber-desktop-launch: waiting for $app and $server_url/" >&2
       fi
       if [ "$waited" -ge 180 ]; then
-        echo "openchamber-desktop-launch: $app/Contents/MacOS/OpenChamber is not executable after $waited polls; skipping login open" >&2
+        echo "openchamber-desktop-launch: $app/Contents/MacOS/OpenChamber is not executable after $waited polls; exiting 1 so launchd retries" >&2
         exit 1
       fi
       /bin/sleep 0.5
@@ -157,7 +162,7 @@ let
         echo "openchamber-desktop-launch: waiting for server $server_url/" >&2
       fi
       if [ "$waited" -ge 180 ]; then
-        echo "openchamber-desktop-launch: server $server_url/ did not answer after $waited polls (last http_code=''${code:-none}); skipping login open" >&2
+        echo "openchamber-desktop-launch: server $server_url/ did not answer after $waited polls (last http_code=''${code:-none}); exiting 1 so launchd retries" >&2
         exit 1
       fi
       /bin/sleep 0.5
@@ -246,29 +251,18 @@ let
     # not the generation's store path: a running OpenChamber then follows
     # mcpx config changes without needing an unrelated OpenChamber restart.
     export MCPX_CONFIG="$HOME/.config/mcpx/config.json"
-    # Keep launchd (org.nixos.mcpx) as the sole gateway owner even if mcpx is
-    # down or `mcpx settings get daemon.autostart` fails/times out (which
-    # otherwise falls back to true in opencode dbee52d
-    # packages/core/src/tool/plugin/mcpx.ts:86-91,115-132,353-365).
+    # Keep launchd (org.nixos.mcpx) as the sole gateway owner regardless of
+    # agent start order, even if mcpx is down or `mcpx settings get
+    # daemon.autostart` fails/times out (which otherwise falls back to true in
+    # opencode dbee52d packages/core/src/tool/plugin/mcpx.ts:86-91,115-132,353-365).
+    # With OPENCODE_MCPX_DAEMON=0 set, OpenChamber has no mcpx startup
+    # precondition: polling `mcpx health` here is unnecessary and unsafe against
+    # a wedged daemon (`mcpx health` runs through `runOp` with
+    # `autostart.pingTimeout=2s` and `http.requestTimeout=10m` in
+    # developing-today/code 9dd0c95 internal/cli/client.go:257,264,562-567 and
+    # internal/defaults/defaults.json:92,224). The UI owns surfacing mcpx
+    # unavailability directly.
     export OPENCODE_MCPX_DAEMON=0
-    # launchd has no ordering between org.nixos.openchamber and org.nixos.mcpx.
-    # Give the managed gateway a bounded grace period (10 s: 100 x 0.1 s) to
-    # answer health, then log degraded mode and continue launching OpenChamber
-    # so the UI remains usable when mcpx is unavailable. OPENCODE_MCPX_DAEMON=0
-    # above prevents OpenCode's plugin from spawning a competing daemon.
-    waited=0
-    while ! /run/current-system/sw/bin/mcpx --config "$MCPX_CONFIG" health >/dev/null 2>&1; do
-      if [ "$waited" -ge 100 ]; then
-        echo "openchamber-serve: mcpx is not healthy for $MCPX_CONFIG after $waited polls; continuing in degraded mode (OPENCODE_MCPX_DAEMON=0)" >&2
-        if [ -x /run/current-system/sw/bin/service-event ]; then
-          /run/current-system/sw/bin/service-event openchamber-agent agent.mcpx-degraded \
-            pid=$$ polls="$waited" || true
-        fi
-        break
-      fi
-      /bin/sleep 0.1
-      waited=$((waited + 1))
-    done
     export OPENCHAMBER_SELF_HANDOFF=0
     # OpenChamber's terminals and git run with this PATH, so it is the full
     # system path, with the OpenCode link and the system profile's bin (mcpx,
@@ -327,7 +321,10 @@ in
       OPENCHAMBER_SKIP_LOCAL_SERVER = "1";
     };
     RunAtLoad = true;
-    KeepAlive = false;
+    KeepAlive = {
+      SuccessfulExit = false;
+    };
+    ThrottleInterval = 5;
     ProcessType = "Interactive";
     StandardOutPath = "${home}/Library/Logs/openchamber-desktop-launch.log";
     StandardErrorPath = "${home}/Library/Logs/openchamber-desktop-launch.log";

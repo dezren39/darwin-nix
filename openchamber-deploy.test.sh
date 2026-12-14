@@ -5,14 +5,15 @@
 #   1. openchamberBootstrap (/bin/sh login entrypoint): ready, missing/late
 #      symlink, late store target, late shebang interpreter, bounded failure.
 #   2. openchamber-serve (start script): UI password guard (present, late,
-#      never), OPENCODE_MCPX_DAEMON=0, and bounded nonfatal mcpx readiness wait
-#      (healthy, late, unavailable -> degraded UI startup).
+#      never), OPENCODE_MCPX_DAEMON=0, and no blocking mcpx health pre-wait.
 #   3. home.activation.openchamberDeploy: password guard, healthy unchanged
 #      no-op, rotation/handover, and bounded checked bootout/bootstrap recovery
 #      for down, parked, and unloaded jobs (plus failure modes).
-#   4. desktopLaunchBootstrap (one-shot /bin/sh desktop auto-open): ready (401),
-#      delayed server/app, server timeout, missing app, open failure, and
-#      explicit attach-only --env flags with KeepAlive = false.
+#   4. desktopLaunchBootstrap (retry-until-success /bin/sh desktop auto-open):
+#      KeepAlive={SuccessfulExit=false} + ThrottleInterval=5, ready (401),
+#      delayed server/app, timeout exit-1 retry then late-ready exit-0 success
+#      (no repeat after manual quit), missing app, open failure, and explicit
+#      attach-only --env flags.
 set -u
 
 cd "$(dirname "$0")" || exit 1
@@ -159,15 +160,19 @@ m_desk = re.search(
     src,
     re.S,
 )
+desk_body = m_desk.group(1) if m_desk else ""
 desk_ok = bool(
     m_desk
-    and '"/bin/sh"' in m_desk.group(1)
-    and '"-c"' in m_desk.group(1)
-    and "desktopLaunchBootstrap" in m_desk.group(1)
-    and "RunAtLoad = true;" in m_desk.group(1)
-    and "KeepAlive = false;" in m_desk.group(1)
-    and "OPENCHAMBER_SERVER_URL" in m_desk.group(1)
-    and "OPENCHAMBER_SKIP_LOCAL_SERVER" in m_desk.group(1)
+    and '"/bin/sh"' in desk_body
+    and '"-c"' in desk_body
+    and "desktopLaunchBootstrap" in desk_body
+    and "RunAtLoad = true;" in desk_body
+    and re.search(r"KeepAlive\s*=\s*\{\s*SuccessfulExit\s*=\s*false;\s*\};", desk_body, re.S)
+    and "KeepAlive = false;" not in desk_body
+    and "KeepAlive = true;" not in desk_body
+    and "ThrottleInterval = 5;" in desk_body
+    and "OPENCHAMBER_SERVER_URL" in desk_body
+    and "OPENCHAMBER_SKIP_LOCAL_SERVER" in desk_body
 )
 open(os.path.join(work, "desk-plist.ok"), "w").write("1" if desk_ok else "0")
 PYEOF
@@ -179,7 +184,7 @@ PYEOF
 [ "$(cat "$work/oc-plist.ok" 2>/dev/null)" = 1 ]
 check "openchamber agent uses stock /bin/sh bootstrap instead of direct state/start symlink" $?
 [ "$(cat "$work/desk-plist.ok" 2>/dev/null)" = 1 ]
-check "openchamber-desktop agent is one-shot (RunAtLoad=true, KeepAlive=false) /bin/sh with attach-only env" $?
+check "openchamber-desktop agent retries until exit 0 (RunAtLoad=true, KeepAlive.SuccessfulExit=false, ThrottleInterval=5) with attach-only env" $?
 
 # ---------------------------------------------------------------------------
 # 2. openchamberBootstrap (/bin/sh login entrypoint) behavioral tests
@@ -575,14 +580,13 @@ printf 'password=%s\n' "${OPENCHAMBER_UI_PASSWORD-<unset>}" > "$ROOT/exec.log"
 printf 'mcpx=%s\n' "${MCPX_CONFIG-<unset>}" >> "$ROOT/exec.log"
 printf 'opencode_mcpx_daemon=%s\n' "${OPENCODE_MCPX_DAEMON-<unset>}" >> "$ROOT/exec.log"
 EOF
-  # The oracle is readiness, independent of the implementation: a stub
-  # gateway reports failure until the specified check (or forever).
+  # Poison stub: openchamber-serve must NOT invoke mcpx health as a startup
+  # precondition (mcpx health uses http.requestTimeout=10m and hard
+  # OPENCODE_MCPX_DAEMON=0 already prevents competing daemon spawns).
   cat > "$root/mcpx-stub" <<'EOF'
 #!/bin/sh
-[ "$1" = --config ] && [ "$2" = "$HOME/.config/mcpx/config.json" ] && [ "$3" = health ] || exit 2
-n=$(( $(cat "$ROOT/health-checks" 2>/dev/null || echo 0) + 1 ))
-echo "$n" > "$ROOT/health-checks"
-[ "${MCPX_READY_AFTER:-1}" != never ] && [ "$n" -ge "${MCPX_READY_AFTER:-1}" ]
+printf '%s\n' "$*" >> "$ROOT/mcpx-called.log"
+exit 99
 EOF
   chmod +x "$root/service-event" "$root/openchamber-stub" "$root/mcpx-stub"
   if [ "$2" != missing ]; then
@@ -608,27 +612,8 @@ grep -Fxq "mcpx=$present/home/.config/mcpx/config.json" "$present/exec.log"
 check "start: passes the stable mcpx config even without launchctl's environment" $?
 grep -qx 'opencode_mcpx_daemon=0' "$present/exec.log" 2>/dev/null
 check "start: sets OPENCODE_MCPX_DAEMON=0 so launchd solely owns gateway" $?
-[ "$(cat "$present/health-checks")" = 1 ]; check "start: checks mcpx readiness before launch" $?
-
-gateway_late="$work/gateway-late"
-prepare_start "$gateway_late" hunter2
-rc=$(MCPX_READY_AFTER=5 run_start "$gateway_late" "")
-[ "$rc" -eq 0 ] && [ -e "$gateway_late/exec.log" ] && [ "$(cat "$gateway_late/health-checks")" = 5 ] \
-  && ! grep -q 'agent.mcpx-degraded' "$gateway_late/events.log" 2>/dev/null
-check "start: waits for a late gateway, then starts OpenChamber without degraded event" $?
-
-gateway_never="$work/gateway-never"
-prepare_start "$gateway_never" hunter2
-rc=$(MCPX_READY_AFTER=never run_start "$gateway_never" "")
-[ "$rc" -eq 0 ] && [ -e "$gateway_never/exec.log" ]
-check "start: unavailable mcpx degrades gracefully and still starts OpenChamber UI" $?
-[ "$(cat "$gateway_never/health-checks")" = 101 ]
-check "start: bounds gateway readiness grace period before degraded launch" $?
-grep -qx 'opencode_mcpx_daemon=0' "$gateway_never/exec.log" 2>/dev/null
-check "start: degraded launch still exports OPENCODE_MCPX_DAEMON=0" $?
-grep -qi 'degraded' "$gateway_never/out" 2>/dev/null \
-  && grep -q 'agent.mcpx-degraded' "$gateway_never/events.log" 2>/dev/null
-check "start: degraded launch logs degraded mode and records agent.mcpx-degraded" $?
+[ ! -e "$present/mcpx-called.log" ] && ! grep -v '^[[:space:]]*#' "$work/start.sh" | grep -q 'mcpx.*health'
+check "start: does not block startup on an mcpx health precondition" $?
 
 late="$work/start-late"
 prepare_start "$late" missing
@@ -729,23 +714,33 @@ rc=$(APP_READY_AFTER=3 SERVER_READY_AFTER=4 HTTP_CODE=200 run_desktop "$d_delaye
   && [ "$(cat "$d_delayed/sleeps" 2>/dev/null)" = 6 ]
 check "desktop: waits for delayed app bundle and delayed server before opening" $?
 
-# 5c. Server never answers HTTP -> bounded wait, exits 1, never calls open.
+# 5c. Server slow past one 90s window -> exits 1 (launchd retries under
+# KeepAlive.SuccessfulExit=false); retry once server is ready exits 0 (ends
+# job so manual app quit does not reopen).
 d_timeout="$work/desk-timeout"
 mkdir -p "$d_timeout/home"
 make_app "$d_timeout"
 rc=$(SERVER_READY_AFTER=never run_desktop "$d_timeout")
 [ "$rc" -eq 1 ] && [ ! -e "$d_timeout/open.argv" ] && [ "$(cat "$d_timeout/sleeps" 2>/dev/null)" = 180 ]
-check "desktop: never opens desktop app when server fails to become ready" $?
-grep -Fq "http://127.0.0.1:3000/" "$d_timeout/out" 2>/dev/null
-check "desktop: server readiness timeout logs server URL" $?
+check "desktop: exits 1 without opening when server not ready within poll window" $?
+grep -Fq "http://127.0.0.1:3000/" "$d_timeout/out" 2>/dev/null \
+  && grep -Fq "exiting 1 so launchd retries" "$d_timeout/out" 2>/dev/null
+check "desktop: server readiness timeout logs server URL and retryable exit" $?
+rm -f "$d_timeout/sleeps" "$d_timeout/curl-calls"
+rc=$(SERVER_READY_AFTER=3 HTTP_CODE=401 run_desktop "$d_timeout")
+[ "$rc" -eq 0 ] && [ -e "$d_timeout/open.argv" ] \
+  && grep -Fxq "OPENCHAMBER_SERVER_URL=http://127.0.0.1:3000" "$d_timeout/open.argv" 2>/dev/null \
+  && grep -Fxq "OPENCHAMBER_SKIP_LOCAL_SERVER=1" "$d_timeout/open.argv" 2>/dev/null
+check "desktop: retry after slow boot succeeds with exit 0 (ends KeepAlive.SuccessfulExit=false job)" $?
 
-# 5d. App bundle missing -> bounded wait, exits 1, never calls curl or open.
+# 5d. App bundle missing -> bounded wait, exits 1 for retry, never calls curl or open.
 d_noapp="$work/desk-noapp"
 mkdir -p "$d_noapp/home"
 rc=$(SERVER_READY_AFTER=1 run_desktop "$d_noapp")
 [ "$rc" -eq 1 ] && [ ! -e "$d_noapp/open.argv" ] && [ ! -e "$d_noapp/curl-calls" ] \
-  && [ "$(cat "$d_noapp/sleeps" 2>/dev/null)" = 180 ]
-check "desktop: missing app bundle times out without calling open" $?
+  && [ "$(cat "$d_noapp/sleeps" 2>/dev/null)" = 180 ] \
+  && grep -Fq "exiting 1 so launchd retries" "$d_noapp/out" 2>/dev/null
+check "desktop: missing app bundle exits 1 for launchd retry without calling open" $?
 
 # 5e. /usr/bin/open fails -> propagates non-zero exit with diagnostic.
 d_openfail="$work/desk-openfail"

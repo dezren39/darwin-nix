@@ -1,0 +1,393 @@
+{
+  "freeze": {
+    "protocolSha256": "f9ab617a9843ace9f52402a7bbbaf987aa5fcc0c9cf0a720cd8a884b84a36551",
+    "datasetSha256": "b039de848ee8e4aeec0f203795d6af25d7b92e8cc24a1e1d75f73883ac693540",
+    "scoringStarted": false,
+    "sessionsInspected": 32780,
+    "partsInspected": 885765,
+    "toolsCandidates": 581,
+    "skillCandidates": 23,
+    "documentCandidates": 877,
+    "documentSnapshotBytes": 23248720,
+    "eligibleUniqueQueries": {
+      "tools": 124,
+      "documents": 651
+    },
+    "selectedQueries": {
+      "tools": 124,
+      "documents": 200
+    },
+    "selectedSessions": {
+      "tools": 73,
+      "documents": 74
+    },
+    "sourceKinds": {
+      "tools": {
+        "skill": 38,
+        "tool": 86
+      },
+      "documents": {
+        "grep-operators": 158,
+        "glob-operators": 10,
+        "task-after-setup-read": 2,
+        "task-first-read": 5,
+        "grep": 25
+      }
+    },
+    "weights": [
+      0.1,
+      0.25,
+      0.5,
+      0.75,
+      0.9
+    ],
+    "seconds": 124.608,
+    "exclusions": {
+      "sessions_inspected": 32780,
+      "events_inspected": 1217214,
+      "parts_inspected": 885765,
+      "tools_inspected": 513572,
+      "tool_query_ineligible": 382,
+      "skill_gold_observed": 109,
+      "tool_gold_observed": 150,
+      "tool_next_part_unrelated": 277,
+      "doc_next_tool_not_read": 12311,
+      "doc_read_ineligible": 8188,
+      "doc_first_read_gold_observed": 30,
+      "doc_gold_observed": 784,
+      "tool_ambiguous_or_failed_next": 177,
+      "skill_excluded": 169,
+      "tool_interrupted_search": 243,
+      "doc_query_ineligible": 115,
+      "tool_scope_mismatch": 1,
+      "doc_scope_ambiguous": 55,
+      "tool_interrupted_user": 1,
+      "doc_snapshot_sensitive_or_binary": 28,
+      "tools_conflicting_gold": 6,
+      "documents_conflicting_gold": 1
+    }
+  },
+  "metrics": {
+    "bm25SourceSha256": "6559a5a35db6b0a6ba9873a4dd3f06958b6e9c543f9d0b1cbc67401cf5c3a384",
+    "datasetSha256": "b039de848ee8e4aeec0f203795d6af25d7b92e8cc24a1e1d75f73883ac693540",
+    "bootstrap": {
+      "resamples": 2000,
+      "seed": 20261214,
+      "unit": "session"
+    },
+    "arcticComplete": false,
+    "corpora": {
+      "tools": {
+        "all": {
+          "queries": 124,
+          "sessions": 73,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.47580645161290325,
+                "lo95": 0.37349397590361444,
+                "hi95": 0.5565237899917965
+              },
+              "hit3": {
+                "value": 0.6451612903225806,
+                "lo95": 0.5454146730462519,
+                "hi95": 0.7159125982042649
+              },
+              "hit10": {
+                "value": 0.7580645161290323,
+                "lo95": 0.6666666666666666,
+                "hi95": 0.8244543777857472
+              },
+              "mrr": {
+                "value": 0.578045262425296,
+                "lo95": 0.48204995908343723,
+                "hi95": 0.643903654622741
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "skill": {
+          "queries": 38,
+          "sessions": 34,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.2894736842105263,
+                "lo95": 0.14705882352941177,
+                "hi95": 0.42105263157894735
+              },
+              "hit3": {
+                "value": 0.5,
+                "lo95": 0.34210526315789475,
+                "hi95": 0.6428571428571429
+              },
+              "hit10": {
+                "value": 0.6578947368421053,
+                "lo95": 0.5,
+                "hi95": 0.7894736842105263
+              },
+              "mrr": {
+                "value": 0.41862552109415396,
+                "lo95": 0.29565048865306504,
+                "hi95": 0.5335158086780418
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "tool": {
+          "queries": 86,
+          "sessions": 42,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.5581395348837209,
+                "lo95": 0.44642170329670333,
+                "hi95": 0.6595744680851063
+              },
+              "hit3": {
+                "value": 0.7093023255813954,
+                "lo95": 0.6,
+                "hi95": 0.7902126099706744
+              },
+              "hit10": {
+                "value": 0.8023255813953488,
+                "lo95": 0.6976568005637773,
+                "hi95": 0.8773068736697133
+              },
+              "mrr": {
+                "value": 0.6484865434785912,
+                "lo95": 0.5467641609400686,
+                "hi95": 0.7320816954122555
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        }
+      },
+      "documents": {
+        "all": {
+          "queries": 200,
+          "sessions": 74,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.225,
+                "lo95": 0.15554597701149425,
+                "hi95": 0.29897252393225326
+              },
+              "hit3": {
+                "value": 0.355,
+                "lo95": 0.2694147306256616,
+                "hi95": 0.4390291726446676
+              },
+              "hit10": {
+                "value": 0.525,
+                "lo95": 0.4324240907574241,
+                "hi95": 0.6094450524083922
+              },
+              "mrr": {
+                "value": 0.32384961230983145,
+                "lo95": 0.25028316374222387,
+                "hi95": 0.39817225857851224
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "glob-operators": {
+          "queries": 10,
+          "sessions": 9,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.3,
+                "lo95": 0.1,
+                "hi95": 0.5555555555555556
+              },
+              "hit3": {
+                "value": 0.3,
+                "lo95": 0.1,
+                "hi95": 0.5555555555555556
+              },
+              "hit10": {
+                "value": 0.3,
+                "lo95": 0.1,
+                "hi95": 0.5555555555555556
+              },
+              "mrr": {
+                "value": 0.312051668861837,
+                "lo95": 0.11033011060214316,
+                "hi95": 0.567458607725001
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "grep": {
+          "queries": 25,
+          "sessions": 23,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.24,
+                "lo95": 0.08333333333333333,
+                "hi95": 0.4
+              },
+              "hit3": {
+                "value": 0.4,
+                "lo95": 0.22210144927536232,
+                "hi95": 0.6086956521739131
+              },
+              "hit10": {
+                "value": 0.52,
+                "lo95": 0.34615384615384615,
+                "hi95": 0.7083333333333334
+              },
+              "mrr": {
+                "value": 0.35065236913279063,
+                "lo95": 0.207827097713565,
+                "hi95": 0.5094152139626831
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "grep-operators": {
+          "queries": 158,
+          "sessions": 62,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.22784810126582278,
+                "lo95": 0.14704614604462476,
+                "hi95": 0.31333333333333335
+              },
+              "hit3": {
+                "value": 0.3670886075949367,
+                "lo95": 0.26874265939597314,
+                "hi95": 0.4640969431250759
+              },
+              "hit10": {
+                "value": 0.5506329113924051,
+                "lo95": 0.4427291130698832,
+                "hi95": 0.6500087412587412
+              },
+              "mrr": {
+                "value": 0.3320301369944386,
+                "lo95": 0.24589197638439386,
+                "hi95": 0.4178701151234814
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "task-after-setup-read": {
+          "queries": 2,
+          "sessions": 2,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.0,
+                "lo95": 0.0,
+                "hi95": 0.0
+              },
+              "hit3": {
+                "value": 0.0,
+                "lo95": 0.0,
+                "hi95": 0.0
+              },
+              "hit10": {
+                "value": 0.0,
+                "lo95": 0.0,
+                "hi95": 0.0
+              },
+              "mrr": {
+                "value": 0.011122345803842266,
+                "lo95": 0.007751937984496124,
+                "hi95": 0.014492753623188406
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        },
+        "task-first-read": {
+          "queries": 5,
+          "sessions": 3,
+          "methods": {
+            "BM25": {
+              "hit1": {
+                "value": 0.0,
+                "lo95": 0.0,
+                "hi95": 0.0
+              },
+              "hit3": {
+                "value": 0.0,
+                "lo95": 0.0,
+                "hi95": 0.0
+              },
+              "hit10": {
+                "value": 0.4,
+                "lo95": 0.0,
+                "hi95": 1.0
+              },
+              "mrr": {
+                "value": 0.0800180416598327,
+                "lo95": 0.014925373134328358,
+                "hi95": 0.20000000000000004
+              }
+            }
+          },
+          "pairedDifferences": {
+            "BM25": {}
+          }
+        }
+      }
+    },
+    "resources": {
+      "BM25": {
+        "tools": {
+          "queries": 124,
+          "candidates": 604,
+          "preparationAndColdMs": 82.99115499999937,
+          "firstPassMedianMs": 0.075458000000026,
+          "firstPassP95Ms": 0.36908400000001507,
+          "warmMedianMs": 0.03716599999998493,
+          "warmP95Ms": 0.12408299999998462,
+          "rssBeforeBytes": 174391296,
+          "rssIndexedBytes": 227065856,
+          "rssAfterBytes": 309280768
+        },
+        "documents": {
+          "queries": 200,
+          "candidates": 877,
+          "preparationAndColdMs": 775.7667749999998,
+          "firstPassMedianMs": 0.19529199999988123,
+          "firstPassP95Ms": 0.7127909999999247,
+          "warmMedianMs": 0.1742500000000291,
+          "warmP95Ms": 0.4797079999998459,
+          "rssBeforeBytes": 309297152,
+          "rssIndexedBytes": 866172928,
+          "rssAfterBytes": 1104543744
+        }
+      }
+    }
+  }
+}

@@ -72,6 +72,13 @@ payload="$(jq -n \
   --arg prompt "$resolved_prompt" \
   --argjson wait true \
   '{repo: $repo, title: $title, prompt: $prompt, wait: $wait}')"
+# One identity per invocation prevents a lost response from creating another
+# task/session on retry. Coreutils is already required by this launcher.
+idempotency_key="$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
+if [[ ! "$idempotency_key" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "::error::agents dispatch: failed to generate an Idempotency-Key." >&2
+  exit 1
+fi
 http_code=""
 body=""
 # The dispatch gateway intermittently returns 502/503/504 for a healthy
@@ -86,6 +93,7 @@ while :; do
   response="$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
     -H "Authorization: Bearer $oidc_token" \
     -H "Content-Type: application/json" \
+    -H "Idempotency-Key: $idempotency_key" \
     -d "$payload")" || curl_rc=$?
   if [ "$curl_rc" -ne 0 ]; then
     http_code="000"

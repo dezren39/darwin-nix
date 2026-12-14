@@ -1,0 +1,1 @@
+Remove projected mcpx tools or namespaces from native tools and Code Mode. This reduces subsequent context; they remain discoverable and callable with mcpx_exec.

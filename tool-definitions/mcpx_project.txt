@@ -1,0 +1,1 @@
+Expose selected mcpx namespaces or tools as native calls and in Code Mode for ttl. Discover signatures first. Use for repeated direct calls; mcpx_exec already reaches MCP tools without projection. Retract unused tools to shrink subsequent context.

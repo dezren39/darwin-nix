@@ -1,0 +1,1 @@
+List mcpx servers and their tools; omit namespace for the short inventory, then request a namespace's exact TypeScript signatures. Use mcpx search in shell to find tools by task. comms is built into Code Mode: call it with execute, not mcpx_exec.

@@ -29,6 +29,7 @@ opencode-db-backup.test.sh	harness	bash suite sources the shared test harness
 opencode-db-pids.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-db-prune.test.sh	harness	bash suite sources the shared test harness
 opencode-db-vacuum.test.sh	harness	bash suite sources the shared test harness
+opencode-managed-cli.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check
 opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below

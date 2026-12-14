@@ -75,15 +75,14 @@ process.stdout.write("stub-ok\\n");
 
   writeFileSync(
     psStub,
-    `#!/bin/sh
-if [ "$1" = "-p" ] && [ "$2" = "${defaultPid}" ] && [ "$3" = "-o" ] && [ "$4" = "args=" ]; then
-  if [ "${psExit}" -ne 0 ]; then
-    exit ${psExit}
-  fi
-  printf '%s\\n' '${psLine}'
-  exit 0
-fi
-exit 1
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "-p" && args[1] === ${JSON.stringify(String(defaultPid))} && args[2] === "-o" && args[3] === "args=") {
+  if (${Number(psExit)} !== 0) process.exit(${Number(psExit)});
+  process.stdout.write(${JSON.stringify(psLine)} + "\\n");
+  process.exit(0);
+}
+process.exit(1);
 `,
     { mode: 0o755 },
   );
@@ -563,24 +562,26 @@ setInterval(() => {}, 60_000);
     { mode: 0o600 },
   );
 
-  // Use real /bin/ps (clear OPENCODE_MANAGED_PS_BIN).
-  const live = fx.runCli(["msg", "read", "--unread"], { OPENCODE_MANAGED_PS_BIN: "" });
+  // Resolve portable real `ps` (explicit OPENCODE_MANAGED_PS_BIN, else /bin/ps on Darwin/FHS, else PATH ps).
+  const realPsBin = process.env.OPENCODE_MANAGED_PS_BIN || (existsSync("/bin/ps") ? "/bin/ps" : "ps");
+
+  const live = fx.runCli(["msg", "read", "--unread"], { OPENCODE_MANAGED_PS_BIN: realPsBin });
   assert.equal(live.status, 0, `expected live real-ps pass, stderr: ${live.stderr}`);
   assert.deepEqual(live.childRecord?.args, ["msg", "read", "--server", `http://127.0.0.1:${port}`, "--unread"]);
   assert.equal(live.childRecord?.passwordSha256, fx.secretSha256);
 
-  // Stop the owned daemon and confirm real /bin/ps now fails closed without invoking child.
+  // Stop the owned daemon and confirm real `ps` now fails closed without invoking child.
   const exited = new Promise((resolveExit) => daemon.once("exit", resolveExit));
   stopDaemon();
   await exited;
 
-  const stale = fx.runCli(["msg", "read", "--unread"], { OPENCODE_MANAGED_PS_BIN: "" });
+  const stale = fx.runCli(["msg", "read", "--unread"], { OPENCODE_MANAGED_PS_BIN: realPsBin });
   assert.equal(stale.status, 1);
   assert.equal(stale.childRecord, null);
   assert.match(stale.stderr, /not running/);
 });
 
-test("handles leading global flags, wildcard hostname normalization, and explicit OPENCODE_WRAPPER_BYPASS=1", (t) => {
+test("handles leading global flags, wildcard hostname normalization, and ignores unknown OPENCODE_WRAPPER_BYPASS", (t) => {
   const fx = makeFixture(t, { genArgs: ["serve", "--hostname", "0.0.0.0"] });
   const url = fx.expectedUrl;
 
@@ -592,8 +593,15 @@ test("handles leading global flags, wildcard hostname normalization, and explici
   assert.equal(r2.status, 0, r2.stderr);
   assert.deepEqual(r2.childRecord?.args, ["--print-logs", "msg", "--print-logs", "read", "--server", url, "--limit", "5"]);
 
-  const bypassed = fx.runCli(["api", "get", "/api/info"], { OPENCODE_WRAPPER_BYPASS: "1" });
-  assert.equal(bypassed.status, 0, bypassed.stderr);
-  assert.deepEqual(bypassed.childRecord?.args, ["api", "get", "/api/info"]);
-  assert.equal(bypassed.childRecord?.hasPassword, false);
+  // Unknown OPENCODE_WRAPPER_BYPASS must NOT defeat managed attach.
+  const stillAttached = fx.runCli(["api", "get", "/api/info"], { OPENCODE_WRAPPER_BYPASS: "1" });
+  assert.equal(stillAttached.status, 0, stillAttached.stderr);
+  assert.deepEqual(stillAttached.childRecord?.args, ["api", "--server", url, "get", "/api/info"]);
+  assert.equal(stillAttached.childRecord?.hasPassword, true);
+  assert.equal(stillAttached.childRecord?.passwordSha256, fx.secretSha256);
+
+  const missingFx = makeFixture(t, { writeStore: false });
+  const stillFailClosed = missingFx.runCli(["api", "get", "/api/info"], { OPENCODE_WRAPPER_BYPASS: "1" });
+  assert.equal(stillFailClosed.status, 1);
+  assert.equal(stillFailClosed.childRecord, null);
 });

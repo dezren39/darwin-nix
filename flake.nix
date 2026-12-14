@@ -399,6 +399,7 @@ rec {
               makeShellWrapper ${pkgs.nodejs_24}/bin/node $out/bin/opencode \
                 --add-flags "$out/libexec/opencode-managed-cli.mjs" \
                 --set OPENCODE_MANAGED_CLI_TARGET "${opencode-unwrapped}/bin/opencode" \
+                --set OPENCODE_MANAGED_PS_BIN "${if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"}" \
                 --set OPENCODE_CODEMODE_ALLOW_LOOPBACK 1 \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \

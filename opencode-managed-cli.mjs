@@ -20,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import {
   closeSync,
   constants as fsConstants,
+  existsSync,
   fstatSync,
   lstatSync,
   openSync,
@@ -403,11 +404,16 @@ export function verifyManagedProcess(pid, port, { psBin = DEFAULT_PS_BIN } = {})
   return cmdline;
 }
 
+export function resolveDefaultPsBin() {
+  return existsSync(DEFAULT_PS_BIN) ? DEFAULT_PS_BIN : "ps";
+}
+
 export function resolveManagedEndpoint({ env = process.env, psBin } = {}) {
   const storePath = resolveManagedStorePath(env);
   const raw = readRegularBoundedFile(storePath, MANAGED_STORE_MAX_BYTES);
   const record = parseManagedStore(raw, storePath);
-  const effectivePsBin = psBin || env.OPENCODE_MANAGED_PS_BIN || DEFAULT_PS_BIN;
+  const configuredPs = typeof env.OPENCODE_MANAGED_PS_BIN === "string" ? env.OPENCODE_MANAGED_PS_BIN.trim() : "";
+  const effectivePsBin = psBin || configuredPs || resolveDefaultPsBin();
   verifyManagedProcess(record.pid, record.port, { psBin: effectivePsBin });
   return { ...record, storePath };
 }
@@ -431,10 +437,6 @@ export function buildExecPlan(argv, { env = process.env, targetBin, scriptPath, 
   delete childEnv.OPENCODE_MANAGED_CLI_TARGET;
   delete childEnv.OPENCODE_MANAGED_PS_BIN;
   delete childEnv.OPENCODE_MANAGED_STORE;
-
-  if (env.OPENCODE_WRAPPER_BYPASS === "1") {
-    return { targetBin: resolvedTarget, args: [...argv], env: childEnv, classification: { action: "passthrough", reason: "wrapper-bypass" } };
-  }
 
   const classification = classifyCommand(argv);
 

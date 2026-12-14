@@ -70,12 +70,24 @@ Before executing a client command, the helper:
 3. Fails closed if there are zero candidates (missing/stale/only `closed`/`draining`),
    **more than one** candidate (ambiguous active/starting state), invalid `pid`/`port`,
    or missing/empty `password`.
-4. Verifies live process identity via `/bin/ps -p <pid> -o args=` (never `pgrep`): must exit `0`,
+4. Verifies live process identity via `OPENCODE_MANAGED_PS_BIN` (`/bin/ps` on Darwin,
+   `${pkgs.procps}/bin/ps` on Linux in the Nix wrapper; falls back to `/bin/ps` or `ps`
+   on `PATH` when unset — never `pgrep`) using `-p <pid> -o args=`: must exit `0`,
    contain `opencode` (case-insensitive), `serve`, and `--port <port>` (or `--port=<port>`),
-   and must **not** contain `--service`.
+   and must **not** contain `--service`. Mismatch errors report only PID and expected port
+   (never echoing the observed command line of a reused PID).
 5. Exports `OPENCODE_PASSWORD` only in the child environment (clearing legacy
    `OPENCODE_SERVER_PASSWORD`), never placing credentials in argv, stdout, or stderr,
    and replaces itself via `process.execve`.
+
+## Environment controls
+
+- `OPENCODE_MANAGED_CLI_TARGET`: required path to the real unwrapped `opencode` binary (set by the Nix wrapper / live shim; stripped before exec).
+- `OPENCODE_MANAGED_PS_BIN`: path to `ps` binary (pinned to `/bin/ps` on Darwin and `${pkgs.procps}/bin/ps` on Linux by the Nix wrapper; stripped before exec).
+- `OPENCODE_MANAGED_STORE`: optional explicit path to `store.json` (defaults to `${OPENCHAMBER_DATA_DIR:-$HOME/.config/openchamber}/managed-opencode/store.json`; stripped before exec).
+- `OPENCODE_ALLOW_SHARED_SERVICE=1`: explicit opt-in to run refused server-spawning commands (`service start`, `service restart`, `pair`, `acp`).
+
+There is intentionally no blanket wrapper-bypass environment variable: `serve`, explicit `--server`/`--standalone`, meta flags, local-only commands, and safe `service` subcommands pass through directly.
 
 ## Temporary live shim (before the next Nix switch)
 

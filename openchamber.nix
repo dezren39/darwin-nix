@@ -19,10 +19,14 @@
 #     happens is decided by comparing the start script's store path with the
 #     one recorded at the last deploy (the code repo's "deploy key").
 #
-#   * The agent's ProgramArguments name a stable link to the start script, not
-#     the store path, so the plist does not change from one switch to the next
-#     and nix-darwin never restarts the agent on its own; the activation below
-#     decides between restart, reload and nothing.
+#   * The agent's ProgramArguments run stock `/bin/sh -c` on a persistent
+#     bootstrap script that carries zero `/nix/store` paths: it polls until
+#     `~/.local/state/openchamber/start`, its target in `/nix/store`, and any
+#     store shebang interpreter are executable before `exec`ing `start`. That
+#     prevents launchd from failing pre-exec with `EX_CONFIG` (78) and parking
+#     the job when `/nix/store` or the deploy link is not yet ready at login,
+#     while keeping the plist independent of store paths so activation alone
+#     decides between restart, reload, recovery, and nothing.
 #
 # Differences from the systemd version, because launchd cannot do them:
 #   * No socket activation (launchd's socket handoff is not the LISTEN_FDS
@@ -39,10 +43,15 @@
 #     model therefore also reaps leftover servers in its start script
 #     (developing-today/code#2465).
 #
-# The desktop app finds this server through OPENCHAMBER_SERVER_URL and
-# OPENCHAMBER_SKIP_LOCAL_SERVER, so it never starts a server or an OpenCode of
-# its own. It reads them from the login shell (environment.variables in
-# configuration.nix); launchd.user.envVariables alone is lost at reboot.
+# A separate one-shot LaunchAgent (`org.nixos.openchamber-desktop`,
+# `RunAtLoad = true`, `KeepAlive = false`) waits for `127.0.0.1:3000` to
+# answer at login and opens `/Applications/Nix Apps/OpenChamber.app` once via
+# `/usr/bin/open` with explicit `--env` attach-only variables
+# (`OPENCHAMBER_SERVER_URL` and `OPENCHAMBER_SKIP_LOCAL_SERVER=1`), so early
+# login does not depend on store-backed shell initialization and quitting the
+# app manually does not cause launchd to reopen it. Interactive launches also
+# read the same variables from the login shell (`environment.variables` in
+# `configuration.nix`); `launchd.user.envVariables` alone is lost at reboot.
 {
   config,
   lib,
@@ -56,8 +65,113 @@ let
   home = config.users.users.${user}.home;
   ocPkgs = inputs.self.packages.${system};
   label = "org.nixos.openchamber";
+  desktopLabel = "org.nixos.openchamber-desktop";
   port = 3000;
+  serverUrl = "http://127.0.0.1:${toString port}";
+  desktopApp = "/Applications/Nix Apps/OpenChamber.app";
   state = "${home}/.local/state/openchamber";
+
+  # Persistent stock /bin/sh bootstrap for `org.nixos.openchamber`.
+  # Contains no `/nix/store` paths so the LaunchAgent plist remains stable
+  # across switches and launchd always executes `/bin/sh` from the root volume
+  # rather than calling access(X_OK) directly on `~/.local/state/openchamber/start`
+  # at login (which fails with ENOENT -> EX_CONFIG 78 and parks the job if the
+  # link or `/nix/store` volume is not ready yet). Waits up to 60 s (120 x 0.5 s)
+  # for both `start` and any `#!` interpreter it names to become executable;
+  # exits 1 (never 78) on timeout so KeepAlive retries cleanly.
+  openchamberBootstrap = ''
+    start='${state}/start'
+    tab="$(printf '\t')"
+    waited=0
+    while :; do
+      ready=0
+      if [ -r "$start" ] && [ -x "$start" ]; then
+        ready=1
+        first_line=""
+        IFS= read -r first_line < "$start" 2>/dev/null || true
+        case "$first_line" in
+          "#!"*)
+            rest="''${first_line#\#!}"
+            while :; do
+              case "$rest" in
+                " "*|"$tab"*) rest="''${rest#?}" ;;
+                *) break ;;
+              esac
+            done
+            interp="''${rest%%[ $tab]*}"
+            if [ -z "$interp" ] || [ ! -x "$interp" ]; then
+              ready=0
+            fi
+            ;;
+        esac
+      fi
+      if [ "$ready" = 1 ]; then
+        if [ "$waited" -gt 0 ]; then
+          echo "openchamber-bootstrap: $start and its interpreter became executable after $waited polls" >&2
+        fi
+        exec "$start"
+      fi
+      if [ "$waited" -eq 0 ]; then
+        echo "openchamber-bootstrap: waiting for $start and its interpreter to become executable" >&2
+      fi
+      if [ "$waited" -ge 120 ]; then
+        target="$(/usr/bin/readlink "$start" 2>/dev/null || echo missing)"
+        echo "openchamber-bootstrap: $start (target: $target) or its interpreter is not executable after $waited polls; exiting 1 so launchd retries" >&2
+        exit 1
+      fi
+      /bin/sleep 0.5
+      waited=$((waited + 1))
+    done
+  '';
+
+  # One-shot stock /bin/sh login launcher for the OpenChamber desktop client.
+  # Waits up to 90 s (180 x 0.5 s) for the app bundle and for the local
+  # OpenChamber server to answer HTTP (including 401 when UI password auth is
+  # enabled), then opens the app once with attach-only variables passed both in
+  # the process environment and via `/usr/bin/open --env` so the app never
+  # spawns a competing local server even if store-backed login shell init has
+  # not settled yet. KeepAlive is false so quitting the app manually stays quit.
+  desktopLaunchBootstrap = ''
+    app='${desktopApp}'
+    server_url='${serverUrl}'
+    export OPENCHAMBER_SERVER_URL="$server_url"
+    export OPENCHAMBER_SKIP_LOCAL_SERVER=1
+    waited=0
+    while [ ! -x "$app/Contents/MacOS/OpenChamber" ]; do
+      if [ "$waited" -eq 0 ]; then
+        echo "openchamber-desktop-launch: waiting for $app and $server_url/" >&2
+      fi
+      if [ "$waited" -ge 180 ]; then
+        echo "openchamber-desktop-launch: $app/Contents/MacOS/OpenChamber is not executable after $waited polls; skipping login open" >&2
+        exit 1
+      fi
+      /bin/sleep 0.5
+      waited=$((waited + 1))
+    done
+    while :; do
+      code="$(/usr/bin/curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 2 "$server_url/" 2>/dev/null || true)"
+      case "$code" in
+        [1-5][0-9][0-9]) break ;;
+      esac
+      if [ "$waited" -eq 0 ]; then
+        echo "openchamber-desktop-launch: waiting for server $server_url/" >&2
+      fi
+      if [ "$waited" -ge 180 ]; then
+        echo "openchamber-desktop-launch: server $server_url/ did not answer after $waited polls (last http_code=''${code:-none}); skipping login open" >&2
+        exit 1
+      fi
+      /bin/sleep 0.5
+      waited=$((waited + 1))
+    done
+    if ! /usr/bin/open \
+      --env "OPENCHAMBER_SERVER_URL=$server_url" \
+      --env "OPENCHAMBER_SKIP_LOCAL_SERVER=1" \
+      -a "$app"; then
+      echo "openchamber-desktop-launch: /usr/bin/open failed for $app" >&2
+      exit 1
+    fi
+    echo "openchamber-desktop-launch: opened $app attached to $server_url after $waited polls" >&2
+  '';
 
   # What OpenChamber gets as `opencode`: the deploy link, not a store path.
   # Keeps the OpenChamber build independent of the OpenCode build, so a new
@@ -132,16 +246,25 @@ let
     # not the generation's store path: a running OpenChamber then follows
     # mcpx config changes without needing an unrelated OpenChamber restart.
     export MCPX_CONFIG="$HOME/.config/mcpx/config.json"
-    # launchd has no ordering between these two RunAtLoad agents. Starting
-    # OpenCode first lets its plugin spawn a competing daemon (opencode#134).
-    # Wait for the managed gateway, without autostart, then launch OpenCode.
-    # Bound the wait to 300 polls as for sops above; KeepAlive retries if the
-    # gateway stays unavailable. No credential or stateful browser is opened.
+    # Keep launchd (org.nixos.mcpx) as the sole gateway owner even if mcpx is
+    # down or `mcpx settings get daemon.autostart` fails/times out (which
+    # otherwise falls back to true in opencode dbee52d
+    # packages/core/src/tool/plugin/mcpx.ts:86-91,115-132,353-365).
+    export OPENCODE_MCPX_DAEMON=0
+    # launchd has no ordering between org.nixos.openchamber and org.nixos.mcpx.
+    # Give the managed gateway a bounded grace period (10 s: 100 x 0.1 s) to
+    # answer health, then log degraded mode and continue launching OpenChamber
+    # so the UI remains usable when mcpx is unavailable. OPENCODE_MCPX_DAEMON=0
+    # above prevents OpenCode's plugin from spawning a competing daemon.
     waited=0
     while ! /run/current-system/sw/bin/mcpx --config "$MCPX_CONFIG" health >/dev/null 2>&1; do
-      if [ "$waited" -ge 300 ]; then
-        echo "openchamber-serve: mcpx is not healthy for $MCPX_CONFIG; exiting so launchd retries" >&2
-        exit 1
+      if [ "$waited" -ge 100 ]; then
+        echo "openchamber-serve: mcpx is not healthy for $MCPX_CONFIG after $waited polls; continuing in degraded mode (OPENCODE_MCPX_DAEMON=0)" >&2
+        if [ -x /run/current-system/sw/bin/service-event ]; then
+          /run/current-system/sw/bin/service-event openchamber-agent agent.mcpx-degraded \
+            pid=$$ polls="$waited" || true
+        fi
+        break
       fi
       /bin/sleep 0.1
       waited=$((waited + 1))
@@ -160,21 +283,26 @@ let
 in
 {
   # nix-darwin links it into /Applications/Nix Apps; mac-app-util adds the
-  # Launchpad/Spotlight trampoline. It reads OPENCHAMBER_SERVER_URL and
-  # OPENCHAMBER_SKIP_LOCAL_SERVER from the login shell, attaches to
-  # the agent below as a local (desktop-local) client, and starts no server or
-  # OpenCode of its own. Its "open at login" setting is unnecessary: the
-  # agent is what must run at login, and the app is only a window onto it.
+  # Launchpad/Spotlight trampoline. At login, org.nixos.openchamber-desktop
+  # opens it once after the server answers, supplying attach-only variables via
+  # /usr/bin/open --env; manual launches also inherit them from the login shell
+  # (configuration.nix). It attaches as a local (desktop-local) client and
+  # starts no server or OpenCode of its own.
   environment.systemPackages = [ openchamber-desktop ];
 
   launchd.user.agents.openchamber.serviceConfig = {
     Label = label;
-    ProgramArguments = [ "${state}/start" ];
+    ProgramArguments = [
+      "/bin/sh"
+      "-c"
+      openchamberBootstrap
+    ];
     EnvironmentVariables.HOME = home;
     RunAtLoad = true;
     KeepAlive = true;
-    # Until the first activation has created the start link the job fails
-    # immediately; retry every few seconds rather than launchd's default 10.
+    # If the bootstrap times out waiting for the store or deploy link, or the
+    # start script exits waiting for sops-nix, retry every 5 s rather than
+    # launchd's default 10.
     ThrottleInterval = 5;
     AbandonProcessGroup = true;
     # OpenChamber drains for up to 10 s on SIGTERM (server/index.js), but
@@ -184,6 +312,25 @@ in
     ProcessType = "Interactive";
     StandardOutPath = "${home}/Library/Logs/openchamber.log";
     StandardErrorPath = "${home}/Library/Logs/openchamber.log";
+  };
+
+  launchd.user.agents.openchamber-desktop.serviceConfig = {
+    Label = desktopLabel;
+    ProgramArguments = [
+      "/bin/sh"
+      "-c"
+      desktopLaunchBootstrap
+    ];
+    EnvironmentVariables = {
+      HOME = home;
+      OPENCHAMBER_SERVER_URL = serverUrl;
+      OPENCHAMBER_SKIP_LOCAL_SERVER = "1";
+    };
+    RunAtLoad = true;
+    KeepAlive = false;
+    ProcessType = "Interactive";
+    StandardOutPath = "${home}/Library/Logs/openchamber-desktop-launch.log";
+    StandardErrorPath = "${home}/Library/Logs/openchamber-desktop-launch.log";
   };
 
   # A function module, so `lib` is home-manager's (lib.hm is not in nix-darwin's).
@@ -244,7 +391,10 @@ in
 
       home.activation.openchamberDeploy = lib.hm.dag.entryAfter [ "writeBoundary" "sops-nix" ] ''
         state='${state}'
-        job="gui/$(/usr/bin/id -u)/${label}"
+        uid="$(/usr/bin/id -u)"
+        domain="gui/$uid"
+        job="$domain/${label}"
+        plist="$HOME/Library/LaunchAgents/${label}.plist"
         pw="$HOME/.config/openchamber/ui-password"
         # sops-nix's own activation entry (just above us) only *starts* its
         # launchd agent (RunAtLoad, async); it does not wait for the
@@ -274,15 +424,24 @@ in
         key="$script:$(/usr/bin/shasum -a 256 "$pw" 2>/dev/null | /usr/bin/awk '{print $1}')"
         target='${ocPkgs.opencode}/bin/opencode'
         previous="$(/usr/bin/readlink "$state/bin/opencode" 2>/dev/null || true)"
+        loaded=0
         running=0
-        if /bin/launchctl print "$job" 2>/dev/null | /usr/bin/grep -q 'state = running'; then
-          running=1
+        parked=0
+        print_out=""
+        if print_out="$(/bin/launchctl print "$job" 2>/dev/null)"; then
+          loaded=1
+          if printf '%s\n' "$print_out" | /usr/bin/grep -q 'state = running'; then
+            running=1
+          fi
+          if printf '%s\n' "$print_out" | /usr/bin/grep -Eq 'event triggers|last exit code = 78'; then
+            parked=1
+          fi
         fi
         run /bin/mkdir -p "$state/bin"
         run /bin/ln -sfn "$target" "$state/bin/opencode"
         run /bin/ln -sfn "$script" "$state/start"
-        # launchd only reports a bad link as a respawn loop with exit 78 and
-        # nothing in openchamber.log, so check it here, where the cause is.
+        # Check that $state/start resolves to an executable here so a broken
+        # deploy link fails activation loudly instead of looping at runtime.
         if [[ ! -v DRY_RUN ]] && [ ! -x "$state/start" ]; then
           echo "openchamberDeploy: $state/start -> $(/usr/bin/readlink "$state/start") is not an executable; launchd cannot start OpenChamber" >&2
           exit 1
@@ -292,6 +451,47 @@ in
         # the password or its hash.
         event() {
           [[ -v DRY_RUN ]] || ${ocPkgs.service-events}/bin/service-event openchamber-deploy "$@" || true
+        }
+        # Safe bounded recovery for a down, parked, or unloaded job:
+        # `launchctl kickstart` hangs on jobs launchd parked after EX_CONFIG
+        # (78) on a missing executable (docs/services.md) and fails when the
+        # job is unloaded. Booting out (only if loaded), waiting for unload,
+        # bootstrapping the installed plist, and verifying `state = running`
+        # handles all three without touching a healthy running job.
+        recover_down_job() {
+          if [[ ! -v DRY_RUN ]] && [ ! -r "$plist" ]; then
+            echo "openchamberDeploy: installed plist $plist is not readable; cannot recover $job" >&2
+            return 1
+          fi
+          if [ "$loaded" = 1 ]; then
+            run /bin/launchctl bootout "$job" 2>/dev/null || true
+            if [[ ! -v DRY_RUN ]]; then
+              waited=0
+              while /bin/launchctl print "$job" >/dev/null 2>&1; do
+                if [ "$waited" -ge 50 ]; then
+                  echo "openchamberDeploy: $job did not unload after bootout ($waited polls)" >&2
+                  return 1
+                fi
+                /bin/sleep 0.1
+                waited=$((waited + 1))
+              done
+            fi
+          fi
+          if ! run /bin/launchctl bootstrap "$domain" "$plist"; then
+            return 1
+          fi
+          if [[ ! -v DRY_RUN ]]; then
+            waited=0
+            while ! /bin/launchctl print "$job" 2>/dev/null | /usr/bin/grep -q 'state = running'; do
+              if [ "$waited" -ge 50 ]; then
+                echo "openchamberDeploy: $job did not reach state = running after bootstrap ($waited polls)" >&2
+                return 1
+              fi
+              /bin/sleep 0.1
+              waited=$((waited + 1))
+            done
+          fi
+          return 0
         }
         deployed="$(/bin/cat "$state/deployed" 2>/dev/null || true)"
         if [ -z "$deployed" ]; then
@@ -318,18 +518,34 @@ in
               exit 1
             fi
           else
-            start_cmd="/bin/launchctl kickstart $job"
-            if ! run /bin/launchctl kickstart "$job"; then
+            if ! recover_down_job; then
               event deploy.start-failed cause="$why" running="$running" \
                 previous_script="''${deployed%%:*}" script="$script"
-              echo "openchamberDeploy: failed to start OpenChamber ($start_cmd); deployed marker not updated, will retry on next activation" >&2
+              echo "openchamberDeploy: failed to start OpenChamber via bootout/bootstrap ($plist); deployed marker not updated, will retry on next activation" >&2
               exit 1
             fi
           fi
           event deploy.restart cause="$why" running="$running" \
             previous_script="''${deployed%%:*}" script="$script"
           run /bin/sh -c 'printf "%s\n" "$1" > "$2"' _ "$key" "$state/deployed"
-        elif [ "$running" = 1 ] && [ "$previous" != "$target" ]; then
+        elif [ "$running" = 0 ]; then
+          # Same deploy key, but the agent is down, parked, or unloaded:
+          # recover through the installed plist rather than recording
+          # deploy.unchanged running=0 and leaving the server stopped.
+          if [ "$loaded" = 0 ]; then
+            recover_why=unloaded
+          elif [ "$parked" = 1 ]; then
+            recover_why=parked
+          else
+            recover_why=not-running
+          fi
+          if ! recover_down_job; then
+            event deploy.recover-failed cause="$recover_why" running="$running" script="$script"
+            echo "openchamberDeploy: failed to recover down OpenChamber ($recover_why) via bootout/bootstrap ($plist)" >&2
+            exit 1
+          fi
+          event deploy.recover cause="$recover_why" running="$running" script="$script"
+        elif [ "$previous" != "$target" ]; then
           # Same OpenChamber, new OpenCode: hand over in place.
           event deploy.opencode-handover cause=opencode-changed previous="$previous" opencode="$target"
           run /bin/launchctl kill SIGHUP "$job"

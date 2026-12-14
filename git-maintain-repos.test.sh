@@ -245,7 +245,7 @@ for pair in \
     # (20 columns) like the sibling continuation lines, not one short.
     [ -z "$OUT" ] || fail "--system $pair ($order) wrote to stdout: $OUT"
     case "$ERR" in
-      *$'\n                    (--system installs the machine-wide scheduler and opens no repository)'*)
+      *$'\n                    (--system installs the machine-wide scheduler and opens no repository; omit repository-scoped flags)'*)
         echo "ok: --system $pair ($order) hint is on stderr, aligned under the prefix" ;;
       *) fail "--system $pair ($order) hint missing/misaligned on stderr (got: $ERR)" ;;
     esac

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Behavioral extraction tests for openchamber.nix.
-# Extracts and executes the real scripts from openchamber.nix with local tool
-# stubs:
-#   1. openchamberBootstrap (/bin/sh login entrypoint): ready, missing/late
-#      symlink, late store target, late shebang interpreter, bounded failure.
+# Behavioral extraction tests for openchamber.nix and the shared launchd
+# bootstrap. Executes the real scripts with local tool stubs:
+#   1. launchd-wait-exec.sh (stock /bin/sh login entrypoint for openchamber,
+#      skhd, JankyBorders and the APIM proxy, run as /bin/sh -c <file> PROGRAM
+#      ARG...): ready, missing/late link, late store target, late shebang
+#      interpreter, bounded failure, original argv preserved, compiled binary;
+#      plus the configuration.nix wiring of the prefix onto the three jobs.
 #   2. openchamber-serve (start script): UI password guard (present, late,
 #      never), OPENCODE_MCPX_DAEMON=0, and no blocking mcpx health pre-wait.
 #   3. home.activation.openchamberDeploy: password guard, healthy unchanged
@@ -106,23 +108,26 @@ if "${" in start.replace("${OPENCHAMBER", ""):
     sys.exit("unsubstituted Nix interpolation left in the start script")
 open(os.path.join(work, "start.sh"), "w").write(dedent_block(start))
 
-# 1c. openchamberBootstrap (/bin/sh login entrypoint)
-m = re.search(
-    r"openchamberBootstrap = ''\n(.*?)\n  '';",
-    src,
-    re.S,
+# 1c. Shared launchd-wait-exec.sh bootstrap, run exactly as launchd does:
+# /bin/sh -c "<file>" PROGRAM ARG... (stock-tool paths mapped onto PATH stubs).
+boot = open("launchd-wait-exec.sh").read()
+if "/nix/store" in boot:
+    sys.exit("launchd-wait-exec.sh must not reference /nix/store")
+for old, new in {
+    "/usr/bin/head": "head",
+    "/usr/bin/readlink": "readlink",
+    "/bin/sleep": "sleep",
+}.items():
+    boot = boot.replace(old, new)
+open(os.path.join(work, "bootstrap.sh"), "w").write(boot)
+# Two bytes before any line read, so a Mach-O binary is never line-read.
+# Comments are skipped: the header mentions both.
+code = "\n".join(l for l in boot.splitlines() if not l.lstrip().startswith("#"))
+head_at = code.find("head -c 2")
+read_at = code.find("read -r")
+open(os.path.join(work, "boot-head.ok"), "w").write(
+    "1" if 0 <= head_at < read_at else "0"
 )
-if m:
-    boot = m.group(1).replace("''${", "${")
-    if "/nix/store" in boot:
-        sys.exit("openchamberBootstrap must not reference /nix/store")
-    for old, new in {
-        "start='${state}/start'": 'start="$ROOT/state/start"',
-        "/usr/bin/readlink": "readlink",
-        "/bin/sleep": "sleep",
-    }.items():
-        boot = boot.replace(old, new)
-    open(os.path.join(work, "bootstrap.sh"), "w").write(dedent_block(boot))
 
 # 1d. desktopLaunchBootstrap (one-shot /bin/sh desktop auto-open)
 m = re.search(
@@ -144,7 +149,8 @@ if m:
         desk = desk.replace(old, new)
     open(os.path.join(work, "desktop-launch.sh"), "w").write(dedent_block(desk))
 
-# 1e. Plist structural checks (no store path in ProgramArguments, KeepAlive=false for desktop)
+# 1e. Plist structural checks. openchamber: stock /bin/sh runs the shared
+# helper with the stable start link as $0 (no store path in the plist).
 m_oc = re.search(
     r"launchd\.user\.agents\.openchamber\.serviceConfig = \{(.*?)\n  \};",
     src,
@@ -152,12 +158,43 @@ m_oc = re.search(
 )
 oc_ok = bool(
     m_oc
-    and '"/bin/sh"' in m_oc.group(1)
-    and '"-c"' in m_oc.group(1)
-    and "openchamberBootstrap" in m_oc.group(1)
-    and '"${state}/start"' not in m_oc.group(1)
+    and re.search(r'waitExec = builtins\.readFile \./launchd-wait-exec\.sh;', src)
+    and re.search(
+        r'ProgramArguments = \[\s*"/bin/sh"\s*"-c"\s*waitExec\s*"\$\{state\}/start"\s*\];',
+        m_oc.group(1),
+    )
+    and "KeepAlive = true;" in m_oc.group(1)
 )
 open(os.path.join(work, "oc-plist.ok"), "w").write("1" if oc_ok else "0")
+
+# configuration.nix: the same prefix on the APIM proxy (inline, before its own
+# two arguments) and, via lib.mkBefore, in front of nix-darwin's own skhd and
+# JankyBorders ProgramArguments. The evaluated argv is checked by `nix eval`
+# (docs/services.md); this pins the source wiring the evaluation relies on.
+cfg_ok = {"prefix": False, "proxy": False, "skhd": False, "jankyborders": False}
+try:
+    cfg = open("configuration.nix").read()
+except OSError:
+    cfg = ""
+cfg_ok["prefix"] = bool(re.search(
+    r'launchdWaitExec = \[\s*"/bin/sh"\s*"-c"\s*\(builtins\.readFile \./launchd-wait-exec\.sh\)\s*\];',
+    cfg,
+))
+m_px = re.search(r"\n    cai-claude-apim-proxy = \{(.*?)\n    \};", cfg, re.S)
+cfg_ok["proxy"] = bool(
+    m_px
+    and re.search(
+        r'ProgramArguments = launchdWaitExec \+\+ \[\s*"\$\{inputs\.self\.packages\.\$\{system\}\.cai-claude-apim-proxy\}/bin/cai-claude-apim-proxy"\s*"run"\s*\];',
+        m_px.group(1),
+    )
+    and "KeepAlive = true;" in m_px.group(1)
+)
+for job in ("skhd", "jankyborders"):
+    cfg_ok[job] = bool(re.search(
+        rf"\n    {job}\.serviceConfig\.ProgramArguments = lib\.mkBefore launchdWaitExec;", cfg
+    ))
+for name, ok in cfg_ok.items():
+    open(os.path.join(work, f"cfg-{name}.ok"), "w").write("1" if ok else "0")
 
 m_desk = re.search(
     r"launchd\.user\.agents\.openchamber-desktop\.serviceConfig = \{(.*?)\n  \};",
@@ -183,10 +220,20 @@ PYEOF
 
 [ -s "$work/deploy.sh" ]; check "deploy script extracted from the Nix module" $?
 [ -s "$work/start.sh" ]; check "start script extracted from the Nix module" $?
-[ -s "$work/bootstrap.sh" ]; check "bootstrap script extracted from the Nix module" $?
+[ -s "$work/bootstrap.sh" ]; check "shared launchd-wait-exec.sh bootstrap loaded (no Nix store path in it)" $?
 [ -s "$work/desktop-launch.sh" ]; check "desktop launch script extracted from the Nix module" $?
+[ "$(cat "$work/boot-head.ok" 2>/dev/null)" = 1 ]
+check "bootstrap: checks the first two bytes before line-reading the program" $?
 [ "$(cat "$work/oc-plist.ok" 2>/dev/null)" = 1 ]
-check "openchamber agent uses stock /bin/sh bootstrap instead of direct state/start symlink" $?
+check "openchamber agent: /bin/sh -c <shared bootstrap> with the start link as \$0, KeepAlive=true" $?
+[ "$(cat "$work/cfg-prefix.ok" 2>/dev/null)" = 1 ]
+check "configuration.nix: launchdWaitExec is /bin/sh -c <launchd-wait-exec.sh>" $?
+[ "$(cat "$work/cfg-proxy.ok" 2>/dev/null)" = 1 ]
+check "configuration.nix: APIM proxy argv is the prefix plus its original program and \"run\", KeepAlive=true" $?
+[ "$(cat "$work/cfg-skhd.ok" 2>/dev/null)" = 1 ]
+check "configuration.nix: skhd ProgramArguments get lib.mkBefore launchdWaitExec" $?
+[ "$(cat "$work/cfg-jankyborders.ok" 2>/dev/null)" = 1 ]
+check "configuration.nix: jankyborders ProgramArguments get lib.mkBefore launchdWaitExec" $?
 [ "$(cat "$work/desk-plist.ok" 2>/dev/null)" = 1 ]
 check "openchamber-desktop agent retries until exit 0 (RunAtLoad=true, KeepAlive.SuccessfulExit=false, ThrottleInterval=5) with attach-only env" $?
 
@@ -211,12 +258,16 @@ fi
 EOF
 chmod +x "$work/bootbin/sleep"
 
-run_boot() { # $1 root
+run_boot() { # $1 root; $2 program ($0, default $1/state/start); rest: original args
+  local root=$1 prog=${2:-$1/state/start}
+  shift
+  [ "$#" -gt 0 ] && shift
   if [ ! -s "$work/bootstrap.sh" ]; then
     echo 99
     return
   fi
-  ROOT="$1" PATH="$work/bootbin:$PATH" /bin/sh "$work/bootstrap.sh" > "$1/out" 2>&1
+  # Exactly launchd's argv: /bin/sh -c <bootstrap> PROGRAM ARG...
+  ROOT="$root" PATH="$work/bootbin:$PATH" /bin/sh -c "$(cat "$work/bootstrap.sh")" "$prog" "$@" > "$root/out" 2>&1
   echo $?
 }
 
@@ -276,6 +327,44 @@ rc=$(run_boot "$b_never")
 check "bootstrap: bounds wait for missing executable and exits 1 for launchd retry" $?
 grep -Fq "$b_never/state/start" "$b_never/out" 2>/dev/null
 check "bootstrap: timeout log names the unready start path" $?
+
+# 2g. Original argv reaches the program unchanged: flags, an empty argument,
+# spaces, glob characters and an embedded newline (skhd's -c /etc/skhdrc and
+# JankyBorders' key=value list are the real cases).
+b_argv="$work/boot-argv"
+mkdir -p "$b_argv"
+cat > "$b_argv/prog" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$#" > "$ROOT/argv.log"
+for a in "$@"; do printf '<%s>\n' "$a" >> "$ROOT/argv.log"; done
+EOF
+chmod +x "$b_argv/prog"
+rc=$(run_boot "$b_argv" "$b_argv/prog" -c /etc/skhdrc "" "two words" 'width=5.000000' '*' "$(printf 'a\nb')")
+printf '7\n<-c>\n</etc/skhdrc>\n<>\n<two words>\n<width=5.000000>\n<*>\n<a\nb>\n' > "$b_argv/expected"
+[ "$rc" -eq 0 ] && cmp -s "$b_argv/expected" "$b_argv/argv.log" && [ ! -e "$b_argv/sleeps" ]
+check "bootstrap: execs the program with the original argv unchanged" $?
+
+# 2h. A late program receives the same argv once it appears (the store
+# volume mounting after login).
+b_argv_late="$work/boot-argv-late"
+mkdir -p "$b_argv_late/state"
+cp "$b_argv/prog" "$b_argv_late/store-start"
+chmod +x "$b_argv_late/store-start"
+rc=$(LINK_AFTER=2 run_boot "$b_argv_late" "$b_argv_late/state/start" run)
+[ "$rc" -eq 0 ] && [ "$(cat "$b_argv_late/argv.log" 2>/dev/null)" = "$(printf '1\n<run>')" ] \
+  && [ "$(cat "$b_argv_late/sleeps" 2>/dev/null)" = 2 ]
+check "bootstrap: late program still gets its original argv" $?
+
+# 2i. A compiled binary (no "#!") is exec'd at once; true is a real Mach-O
+# on the Mac and ELF in the Linux check sandbox. The link keeps the name
+# "true": Nix's coreutils is a multi-call binary that dispatches on argv[0].
+b_bin="$work/boot-bin"
+mkdir -p "$b_bin"
+true_bin=$(type -P true)
+ln -sfn "$true_bin" "$b_bin/true"
+[ -n "$true_bin" ] && [ "$(head -c 2 "$b_bin/true")" != '#!' ] && rc=$(run_boot "$b_bin" "$b_bin/true" -c /etc/skhdrc) \
+  && [ "$rc" -eq 0 ] && [ ! -e "$b_bin/sleeps" ]
+check "bootstrap: compiled binary without a shebang is exec'd without waiting" $?
 
 # ---------------------------------------------------------------------------
 # 3. home.activation.openchamberDeploy behavioral tests

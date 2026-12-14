@@ -37,7 +37,7 @@ the Mac's deploy path, which is unchanged.
 
 | Service | launchd label | Program | Listens | Logs |
 |---|---|---|---|---|
-| OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | Stock `/bin/sh -c` bootstrap (no store paths) that waits for `~/.local/state/openchamber/start`, its store target, and its `#!` interpreter, then `exec`s it | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
+| OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | Stock `/bin/sh -c` running the shared `launchd-wait-exec.sh` with `~/.local/state/openchamber/start` as `$0`: waits for it, its store target and its `#!` interpreter, then `exec`s it | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
 | OpenChamber desktop auto-open | `org.nixos.openchamber-desktop` (`openchamber.nix`, `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) | Stock `/bin/sh -c` launcher that waits for `/Applications/Nix Apps/OpenChamber.app` and `http://127.0.0.1:3000/`, retrying on failure until `/usr/bin/open --env` succeeds and exits `0` | nothing | `~/Library/Logs/openchamber-desktop-launch.log` |
 | OpenCode (the one OpenChamber manages) | none: a child of OpenChamber, left running across OpenChamber restarts (`AbandonProcessGroup = true`) | `~/.local/state/openchamber/bin/opencode`, a link to the wrapped fork build | a random `127.0.0.1` port | `~/.local/share/opencode/log/` |
 | mcpx | `org.nixos.mcpx` (canonical darwin module, program overridden in `mcpx-agent.nix`) | `/usr/local/libexec/mcpx-user/mcpx`, a root-owned copy of a store wrapper refreshed at activation (fixed path, so macOS lists it as "mcpx"; activation restarts the agent when it or the module's copy changes), that runs `mcpx --config ~/.config/mcpx/config.json stop`, then `exec mcpx daemon --config ~/.config/mcpx/config.json` | a unix socket `~/.local/state/mcpx/daemon-<hash>.sock`, plus a loopback HTTP port | `~/Library/Logs/mcpx.log` (was `/tmp/mcpx.err.log`, emptied at boot), `~/.local/state/mcpx/logs/mcpx-<date>.jsonl` |
@@ -112,13 +112,13 @@ generation's at that moment.
 
 ### OpenChamber
 
-Its plist runs stock `/bin/sh -c` on a store-path-free bootstrap script that
-waits for `~/.local/state/openchamber/start` (and its `#!` interpreter) to
-become executable before `exec`ing it, so nix-darwin almost never restarts it
-and launchd does not fail pre-exec with `EX_CONFIG` (78) if `/nix/store` or the
-link is unavailable at login. A plist change (as when `ExitTimeOut` or the
-bootstrap itself changes) restarts it once. `home.activation.openchamberDeploy`
-decides on every switch instead:
+Its plist runs stock `/bin/sh -c` on the shared bootstrap `launchd-wait-exec.sh`
+with `~/.local/state/openchamber/start` as its `$0`; the bootstrap waits for
+`start` (and its `#!` interpreter) to become executable before `exec`ing it, so
+nix-darwin almost never restarts it and launchd does not fail pre-exec with
+`EX_CONFIG` (78) if `/nix/store` or the link is unavailable at login. A plist
+change (as when `ExitTimeOut` or the bootstrap itself changes) restarts it once.
+`home.activation.openchamberDeploy` decides on every switch instead:
 
 - The **deploy key** is `<start script store path>:<sha256 of the UI password
   file>`, compared with `~/.local/state/openchamber/deployed`.
@@ -133,13 +133,16 @@ decides on every switch instead:
   a down job from staying stopped behind `deploy.unchanged running=0`.
 - After every start, restart, or recovery — before emitting `deploy.restart` /
   `deploy.recover` or writing `~/.local/state/openchamber/deployed` — a bounded
-  readiness gate (up to 30 s: 150 x 0.2 s) verifies that launchd's tracked job
+  readiness gate verifies that launchd's tracked job
   `pid` (different from the previous `pid` on restart) owns TCP `LISTEN` port
   `3000` via `/usr/sbin/lsof` (in-process `startWebUiServer`,
   `commands-serve.ts:221-300`) **and** `http://127.0.0.1:3000/` answers HTTP
   (`401` counts as up). If an unrelated process holds port `3000`, activation
   never kills it: it fails naming the job PID and actual port owner so the
-  deploy operator handles transition explicitly.
+  deploy operator handles transition explicitly. The gate is an attempt bound,
+  not a wall-clock deadline: up to 151 attempts 0.2 s apart (at least 30 s of
+  sleeping), each running `launchctl print` and `lsof` (no timeout of their
+  own) and, only once the job PID owns the port, one `curl` capped at 2 s.
 - Key unchanged while running and the OpenCode link target changed: `launchctl
   kill SIGHUP`, and OpenChamber hands its OpenCode over to the new binary in
   place.
@@ -196,13 +199,27 @@ after model routes were saved) and `start (no-state)`.
 are user LaunchAgents (`RunAtLoad`), so they start when the user logs in, not at
 boot before login; with FileVault on, the first login is also the unlock.
 launchd does not order agents, and `/nix/store` or deploy links can briefly be
-unavailable right at login:
+unavailable right at login. When launchd execs a program it cannot reach, it
+fails with `EX_CONFIG` (78) before any code runs and parks the job:
 
-- `org.nixos.openchamber` (`KeepAlive = true`) starts via stock `/bin/sh` and
-  waits up to 60 s (120 x 0.5 s) for `~/.local/state/openchamber/start`, its
-  `/nix/store` target, and any `#!` interpreter it names to become executable
-  before `exec`ing `start`; on timeout it exits 1 (never 78) so `KeepAlive`
-  retries every `ThrottleInterval` (5 s) without parking the job.
+- **Shared bootstrap `launchd-wait-exec.sh`.** `org.nixos.openchamber`,
+  `org.nixos.skhd`, `org.nixos.jankyborders` and
+  `org.nixos.cai-claude-apim-proxy` (all `KeepAlive = true`) run
+  `/bin/sh -c <launchd-wait-exec.sh> PROGRAM ARG...`: stock `/bin/sh` gets the
+  original program as `$0` and its arguments as `"$@"`, waits until the
+  program is an executable file and, when its first two bytes are `#!`, until
+  the interpreter it names is executable, then `exec`s the original argv
+  unchanged. It makes up to 120 checks 0.5 s apart (about 60 s; each check is
+  a stat plus, for a script, `/usr/bin/head -c 2` and one line read), then
+  exits 1 (never 78) so `KeepAlive` retries instead of parking the job. The
+  bootstrap holds no store path; the program path stays in the plist as an
+  argument. `configuration.nix` writes the prefix inline for the APIM proxy
+  and adds it with `lib.mkBefore` in front of nix-darwin's own skhd and
+  JankyBorders `ProgramArguments`, so their binaries and flags are unchanged.
+  It checks only the program and its interpreter, not libraries or programs
+  they start later, which live on the same `/nix` volume.
+- `org.nixos.openchamber` uses `ThrottleInterval = 5`, so a timed-out
+  bootstrap retries every 5 s.
 - Inside `openchamber-serve`, the UI password wait (sops-nix, up to 300 x 0.1 s)
   is fatal (`exit 1` and `agent.no-ui-password`) so OpenChamber never serves
   without a password.
@@ -214,10 +231,11 @@ unavailable right at login:
   unavailability directly.
 - `org.nixos.openchamber-desktop` (`RunAtLoad = true`,
   `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) starts via
-  stock `/bin/sh`, polls up to 90 s (180 x 0.5 s) per attempt for
+  stock `/bin/sh`; each attempt makes up to 180 checks 0.5 s apart for
   `/Applications/Nix Apps/OpenChamber.app/Contents/MacOS/OpenChamber` and an
-  HTTP response from `http://127.0.0.1:3000/` (any status, including `401`),
-  exiting `1` so launchd retries across slower cold boots (e.g. store/daemon
+  HTTP response from `http://127.0.0.1:3000/` (any status, including `401`;
+  each probe capped by curl at 2 s, so an attempt lasts at most about 7.5
+  minutes), then exits `1` so launchd retries across slower cold boots (e.g. store/daemon
   becoming ready minutes after GUI login). Once ready it opens the app via
   `/usr/bin/open --env` with `OPENCHAMBER_SERVER_URL` and
   `OPENCHAMBER_SKIP_LOCAL_SERVER=1` and exits `0`, ending the job so quitting

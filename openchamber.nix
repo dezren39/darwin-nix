@@ -19,10 +19,10 @@
 #     happens is decided by comparing the start script's store path with the
 #     one recorded at the last deploy (the code repo's "deploy key").
 #
-#   * The agent's ProgramArguments run stock `/bin/sh -c` on a persistent
-#     bootstrap script that carries zero `/nix/store` paths: it polls until
-#     `~/.local/state/openchamber/start`, its target in `/nix/store`, and any
-#     store shebang interpreter are executable before `exec`ing `start`. That
+#   * The agent's ProgramArguments run stock `/bin/sh -c` on the shared
+#     bootstrap `launchd-wait-exec.sh` with `~/.local/state/openchamber/start`
+#     as its `$0`: it waits until `start`, its target in `/nix/store`, and any
+#     shebang interpreter are executable before `exec`ing `start`. That
 #     prevents launchd from failing pre-exec with `EX_CONFIG` (78) and parking
 #     the job when `/nix/store` or the deploy link is not yet ready at login,
 #     while keeping the plist independent of store paths so activation alone
@@ -50,7 +50,7 @@
 # explicit `--env` attach-only variables (`OPENCHAMBER_SERVER_URL` and
 # `OPENCHAMBER_SKIP_LOCAL_SERVER=1`), so early login does not depend on
 # store-backed shell initialization. Non-zero exit retries across slow cold
-# boots (e.g. store/daemon taking >90 s after GUI login), while exit 0 after
+# boots (e.g. store/daemon becoming ready minutes after GUI login), while exit 0 after
 # opening ends the job so quitting the app manually stays quit until the next
 # login (or a switch whose `org.nixos.openchamber-desktop` plist changes and
 # triggers `RunAtLoad` once). Interactive launches also read the same variables
@@ -75,65 +75,21 @@ let
   desktopApp = "/Applications/Nix Apps/OpenChamber.app";
   state = "${home}/.local/state/openchamber";
 
-  # Persistent stock /bin/sh bootstrap for `org.nixos.openchamber`.
-  # Contains no `/nix/store` paths so the LaunchAgent plist remains stable
-  # across switches and launchd always executes `/bin/sh` from the root volume
-  # rather than calling access(X_OK) directly on `~/.local/state/openchamber/start`
-  # at login (which fails with ENOENT -> EX_CONFIG 78 and parks the job if the
-  # link or `/nix/store` volume is not ready yet). Waits up to 60 s (120 x 0.5 s)
-  # for both `start` and any `#!` interpreter it names to become executable;
-  # exits 1 (never 78) on timeout so KeepAlive retries cleanly.
-  openchamberBootstrap = ''
-    start='${state}/start'
-    tab="$(printf '\t')"
-    waited=0
-    while :; do
-      ready=0
-      if [ -r "$start" ] && [ -x "$start" ]; then
-        ready=1
-        first_line=""
-        IFS= read -r first_line < "$start" 2>/dev/null || true
-        case "$first_line" in
-          "#!"*)
-            rest="''${first_line#\#!}"
-            while :; do
-              case "$rest" in
-                " "*|"$tab"*) rest="''${rest#?}" ;;
-                *) break ;;
-              esac
-            done
-            interp="''${rest%%[ $tab]*}"
-            if [ -z "$interp" ] || [ ! -x "$interp" ]; then
-              ready=0
-            fi
-            ;;
-        esac
-      fi
-      if [ "$ready" = 1 ]; then
-        if [ "$waited" -gt 0 ]; then
-          echo "openchamber-bootstrap: $start and its interpreter became executable after $waited polls" >&2
-        fi
-        exec "$start"
-      fi
-      if [ "$waited" -eq 0 ]; then
-        echo "openchamber-bootstrap: waiting for $start and its interpreter to become executable" >&2
-      fi
-      if [ "$waited" -ge 120 ]; then
-        target="$(/usr/bin/readlink "$start" 2>/dev/null || echo missing)"
-        echo "openchamber-bootstrap: $start (target: $target) or its interpreter is not executable after $waited polls; exiting 1 so launchd retries" >&2
-        exit 1
-      fi
-      /bin/sleep 0.5
-      waited=$((waited + 1))
-    done
-  '';
+  # Shared stock /bin/sh bootstrap (launchd-wait-exec.sh; configuration.nix
+  # uses the same file for skhd, JankyBorders and the APIM proxy). It contains
+  # no /nix/store path, so with `${state}/start` as $0 the plist stays the same
+  # across switches.
+  waitExec = builtins.readFile ./launchd-wait-exec.sh;
 
   # Stock /bin/sh login launcher for the OpenChamber desktop client.
-  # Polls up to 90 s (180 x 0.5 s) per attempt for the app bundle and for the
-  # local OpenChamber server to answer HTTP (including 401 when UI password auth
-  # is enabled), exiting 1 on timeout so launchd (`KeepAlive.SuccessfulExit =
-  # false`, `ThrottleInterval = 5`) keeps retrying across slow cold boots when
-  # `/nix/store` or the Nix daemon takes minutes after GUI login. Once ready, it
+  # Each attempt makes up to 180 checks 0.5 s apart, shared between waiting
+  # for the app bundle and for the local OpenChamber server to answer HTTP
+  # (including 401 when UI password auth is enabled); each HTTP probe is
+  # capped by curl at 2 s, so one attempt lasts at most about 7.5 minutes
+  # (180 x (0.5 s + 2 s)). It exits 1 on timeout so launchd
+  # (`KeepAlive.SuccessfulExit = false`, `ThrottleInterval = 5`) keeps retrying
+  # across slow cold boots when `/nix/store` or the Nix daemon takes minutes
+  # after GUI login. Once ready, it
   # opens the app once with attach-only variables passed both in the process
   # environment and via `/usr/bin/open --env` and exits 0, ending the job so
   # quitting the app manually stays quit until the next login (or a switch that
@@ -291,7 +247,8 @@ in
     ProgramArguments = [
       "/bin/sh"
       "-c"
-      openchamberBootstrap
+      waitExec
+      "${state}/start"
     ];
     EnvironmentVariables.HOME = home;
     RunAtLoad = true;
@@ -464,6 +421,11 @@ in
         # /usr/sbin/lsof AND http://127.0.0.1:3000/ to answer HTTP (401 counts).
         # Never kill unrelated processes here: fail naming the port owner and
         # leave transition to the deploy operator.
+        # Bounds: up to 151 attempts 0.2 s apart. Each attempt runs launchctl
+        # print and lsof (local queries with no timeout of their own) and, only
+        # when the job PID owns the port, one curl capped at 2 s, so the wait is
+        # at least 30 s and at most about 151 x 2.2 s plus the local queries.
+        # This is an attempt bound, not a wall-clock deadline.
         wait_for_job_ready() {
           local exclude_pid="''${1:-}"
           if [[ -v DRY_RUN ]]; then

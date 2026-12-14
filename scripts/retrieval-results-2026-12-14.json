@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-14",
+  "model": "local-embed/snowflake-arctic-embed-m-v2.0",
+  "dimensions": 256,
+  "toolRetrieval": {
+    "command": "ARCTIC_RUNTIME_DIR=<locked Darwin onnxruntime directory> node scripts/retrieval-bench.mjs",
+    "receiptSession": "ses_e5d8b512d2dffemDo4K8VqGVSR",
+    "querySourceSessions": ["ses_dcafaa599ffe5YKSvibjQMOhtj", "ses_e5d8b512d2dffemDo4K8VqGVSR"],
+    "queries": 10,
+    "codeModeTools": 65,
+    "mcpxTools": 516,
+    "embeddedChunks": 765,
+    "top3Hits": {"liveCodeModeBM25": 8, "arcticDense": 7, "rankFusion": 8},
+    "queryStrings": ["openchamber session send", "datadog metrics query", "session.create", "openchamber session", "session create ownWork", "models list", "switch model session", "openchamber", "wait", "openchamber session.create ownWork model directory prompt"],
+    "limits": "Small, OpenChamber-heavy literal-query sample. Dense corpus adds unprojected MCP tools and local documents; Datadog gain partly reflects discovery scope. Bare wait and native model switching accept their documented native tools. No automatic dense tool ranker was built."
+  },
+  "documentRetrieval": {
+    "command": "ARCTIC_RUNTIME_DIR=<locked Darwin onnxruntime directory> node scripts/retrieval-bench.mjs",
+    "identicalCandidateFiles": 29,
+    "queries": 3,
+    "top3Hits": {"codedbLocal": 2, "arcticDense": 3},
+    "cases": [
+      {"query": "global model routing pools copilot default", "expected": "opencode-global.jsonc", "codedbHit": true, "arcticHit": true},
+      {"query": "Durable isolated worktrees", "expected": "instructions/worktrees.md", "codedbHit": true, "arcticHit": true},
+      {"query": "anything persistent like codedb should have a way to shutdown when inactive for a certain time and restart reuse when called again", "expected": "pkgs/codedb/auto-mcp.mjs", "codedbHit": false, "arcticHit": true}
+    ],
+    "limits": "Only tracked local docs, instructions, skills, selected JSON and frequently-read code. Both rankers used the same durable fixture; an earlier full-repository comparison contaminated by benchmark query strings was discarded. Supports opt-in document search only."
+  },
+  "descriptionKeywords": {
+    "command": "CODEMODE_RUNTIME_SOURCE=<OpenCode tool-runtime.ts> /run/current-system/sw/bin/bun scripts/tool-keyword-bench.mjs",
+    "queries": 10,
+    "top3HitsBefore": 8,
+    "top3HitsAfter": 9,
+    "changedCase": "models list",
+    "afterTop3": ["tools.opencode.session_switch_model", "tools.openchamber", "tools.github.toolset"],
+    "limits": "Other lane owns description change. This uses actual BM25 ranker source on captured path/description fields, omitting schema-name and namespace-description fields; not a live-server after receipt."
+  },
+  "privacy": {
+    "command": "CODEDB_TEST_BIN=/run/current-system/sw/bin/codedb CODEDB_TEST_PROJECT=\"$PWD\" node --test --test-name-pattern='privacy|context defaults' pkgs/codedb/auto-mcp.test.mjs",
+    "testsPassed": 2,
+    "testsFailed": 0,
+    "defaultEmbeddingHttpCalls": 0,
+    "explicitHybridContactsControlledStub": true,
+    "mutationRemovingLocalDefault": {"applied": true, "exit": 1, "testsPassed": 0, "testsFailed": 2}
+  },
+  "history": {
+    "command": "python3 -I scripts/codedb-history-audit.py",
+    "retainedLedgerFiles": 7,
+    "ledgerWindow": "2026-12-08 through 2026-12-14",
+    "codedbLedgerCalls": {"codedb_list_dir": 4, "codedb_status": 2, "codedb_context": 0},
+    "sessionPartWindowHours": 720,
+    "matchingToolRecords": 485,
+    "literalContextCallsFound": 1,
+    "literalContextScope": "This search lane, opencode repository, --local, 2026-12-14T13:15:19Z",
+    "limits": "No evidence of work-repo hybrid in this scope. Dynamic invocations and external CLI history are not ruled out; ledger omits project/mode arguments. Transport log ok=true conflicts with ledger outcome=error for list_dir, so those were not called successful retrievals."
+  },
+  "activation": "No switch or OpenCode/OpenChamber restart performed. Latest fork dependency build timed out; laptop full build canceled on low-disk instruction. Exact Darwin packaging fix built against installed locked source and passed copied-addon native loader probe. Final source changes still require an operator-approved final package/full build and activation."
+}

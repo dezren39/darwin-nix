@@ -253,3 +253,140 @@ Agents in OpenCode also see these plugins:
   tool.
 - **`openchamber*`:** four tools, added through OpenChamber's
   `opencode.managed.json`.
+
+## Search and repository retrieval (measured 2026-12-14)
+
+### Which search is which
+
+- **Code Mode `search(...)`:** field-weighted BM25, exact-path lookup,
+  camel-case splitting, plural stemming and prefix matches. No embedding model.
+  Source: OpenCode `packages/codemode/src/codemode/tool-runtime.ts`.
+- **`mcpx_discover`:** enumerates namespaces and renders signatures; it is not a
+  ranker. **`mcpx search`:** name/prefix/tag/description tiers, stemming and
+  typo-near-miss matching, not BM25. Optional `--semantic` mixes lexical scores
+  with vectors. The installed `auto` backend uses feature-hashed words/trigrams
+  and hand-written semantic clusters, not a trained language model. Its index
+  hardcodes **384 dimensions** (`pkgs/mcpx/internal/catalog/vector.go`); an Arctic
+  vector of another width falls back to the hashed backend with a log warning.
+  Do not label that fallback “Snowflake embeddings.”
+- **Skills:** the primary chat model chooses from the loaded skill descriptions;
+  there is no automatic BM25 or dense skill selector.
+- **Comms:** trigram fuzzy relevance plus cached cosine semantic search, with
+  reciprocal-rank fusion in hybrid mode. `tools.comms.msg({mode:"model"})` reported
+  Qwen3-Embedding-0.6B Q8_0 ready, not Arctic, in this run.
+- **CodeDB:** local BM25/trigram/symbol/graph retrieval. Its upstream default
+  hybrid mode can send bounded source snippets to its embedding provider
+  (the hosted model is version-dependent; no production hosted model was
+  measured here). Telemetry-off does **not** make that local. The wrapper below defaults to
+  `semantic=local`; hosted retrieval requires explicit `semantic=hybrid`.
+
+### Measurement and decision
+
+These are frozen run results, also saved in
+`scripts/retrieval-results-2026-12-14.json`, not a live status inventory. The
+retrieval fixture was measured before this report section was appended; a new
+run also indexes changed documentation and may produce different ranks.
+
+`ARCTIC_RUNTIME_DIR=<locked Darwin runtime> node scripts/retrieval-bench.mjs`
+compared ten literal queries captured from the Lead and search lane logs:
+Code Mode **8/10** top-three hits, Arctic dense **7/10**, rank fusion **8/10**.
+The experiment embedded all **65** current Code Mode tools, **516** mcpx tools,
+and tracked local instruction/skill/doc/JSON/code chunks. The expanded dense
+catalog includes unprojected mcpx tools, so finding Datadog also reflects a
+larger discovery surface, not just a better ranker. Bare `wait` and native model
+switching accept their documented native tools; an earlier overly narrow
+oracle was corrected before the final comparison. No automatic dense tool or
+skill ranker is justified by this small test; mcpx's dimensional fallback was
+therefore not changed.
+
+For document/JSON/frequently-read-code probes, both rankers searched the same
+**29-file** durable fixture: CodeDB local **2/3**, Arctic **3/3** top-three hits.
+A preliminary comparison against the entire repository was discarded because
+this benchmark's own query strings contaminated its candidates. This modest
+result supports the opt-in local document command, not indexing all of `~/git`:
+
+```sh
+node scripts/retrieval-bench.mjs query "your question about this repo's docs"
+```
+
+It caches vectors by model/dimension/content hash, retains all text in bounded
+chunks, and exits each inference subprocess; no embedding server persists.
+The first unbounded long-description batch reset the standalone server; bounded
+chunks succeeded. Generated vectors are ignored, never committed, and were
+removed during the operator's low-disk incident. Re-running regenerates them.
+`CODEMODE_RUNTIME_SOURCE=<tool-runtime.ts> /run/current-system/sw/bin/bun
+scripts/tool-keyword-bench.mjs` measures the other lane's description-only action
+keywords: **8/10 → 9/10** in an isolated path/description BM25 comparison. That is
+not a live-server after receipt; schema-name fields are omitted.
+
+The context-diet lane also found invalid UTF-8 in the text catalog. A Python
+strict-decode capture of `mcpx catalog --budget1000000` independently reproduced
+exit zero but a decode error at byte **30,508** (151,443 output bytes). Source
+`pkgs/mcpx/internal/codegen/catalog.go` cuts descriptions by bytes. This is a
+reachable discovery-boundary defect, not an empty catalog; the context-diet lane
+owns its fix. It does not invalidate the JSON search corpus used above.
+
+### CodeDB lifecycle and privacy
+
+Previously, `mcpx --json call codedb.codedb_status
+'{"project":"/Users/drewry.pope/git/opencode"}'` returned `SnapshotLoadFailed`.
+The project had never been indexed. `codedb <repo> reindex` made the same call
+work; its output measured **4.7 s / 13,584 files**. The gateway's shared default
+cwd is HOME, which cannot identify each caller's repository.
+
+`codedb-mcp-auto` now resolves an explicit `project` (or a Git cwd), builds a
+missing repository index on its first code request, and shares bounded
+per-repository workers. Catalog discovery uses CodeDB's lazy mode and does not
+index HOME. Workers stop after **300,000 ms** of inactivity; the setting is
+`CODEDB_IDLE_MS` in `mcpx.config.nix`, and disk snapshots are reused. At most two
+workers are resident; active requests are never evicted. A caller from the
+shared HOME gateway still supplies `project` rather than silently searching the
+wrong tree. No whole-`~/git` CodeDB index was built or claimed to be faster.
+
+`node --test pkgs/codedb/auto-mcp.test.mjs` verifies the lifecycle and default
+local-only arguments. The actual HTTP privacy oracle is opt-in against a durable
+repository, with a controlled custom embedding endpoint:
+
+```sh
+CODEDB_TEST_BIN=/run/current-system/sw/bin/codedb CODEDB_TEST_PROJECT="$PWD" \
+  node --test --test-name-pattern='privacy|context defaults' pkgs/codedb/auto-mcp.test.mjs
+```
+
+Default retrieval sent zero embedding requests; explicit hybrid reached the
+stub (positive control). Removing the local-default line made both tests fail.
+The pinned CodeDB refuses the temporary Nix build root, so native integration is
+not silently treated as a passing sandbox test. The older installed binary's
+scratch integration passed, and the durable-repo context test found this
+wrapper on cold and warm calls (**143 ms / 1 ms**, the lane's recorded Node pool
+command). Source tests and package builds are distinguished in the handoff.
+
+`python3 -I scripts/codedb-history-audit.py` reads only retained call metadata
+and literal CodeDB invocations, not source or credentials. The retained ledger
+files for December 8–14 contain four directory-list calls on December 11 and two
+status calls on December 14, no context calls. A 720-hour `session_part` scan
+found only the search lane's literal local-only context call. This is no evidence
+of work-repository hybrid use in that scope, **not proof that externally run or
+dynamically constructed CLI calls never used it**. mcpx transport `ok=true`
+contradicts ledger `outcome=error` for the directory calls; they are not reported
+as successful retrievals.
+
+### Arctic packaging and activation
+
+`/v1/embeddings` is a separate native Snowflake API, not the comms or tool-search
+model. The running build first lacked its HF snapshot, then failed loading
+`@rpath/libonnxruntime.1.dylib`. The locked Node dependency already contains the
+library; OpenCode's Nix derivation copied the Linux `.so` only. The fork fix
+ships the Darwin dylib and adds its loader directory. Its regression probe
+copies the native addon without a sibling library, reproducing Bun extraction;
+the installed wrapper failed while the fixed built wrapper loaded it.
+
+`arctic-snapshot` packages official, revision-pinned Snowflake assets with
+content hashes; the outer wrapper defaults `LOCAL_EMBED_SNAPSHOT` to that store
+path instead of relying on a user's mutable cache. No model code is executed.
+The snapshot and CodeDB packages built before the disk incident. The exact
+Darwin packaging fix also built against the installed locked source and
+passed its native-addon probe. The latest fork's new dependency build timed out;
+the full laptop build was canceled on the Lead's low-disk instruction. No
+switch, OpenCode/OpenChamber restart, or Nix GC was performed. Merge/re-pin the
+fork fix before activating the model default. Config/package activation and
+any running-server replacement remain the operator's decision.

@@ -5,18 +5,24 @@
 #      skhd, JankyBorders and the APIM proxy, run as /bin/sh -c <file> PROGRAM
 #      ARG...): ready, missing/late link, late store target, late shebang
 #      interpreter, bounded failure, original argv preserved, compiled binary;
-#      plus the configuration.nix wiring of the prefix onto the three jobs.
+#      plus the configuration.nix wiring of the prefix onto the three jobs,
+#      and the OpenChamber-only barrier guard in front of it.
 #   2. openchamber-serve (start script): UI password guard (present, late,
-#      never), OPENCODE_MCPX_DAEMON=0, and no blocking mcpx health pre-wait.
+#      never), OPENCODE_MCPX_DAEMON=0, no blocking mcpx health pre-wait, and
+#      the one-shot rotate-next-start claim.
 #   3. home.activation.openchamberDeploy: password guard, healthy unchanged
-#      no-op, rotation/handover, and bounded checked bootout/bootstrap recovery
-#      for down, parked, and unloaded jobs (plus failure modes).
+#      no-op, rotation/handover, bounded checked bootout/bootstrap recovery
+#      for down, parked, and unloaded jobs (plus failure modes), and deferred
+#      activation (defer-next-activation -> deferred-activation barrier,
+#      pending key, refusals, DRY_RUN).
 #   4. desktopLaunchBootstrap (retry-until-success /bin/sh desktop auto-open):
 #      KeepAlive={SuccessfulExit=false} + ThrottleInterval=5, ready (401),
 #      delayed server/app, timeout exit-1 retry then late-ready exit-0 success
 #      (no repeat after manual quit), missing app, open failure, and explicit
 #      attach-only --env flags.
 set -u
+# The rotation tests control these explicitly.
+unset OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS OPENCHAMBER_INJECTED_ENV
 
 cd "$(dirname "$0")" || exit 1
 failures=0
@@ -55,6 +61,20 @@ def dedent_block(text):
         line[indent:] if line.startswith(" " * indent) else line for line in lines
     ) + "\n"
 
+def let_block(name):
+    m = re.search(rf"\n  {name} = ''\n(.*?)\n  '';", src, re.S)
+    return dedent_block(m.group(1).replace("''${", "${")) if m else None
+
+# Deploy-control marker validation shared by the activation and the start
+# script (interpolated as ${controlFns}); missing before the deferred mode.
+control = let_block("controlFns")
+open(os.path.join(work, "control.ok"), "w").write("1" if control else "0")
+
+def with_control(text):
+    if control is None:
+        return text
+    return re.sub(r"(?m)^[ \t]*\$\{controlFns\}[ \t]*$", lambda _: control, text)
+
 # 1a. openchamberDeploy
 m = re.search(
     r"home\.activation\.openchamberDeploy = .*?''\n(.*?)\n      '';",
@@ -63,7 +83,7 @@ m = re.search(
 )
 if not m:
     sys.exit("could not extract openchamberDeploy activation script")
-deploy = m.group(1).replace("''${", "${")
+deploy = with_control(dedent_block(m.group(1).replace("''${", "${")))
 for old, new in {
     "state='${state}'": 'state="$ROOT/state"',
     'job="gui/$(/usr/bin/id -u)/${label}"': 'job="gui/$(id -u)/org.nixos.openchamber"',
@@ -76,13 +96,15 @@ for old, new in {
     "${serverUrl}": "http://127.0.0.1:3000",
 }.items():
     deploy = deploy.replace(old, new)
-for tool in ("id", "shasum", "awk", "readlink", "grep", "curl"):
+for tool in ("id", "shasum", "awk", "readlink", "grep", "curl", "wc"):
     deploy = deploy.replace(f"/usr/bin/{tool}", tool)
 for tool in ("lsof",):
     deploy = deploy.replace(f"/usr/sbin/{tool}", tool)
-for tool in ("sleep", "launchctl", "mkdir", "ln", "cat", "sh"):
+for tool in ("sleep", "launchctl", "mkdir", "ln", "cat", "sh", "ls", "mv", "chmod", "rm"):
     deploy = deploy.replace(f"/bin/{tool}", tool)
-open(os.path.join(work, "deploy.sh"), "w").write(dedent_block(deploy))
+if control and "${controlFns}" in deploy:
+    sys.exit("${controlFns} left unsubstituted in the deploy script")
+open(os.path.join(work, "deploy.sh"), "w").write(deploy)
 
 # 1b. openchamber-serve (start)
 m = re.search(
@@ -92,7 +114,7 @@ m = re.search(
 )
 if not m:
     sys.exit("could not extract the openchamber-serve start script")
-start = m.group(1).replace("''${", "${")
+start = with_control(dedent_block(m.group(1).replace("''${", "${")))
 for old, new in {
     "exec ${openchamber}/bin/openchamber": 'exec "$ROOT/openchamber-stub"',
     "${openchamber}": "openchamber-pkg",
@@ -102,11 +124,15 @@ for old, new in {
     "/run/current-system/sw/bin/service-event": "$ROOT/service-event",
     "/run/current-system/sw/bin/mcpx": "$ROOT/mcpx-stub",
     "/bin/sleep": "sleep",
+    "/bin/mv": "mv",
+    "/bin/ls": "ls",
+    "/usr/bin/wc": "wc",
+    "/usr/bin/id": "id",
 }.items():
     start = start.replace(old, new)
-if "${" in start.replace("${OPENCHAMBER", ""):
+if re.search(r"\$\{(state|openchamber|config|toString|ocPkgs|controlFns|label|serverUrl)\b", start):
     sys.exit("unsubstituted Nix interpolation left in the start script")
-open(os.path.join(work, "start.sh"), "w").write(dedent_block(start))
+open(os.path.join(work, "start.sh"), "w").write(start)
 
 # 1c. Shared launchd-wait-exec.sh bootstrap, run exactly as launchd does:
 # /bin/sh -c "<file>" PROGRAM ARG... (stock-tool paths mapped onto PATH stubs).
@@ -128,6 +154,25 @@ read_at = code.find("read -r")
 open(os.path.join(work, "boot-head.ok"), "w").write(
     "1" if 0 <= head_at < read_at else "0"
 )
+# Other launchd jobs share this file: it must not know OpenChamber's markers.
+open(os.path.join(work, "boot-no-markers.ok"), "w").write(
+    "0" if ("deploy-control" in boot or "deferred-activation" in boot) else "1"
+)
+
+# 1c'. OpenChamber-only barrier guard, prepended to the shared helper in the
+# openchamber agent's argv. Stock sh builtins only, no store path.
+guard = let_block("openchamberGuard")
+guard_ok = False
+if guard:
+    guard_code = "\n".join(l for l in guard.splitlines() if not l.lstrip().startswith("#"))
+    guard_ok = (
+        "/nix/store" not in guard_code
+        and not re.search(r"(?<![\w$])/(usr/)?s?bin/", guard_code)
+        and "defer-next-activation" in guard_code
+        and "deferred-activation" in guard_code
+    )
+    open(os.path.join(work, "guard.sh"), "w").write(guard.replace("${state}", "$ROOT/state") + boot)
+open(os.path.join(work, "guard.ok"), "w").write("1" if guard_ok else "0")
 
 # 1d. desktopLaunchBootstrap (one-shot /bin/sh desktop auto-open)
 m = re.search(
@@ -149,8 +194,9 @@ if m:
         desk = desk.replace(old, new)
     open(os.path.join(work, "desktop-launch.sh"), "w").write(dedent_block(desk))
 
-# 1e. Plist structural checks. openchamber: stock /bin/sh runs the shared
-# helper with the stable start link as $0 (no store path in the plist).
+# 1e. Plist structural checks. openchamber: stock /bin/sh runs the
+# OpenChamber-only barrier guard followed by the shared helper, with the
+# stable start link as $0 (no store path in the plist).
 m_oc = re.search(
     r"launchd\.user\.agents\.openchamber\.serviceConfig = \{(.*?)\n  \};",
     src,
@@ -160,7 +206,7 @@ oc_ok = bool(
     m_oc
     and re.search(r'waitExec = builtins\.readFile \./launchd-wait-exec\.sh;', src)
     and re.search(
-        r'ProgramArguments = \[\s*"/bin/sh"\s*"-c"\s*waitExec\s*"\$\{state\}/start"\s*\];',
+        r'ProgramArguments = \[\s*"/bin/sh"\s*"-c"\s*\(openchamberGuard \+ waitExec\)\s*"\$\{state\}/start"\s*\];',
         m_oc.group(1),
     )
     and "KeepAlive = true;" in m_oc.group(1)
@@ -225,7 +271,13 @@ PYEOF
 [ "$(cat "$work/boot-head.ok" 2>/dev/null)" = 1 ]
 check "bootstrap: checks the first two bytes before line-reading the program" $?
 [ "$(cat "$work/oc-plist.ok" 2>/dev/null)" = 1 ]
-check "openchamber agent: /bin/sh -c <shared bootstrap> with the start link as \$0, KeepAlive=true" $?
+check "openchamber agent: /bin/sh -c <OpenChamber guard + shared bootstrap> with the start link as \$0, KeepAlive=true" $?
+[ "$(cat "$work/guard.ok" 2>/dev/null)" = 1 ]
+check "openchamber guard: checks both defer marker names with sh builtins only (no store path or tool)" $?
+[ "$(cat "$work/boot-no-markers.ok" 2>/dev/null)" = 1 ]
+check "shared bootstrap (proxy/skhd/JankyBorders) does not consult OpenChamber's markers" $?
+[ "$(cat "$work/control.ok" 2>/dev/null)" = 1 ]
+check "deploy-control marker validation (controlFns) extracted from the Nix module" $?
 [ "$(cat "$work/cfg-prefix.ok" 2>/dev/null)" = 1 ]
 check "configuration.nix: launchdWaitExec is /bin/sh -c <launchd-wait-exec.sh>" $?
 [ "$(cat "$work/cfg-proxy.ok" 2>/dev/null)" = 1 ]
@@ -366,6 +418,51 @@ ln -sfn "$true_bin" "$b_bin/true"
   && [ "$rc" -eq 0 ] && [ ! -e "$b_bin/sleeps" ]
 check "bootstrap: compiled binary without a shebang is exec'd without waiting" $?
 
+# 2j. OpenChamber-only barrier guard + shared bootstrap (the openchamber
+# agent's exact argv). Either defer marker in any form blocks the start.
+new_nonce() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
+run_guard() { # $1 root; echoes exit status
+  if [ ! -s "$work/guard.sh" ]; then
+    echo 99
+    return
+  fi
+  ROOT="$1" PATH="$work/bootbin:$PATH" /bin/sh -c "$(cat "$work/guard.sh")" "$1/state/start" > "$1/out" 2>&1
+  echo $?
+}
+guard_case() { # $1 root; prepares a ready start script and an owned 0700 control dir
+  mkdir -p "$1/state/deploy-control"
+  chmod 700 "$1/state/deploy-control"
+  printf '#!/bin/sh\necho ran-target > "$ROOT/ran.log"\n' > "$1/store-start"
+  chmod +x "$1/store-start"
+  ln -sfn "$1/store-start" "$1/state/start"
+}
+g_none="$work/guard-none"
+guard_case "$g_none"
+rc=$(run_guard "$g_none")
+[ "$rc" -eq 0 ] && [ "$(cat "$g_none/ran.log" 2>/dev/null)" = ran-target ]
+check "guard: no defer markers -> OpenChamber starts normally" $?
+for form in request barrier-empty barrier-dir barrier-dangling request-garbage; do
+  g="$work/guard-$form"
+  guard_case "$g"
+  ctl="$g/state/deploy-control"
+  case $form in
+    request) new_nonce > "$ctl/defer-next-activation" ;;
+    request-garbage) printf 'not a nonce' > "$ctl/defer-next-activation" ;;
+    barrier-empty) : > "$ctl/deferred-activation" ;;
+    barrier-dir) mkdir "$ctl/deferred-activation" ;;
+    barrier-dangling) ln -s "$g/nowhere" "$ctl/deferred-activation" ;;
+  esac
+  rc=$(run_guard "$g")
+  [ "$rc" -eq 1 ] && [ ! -e "$g/ran.log" ] && grep -Fq "$ctl/" "$g/out" && [ ! -e "$g/sleeps" ]
+  check "guard: $form blocks the OpenChamber start before wait/exec" $?
+done
+g_other="$work/guard-other-job"
+guard_case "$g_other"
+new_nonce > "$g_other/state/deploy-control/defer-next-activation"
+rc=$(run_boot "$g_other")
+[ "$rc" -eq 0 ] && [ "$(cat "$g_other/ran.log" 2>/dev/null)" = ran-target ]
+check "guard: shared bootstrap alone (proxy/skhd/JankyBorders) ignores OpenChamber's markers" $?
+
 # ---------------------------------------------------------------------------
 # 3. home.activation.openchamberDeploy behavioral tests
 # ---------------------------------------------------------------------------
@@ -410,6 +507,8 @@ prepare_case() { # $1 fixture root; $2 password text or missing; $3 previous mar
 #   PORT_OWNER_MODE: job (NEW_PID owns port once running) | none | foreign (FOREIGN_PID) | old (INITIAL_PID)
 #   FOREIGN_PID: unrelated pid owning port 3000 when PORT_OWNER_MODE=foreign (default 22457)
 #   DEPLOY_HTTP_CODE: HTTP status returned by curl once port has an owner (default 401; 000 simulates unresponsive)
+#   DISABLE_RC: exit code for launchctl disable/enable (default 0)
+#   DEPLOY_DRY_RUN: 1 sets DRY_RUN and makes run() print instead of execute
 run_deploy_state() { # $1 root; $2 out file; $3 initial state
   local root=$1 out=$2 init_state=$3
   printf '%s\n' "$init_state" > "$root/job-state"
@@ -430,6 +529,8 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
     PORT_OWNER_MODE="${PORT_OWNER_MODE:-job}" \
     FOREIGN_PID="${FOREIGN_PID:-22457}" \
     DEPLOY_HTTP_CODE="${DEPLOY_HTTP_CODE:-401}" \
+    DISABLE_RC="${DISABLE_RC:-0}" \
+    DEPLOY_DRY_RUN="${DEPLOY_DRY_RUN:-0}" \
     bash -c '
       set -u
       launchctl() {
@@ -495,10 +596,14 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
           kill)
             return 0
             ;;
+          disable|enable)
+            return "$DISABLE_RC"
+            ;;
         esac
         return 0
       }
       lsof() {
+        echo lsof >> "$ROOT/probes.log"
         local st cur_pid
         st=$(cat "$ROOT/job-state" 2>/dev/null || echo unloaded)
         cur_pid=$(cat "$ROOT/job-pid" 2>/dev/null || echo "")
@@ -524,6 +629,7 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
         esac
       }
       curl() {
+        echo curl >> "$ROOT/probes.log"
         if [ "$DEPLOY_HTTP_CODE" = 000 ]; then
           printf "000"
           return 7
@@ -535,7 +641,11 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
         printf "%s" "$DEPLOY_HTTP_CODE"
         return 0
       }
-      run() { "$@"; }
+      # Home Manager semantics: under DRY_RUN, run only prints.
+      run() {
+        if [ "$DEPLOY_DRY_RUN" = 1 ]; then echo "dry: $*"; else "$@"; fi
+      }
+      if [ "$DEPLOY_DRY_RUN" = 1 ]; then DRY_RUN=1; fi
       sleep() {
         local n
         n=$(( $(cat "$ROOT/sleeps" 2>/dev/null || echo 0) + 1 ))
@@ -759,6 +869,184 @@ rc=$(PORT_OWNER_MODE=job NEW_PID=4501 DEPLOY_HTTP_CODE=000 run_deploy_state "$re
 check "deploy: job owning port 3000 without HTTP response fails readiness gate" $?
 
 # ---------------------------------------------------------------------------
+# 3t. Deferred activation (SWITCH-CONTRACT.md): defer-next-activation in
+# $state/deploy-control turns this activation into "update links, stop and
+# disable the job, record the pending key, rename the request to the
+# continuing barrier" -- and nothing that starts, signals or health-checks
+# OpenChamber, or writes $state/deployed.
+# ---------------------------------------------------------------------------
+perms_of() { ls -ld -- "$1" | cut -c1-10; }
+make_ctl() { # $1 root; creates an owned 0700 control dir, prints its path
+  mkdir -p "$1/state/deploy-control"
+  chmod 700 "$1/state/deploy-control"
+  printf '%s\n' "$1/state/deploy-control"
+}
+make_marker() { # $1 path; $2 content (printf %s); mode 0600
+  (umask 077 && printf '%s' "$2" > "$1")
+  chmod 600 "$1"
+}
+no_secret_in() { # $1 file: neither the password nor its hash appear
+  ! grep -Fq -e hunter2 -e "$real_hash" "$1"
+}
+
+# D1. Valid request, job loaded and running the old build, key changed:
+# the normal path would kickstart -k; deferral stops it instead.
+d1="$work/defer-running"
+prepare_case "$d1" hunter2 "$d1/start-script:$old_hash"
+ctl=$(make_ctl "$d1"); n1=$(new_nonce)
+make_marker "$ctl/defer-next-activation" "$n1
+"
+rc=$(run_deploy_state "$d1" "$work/defer-running.out" running)
+[ "$rc" -eq 0 ]; check "defer: valid request activation succeeds" $?
+[ "$(readlink "$d1/state/start")" = "$d1/start-script" ] && [ "$(readlink "$d1/state/bin/opencode")" = "$d1/opencode-bin" ]
+check "defer: start and opencode links are updated as usual" $?
+grep -qx "disable gui/[0-9]*/org.nixos.openchamber" "$d1/calls.log" && grep -qx "bootout gui/[0-9]*/org.nixos.openchamber" "$d1/calls.log" \
+  && [ "$(cat "$d1/job-state")" = unloaded ]
+check "defer: job is disabled and booted out" $?
+! grep -Eq '^(kickstart|bootstrap|kill|enable)' "$d1/calls.log"
+check "defer: no kickstart, bootstrap, SIGHUP or enable" $?
+[ ! -e "$d1/probes.log" ]; check "defer: readiness gate (lsof/curl) is not run" $?
+[ "$(cat "$d1/state/deployed")" = "$d1/start-script:$old_hash" ]
+check "defer: state/deployed is not updated" $?
+[ "$(cat "$ctl/deployed-key-$n1" 2>/dev/null)" = "$d1/start-script:$real_hash" ] \
+  && [ "$(perms_of "$ctl/deployed-key-$n1")" = "-rw-------" ] && [ ! -L "$ctl/deployed-key-$n1" ]
+check "defer: pending deployed-key-<nonce> holds the real new key, mode 0600" $?
+[ ! -e "$ctl/defer-next-activation" ] && [ "$(cat "$ctl/deferred-activation" 2>/dev/null)" = "$n1" ] \
+  && [ "$(perms_of "$ctl/deferred-activation")" = "-rw-------" ]
+check "defer: request renamed to the deferred-activation barrier (same nonce)" $?
+[ "$(ls -A "$ctl" | sort | tr '\n' ' ')" = "deferred-activation deployed-key-$n1 " ]
+check "defer: control dir holds only the barrier and the pending key (no temp files)" $?
+grep -qx "openchamber-deploy deploy.deferred nonce=$n1" "$d1/events.log" \
+  && ! grep -Eq 'deploy\.(restart|recover|unchanged|opencode-handover|start-failed)' "$d1/events.log"
+check "defer: only deploy.deferred nonce=<nonce> is recorded" $?
+no_secret_in "$work/defer-running.out" && no_secret_in "$d1/events.log"
+check "defer: neither password nor key hash is printed or logged" $?
+
+# D2. Valid request, job not loaded: disable only, still deferred.
+d2="$work/defer-unloaded"
+prepare_case "$d2" hunter2 "$d2/start-script:$real_hash"
+ctl=$(make_ctl "$d2"); n2=$(new_nonce)
+make_marker "$ctl/defer-next-activation" "$n2
+"
+rc=$(run_deploy_state "$d2" "$work/defer-unloaded.out" unloaded)
+[ "$rc" -eq 0 ] && grep -qx "disable gui/[0-9]*/org.nixos.openchamber" "$d2/calls.log" \
+  && ! grep -q '^bootout' "$d2/calls.log" && ! grep -q '^bootstrap' "$d2/calls.log" \
+  && [ "$(cat "$ctl/deferred-activation" 2>/dev/null)" = "$n2" ] \
+  && grep -qx "openchamber-deploy deploy.deferred nonce=$n2" "$d2/events.log" && ! grep -q 'deploy.recover' "$d2/events.log"
+check "defer: unloaded job is disabled, not bootstrapped or recovered" $?
+
+# D3. Bootout cannot unload the job: fail, keep the request (barrier stays
+# continuous), no pending key.
+d3="$work/defer-stuck"
+prepare_case "$d3" hunter2 "$d3/start-script:$old_hash"
+ctl=$(make_ctl "$d3"); n3=$(new_nonce)
+make_marker "$ctl/defer-next-activation" "$n3
+"
+rc=$(STUCK_LOADED=1 run_deploy_state "$d3" "$work/defer-stuck.out" running)
+[ "$rc" -eq 1 ] && [ "$(cat "$ctl/defer-next-activation" 2>/dev/null)" = "$n3" ] \
+  && [ ! -e "$ctl/deferred-activation" ] && [ ! -e "$ctl/deployed-key-$n3" ] \
+  && [ "$(cat "$d3/state/deployed")" = "$d3/start-script:$old_hash" ] \
+  && grep -q 'deploy.defer-failed' "$d3/events.log" && ! grep -q 'deploy.deferred' "$d3/events.log"
+check "defer: bootout failure fails loudly and preserves the request" $?
+
+# D4. launchctl disable fails: same.
+d4="$work/defer-disable-fails"
+prepare_case "$d4" hunter2 "$d4/start-script:$old_hash"
+ctl=$(make_ctl "$d4"); n4=$(new_nonce)
+make_marker "$ctl/defer-next-activation" "$n4
+"
+rc=$(DISABLE_RC=1 run_deploy_state "$d4" "$work/defer-disable-fails.out" running)
+[ "$rc" -eq 1 ] && [ "$(cat "$ctl/defer-next-activation" 2>/dev/null)" = "$n4" ] \
+  && [ ! -e "$ctl/deferred-activation" ] && [ ! -e "$ctl/deployed-key-$n4" ] \
+  && ! grep -Eq '^(kickstart|bootstrap)' "$d4/calls.log"
+check "defer: disable failure fails loudly and preserves the request" $?
+
+# D5-D11. Invalid or stale markers: loud refusal before any link or launchd
+# change; markers left exactly as found.
+refusal_case() { # $1 name; $2 setup function; $3 initial state
+  local r="$work/refuse-$1"
+  prepare_case "$r" hunter2 "$r/start-script:$old_hash"
+  local c
+  c=$(make_ctl "$r")
+  "$2" "$c" "$r"
+  local before
+  before=$(cd "$c" && ls -A | sort | tr '\n' ' ')
+  rc=$(run_deploy_state "$r" "$work/refuse-$1.out" "$3")
+  [ "$rc" -eq 1 ] && [ ! -e "$r/state/start" ] && [ ! -s "$r/calls.log" ] && [ ! -e "$r/probes.log" ] \
+    && [ "$(cat "$r/state/deployed")" = "$r/start-script:$old_hash" ] \
+    && [ "$(cd "$c" && ls -A | sort | tr '\n' ' ')" = "$before" ] \
+    && grep -q 'deploy.defer-refused' "$r/events.log" && ! grep -Eq 'deploy\.(deferred|restart|recover|unchanged)' "$r/events.log" \
+    && grep -q 'refus' "$work/refuse-$1.out"
+}
+setup_bad_nonce() { make_marker "$1/defer-next-activation" "NOT-A-NONCE
+"; }
+setup_short_nonce() { make_marker "$1/defer-next-activation" "abc123
+"; }
+setup_extra_line() { make_marker "$1/defer-next-activation" "$(new_nonce)
+extra
+"; }
+setup_no_newline() { make_marker "$1/defer-next-activation" "$(new_nonce)"; }
+setup_mode_0644() { make_marker "$1/defer-next-activation" "$(new_nonce)
+"; chmod 644 "$1/defer-next-activation"; }
+setup_symlink() { make_marker "$2/elsewhere" "$(new_nonce)
+"; ln -s "$2/elsewhere" "$1/defer-next-activation"; }
+setup_dir_0755() { make_marker "$1/defer-next-activation" "$(new_nonce)
+"; chmod 755 "$1"; }
+setup_both() { local n; n=$(new_nonce); make_marker "$1/defer-next-activation" "$n
+"; make_marker "$1/deferred-activation" "$n
+"; }
+setup_stale_key() { make_marker "$1/defer-next-activation" "$(new_nonce)
+"; make_marker "$1/deployed-key-$(new_nonce)" "x
+"; }
+setup_stale_rotate() { make_marker "$1/defer-next-activation" "$(new_nonce)
+"; make_marker "$1/rotate-next-start" "$(new_nonce)
+"; }
+setup_barrier_only() { make_marker "$1/deferred-activation" "$(new_nonce)
+"; }
+for kind in bad_nonce short_nonce extra_line no_newline mode_0644 symlink dir_0755 both stale_key stale_rotate barrier_only; do
+  refusal_case "$kind" "setup_$kind" running
+  check "defer: refuses ($kind) before touching links, launchd or markers" $?
+done
+grep -q 'interrupted' "$work/refuse-barrier_only.out"
+check "defer: barrier without a request is reported as an interrupted controlled switch" $?
+
+# D12. An audit claim from an earlier campaign does not block a new request.
+d12="$work/defer-old-claim"
+prepare_case "$d12" hunter2 "$d12/start-script:$old_hash"
+ctl=$(make_ctl "$d12"); n12=$(new_nonce)
+make_marker "$ctl/rotate-consumed-$(new_nonce)" "$(new_nonce)
+"
+make_marker "$ctl/defer-next-activation" "$n12
+"
+rc=$(run_deploy_state "$d12" "$work/defer-old-claim.out" running)
+[ "$rc" -eq 0 ] && [ "$(cat "$ctl/deferred-activation" 2>/dev/null)" = "$n12" ]
+check "defer: an earlier rotate-consumed-<nonce> audit file is allowed" $?
+
+# D13. DRY_RUN with a valid request: report only -- no disable, bootout,
+# pending key or rename.
+d13="$work/defer-dry-run"
+prepare_case "$d13" hunter2 "$d13/start-script:$old_hash"
+ctl=$(make_ctl "$d13"); n13=$(new_nonce)
+make_marker "$ctl/defer-next-activation" "$n13
+"
+rc=$(DEPLOY_DRY_RUN=1 run_deploy_state "$d13" "$work/defer-dry-run.out" running)
+[ "$rc" -eq 0 ] && [ ! -s "$d13/calls.log" ] && [ "$(cat "$ctl/defer-next-activation")" = "$n13" ] \
+  && [ ! -e "$ctl/deferred-activation" ] && [ "$(ls -A "$ctl")" = defer-next-activation ] \
+  && [ "$(cat "$d13/job-state")" = running ] && grep -q "$n13" "$work/defer-dry-run.out" \
+  && no_secret_in "$work/defer-dry-run.out"
+check "defer: DRY_RUN consumes, writes and controls nothing" $?
+
+# D14. Normal activation is unchanged when the control dir exists but holds
+# no defer marker.
+d14="$work/defer-none"
+prepare_case "$d14" hunter2 "$d14/start-script:$real_hash"
+ctl=$(make_ctl "$d14")
+rc=$(run_deploy_state "$d14" "$work/defer-none.out" running)
+[ "$rc" -eq 0 ] && grep -q 'deploy.unchanged running=1' "$d14/events.log" && [ ! -s "$d14/calls.log" ] \
+  && [ -z "$(ls -A "$ctl")" ]
+check "defer: no marker -> normal activation, control dir untouched" $?
+
+# ---------------------------------------------------------------------------
 # 4. openchamber-serve (start script) behavioral tests
 # ---------------------------------------------------------------------------
 mkdir -p "$work/startbin"
@@ -783,6 +1071,8 @@ prepare_start() { # $1 fixture root; $2 password text or missing
 printf 'password=%s\n' "${OPENCHAMBER_UI_PASSWORD-<unset>}" > "$ROOT/exec.log"
 printf 'mcpx=%s\n' "${MCPX_CONFIG-<unset>}" >> "$ROOT/exec.log"
 printf 'opencode_mcpx_daemon=%s\n' "${OPENCODE_MCPX_DAEMON-<unset>}" >> "$ROOT/exec.log"
+printf 'rotate=%s\n' "${OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS-<unset>}" >> "$ROOT/exec.log"
+printf 'injected=%s\n' "${OPENCHAMBER_INJECTED_ENV-<unset>}" >> "$ROOT/exec.log"
 EOF
   # Poison stub: openchamber-serve must NOT invoke mcpx health as a startup
   # precondition (mcpx health uses http.requestTimeout=10m and hard
@@ -835,6 +1125,74 @@ grep -q 'agent.no-ui-password' "$never/events.log" 2>/dev/null
 check "start: missing password is recorded in the service event log" $?
 grep -Fq "$never/home/.config/openchamber/ui-password" "$never/out"
 check "start: failure names the unreadable password path" $?
+
+# 4b. One-shot credential rotation (SWITCH-CONTRACT.md step 8). The start
+# script claims rotate-next-start atomically just before exec and exports
+# OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true to that one process; the pinned
+# runtime consumes it at boot (runtime.ts:946-947). It must not be listed in
+# OPENCHAMBER_INJECTED_ENV, which the foreground CLI deletes first
+# (commands-serve.ts:233).
+grep -qx 'rotate=<unset>' "$present/exec.log" 2>/dev/null
+check "rotate: a normal start exports no rotation flag" $?
+
+inherited="$work/rotate-inherited"
+prepare_start "$inherited" hunter2
+rc=$(OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true run_start "$inherited" "")
+[ "$rc" -eq 0 ] && grep -qx 'rotate=<unset>' "$inherited/exec.log"
+check "rotate: an inherited flag without a claimed request is dropped" $?
+
+r1="$work/rotate-once"
+prepare_start "$r1" hunter2
+ctl=$(make_ctl "$r1"); rn=$(new_nonce)
+make_marker "$ctl/rotate-next-start" "$rn
+"
+rc=$(run_start "$r1" "")
+[ "$rc" -eq 0 ] && grep -qx 'rotate=true' "$r1/exec.log" \
+  && [ ! -e "$ctl/rotate-next-start" ] && [ "$(cat "$ctl/rotate-consumed-$rn" 2>/dev/null)" = "$rn" ]
+check "rotate: valid request is claimed as rotate-consumed-<nonce> and exported as true" $?
+grep -q "agent.rotate-claimed nonce=$rn" "$r1/events.log" && no_secret_in "$r1/out"
+check "rotate: claim is recorded with the nonce only" $?
+rc=$(run_start "$r1" "")
+[ "$rc" -eq 0 ] && grep -qx 'rotate=<unset>' "$r1/exec.log" && [ -e "$ctl/rotate-consumed-$rn" ]
+check "rotate: the next start (launchd retry) does not rotate again" $?
+
+r2="$work/rotate-injected"
+prepare_start "$r2" hunter2
+ctl=$(make_ctl "$r2"); make_marker "$ctl/rotate-next-start" "$(new_nonce)
+"
+rc=$(OPENCHAMBER_INJECTED_ENV=FOO,OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS,BAR,OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS run_start "$r2" "")
+[ "$rc" -eq 0 ] && grep -qx 'rotate=true' "$r2/exec.log" && grep -qx 'injected=FOO,BAR' "$r2/exec.log"
+check "rotate: only the rotation name is stripped from OPENCHAMBER_INJECTED_ENV" $?
+r3="$work/rotate-injected-only"
+prepare_start "$r3" hunter2
+rc=$(OPENCHAMBER_INJECTED_ENV=OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS run_start "$r3" "")
+[ "$rc" -eq 0 ] && grep -qx 'injected=<unset>' "$r3/exec.log"
+check "rotate: an injected list holding only the rotation name is removed" $?
+
+rotate_refusal() { # $1 name; $2 setup function
+  local r="$work/rotate-bad-$1" c
+  prepare_start "$r" hunter2
+  c=$(make_ctl "$r")
+  "$2" "$c" "$r"
+  local before
+  before=$(cd "$c" && ls -A | sort | tr '\n' ' ')
+  rc=$(run_start "$r" "")
+  [ "$rc" -eq 1 ] && [ ! -e "$r/exec.log" ] && [ "$(cd "$c" && ls -A | sort | tr '\n' ' ')" = "$before" ] \
+    && grep -q 'agent.rotate-refused' "$r/events.log" && grep -q 'refus' "$r/out"
+}
+rsetup_bad_nonce() { make_marker "$1/rotate-next-start" "XYZ
+"; }
+rsetup_symlink() { make_marker "$2/elsewhere" "$(new_nonce)
+"; ln -s "$2/elsewhere" "$1/rotate-next-start"; }
+rsetup_mode_0644() { make_marker "$1/rotate-next-start" "$(new_nonce)
+"; chmod 644 "$1/rotate-next-start"; }
+rsetup_claim_exists() { local n; n=$(new_nonce); make_marker "$1/rotate-next-start" "$n
+"; make_marker "$1/rotate-consumed-$n" "$n
+"; }
+for kind in bad_nonce symlink mode_0644 claim_exists; do
+  rotate_refusal "$kind" "rsetup_$kind"
+  check "rotate: refuses to start ($kind), request left in place" $?
+done
 
 # ---------------------------------------------------------------------------
 # 5. desktopLaunchBootstrap (one-shot /bin/sh login auto-open) behavioral tests

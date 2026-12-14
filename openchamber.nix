@@ -81,6 +81,65 @@ let
   # across switches.
   waitExec = builtins.readFile ./launchd-wait-exec.sh;
 
+  # OpenChamber only, prepended to waitExec in the agent's argv: while a
+  # controlled switch (docs/services.md, "Deferred activation") holds either
+  # defer marker -- in any form, even malformed -- the agent must not start,
+  # including when nix-darwin's launchd step reloads it with `load -w` before
+  # Home Manager runs. Shell builtins only, so it works before /nix is up.
+  # The other jobs that share waitExec do not consult these markers.
+  openchamberGuard = ''
+    oc_ctl="${state}/deploy-control"
+    for oc_marker in defer-next-activation deferred-activation; do
+      if [ -e "$oc_ctl/$oc_marker" ] || [ -L "$oc_ctl/$oc_marker" ]; then
+        echo "openchamber-bootstrap: $oc_ctl/$oc_marker exists (controlled switch in progress); not starting OpenChamber" >&2
+        exit 1
+      fi
+    done
+  '';
+
+  # Deploy-control marker checks shared by the activation and the start
+  # script. Markers are data, never sourced: a real 0700 directory and 0600
+  # regular files owned by the user running this ([ -O ]), each holding
+  # exactly a 32-character lowercase hex nonce and a newline (33 bytes).
+  # Modes come from the first ten characters of `ls -ld`. On failure oc_why
+  # says why; oc_ctl_nonce sets oc_nonce on success.
+  controlFns = ''
+    oc_ctl_perms() {
+      local line
+      line="$(/bin/ls -ld -- "$1" 2>/dev/null)" || return 1
+      printf '%s\n' "''${line:0:10}"
+    }
+    oc_ctl_dir_ok() {
+      if [ -L "$1" ] || [ ! -d "$1" ] || [ ! -O "$1" ]; then
+        oc_why="$1 is not a real directory owned by uid $(/usr/bin/id -u)"
+        return 1
+      fi
+      if [ "$(oc_ctl_perms "$1")" != drwx------ ]; then
+        oc_why="$1 is not mode 0700"
+        return 1
+      fi
+    }
+    oc_ctl_nonce() {
+      local size line=""
+      oc_nonce=""
+      if [ -L "$1" ] || [ ! -f "$1" ] || [ ! -O "$1" ]; then
+        oc_why="$1 is not a regular file owned by uid $(/usr/bin/id -u)"
+        return 1
+      fi
+      if [ "$(oc_ctl_perms "$1")" != -rw------- ]; then
+        oc_why="$1 is not mode 0600"
+        return 1
+      fi
+      size="$(/usr/bin/wc -c < "$1")"
+      IFS= read -r line < "$1" || true
+      if [ "$((size))" -ne 33 ] || [[ ! "$line" =~ ^[0-9a-f]{32}$ ]]; then
+        oc_why="$1 is not exactly a 32-character lowercase hex nonce and a newline"
+        return 1
+      fi
+      oc_nonce="$line"
+    }
+  '';
+
   # Stock /bin/sh login launcher for the OpenChamber desktop client.
   # Each attempt makes up to 180 checks 0.5 s apart, shared between waiting
   # for the app bundle and for the local OpenChamber server to answer HTTP
@@ -229,6 +288,61 @@ let
     # mcpx/git/openssh by store path restarted OpenChamber, and dropped every
     # client connection, whenever any of them changed (dezren39/darwin-nix#663).
     export PATH="${state}/bin:/run/current-system/sw/bin:${config.environment.systemPath}"
+    # One-shot managed-credential rotation (docs/services.md, "Deferred
+    # activation"). The pinned fork's runtime reads
+    # OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true once at boot and deletes it
+    # (packages/web/server/runtime.ts:946-947); `serve --foreground` first
+    # deletes every name listed in OPENCHAMBER_INJECTED_ENV
+    # (bin/lib/commands-serve.ts:233) and leaves the flag alone when
+    # --rotate-credentials is absent (injected-env.ts:27-38). So: never pass
+    # an inherited flag on, strip only that name from the injected record, and
+    # export it for this one process only after atomically claiming the
+    # controller's rotate-next-start request as rotate-consumed-<nonce>. A
+    # later start (a launchd retry) finds no request and does not rotate.
+    ${controlFns}
+    unset OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS
+    if [ -n "''${OPENCHAMBER_INJECTED_ENV-}" ]; then
+      injected=",$OPENCHAMBER_INJECTED_ENV,"
+      while [[ "$injected" == *,OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS,* ]]; do
+        injected="''${injected//,OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS,/,}"
+      done
+      injected="''${injected#,}"
+      injected="''${injected%,}"
+      if [ -n "$injected" ]; then
+        export OPENCHAMBER_INJECTED_ENV="$injected"
+      else
+        unset OPENCHAMBER_INJECTED_ENV
+      fi
+    fi
+    ctl="${state}/deploy-control"
+    rotate="$ctl/rotate-next-start"
+    rotate_refused() {
+      echo "openchamber-serve: refusing to start: $1; rotation request left in place" >&2
+      if [ -x /run/current-system/sw/bin/service-event ]; then
+        /run/current-system/sw/bin/service-event openchamber-agent agent.rotate-refused pid=$$ || true
+      fi
+      exit 1
+    }
+    if [ -e "$rotate" ] || [ -L "$rotate" ]; then
+      oc_ctl_dir_ok "$ctl" || rotate_refused "$oc_why"
+      oc_ctl_nonce "$rotate" || rotate_refused "$oc_why"
+      claimed="$ctl/rotate-consumed-$oc_nonce"
+      if [ -e "$claimed" ] || [ -L "$claimed" ]; then
+        rotate_refused "$claimed already exists"
+      fi
+      # mv -n never replaces an existing claim; the checks after it confirm
+      # the rename really happened before anything is exported.
+      if ! /bin/mv -n "$rotate" "$claimed" || [ -e "$rotate" ] || [ -L "$rotate" ] \
+        || [ -L "$claimed" ] || [ "$(< "$claimed")" != "$oc_nonce" ]; then
+        rotate_refused "could not claim $rotate as $claimed"
+      fi
+      export OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true
+      echo "openchamber-serve: claimed rotation request $oc_nonce; this start rotates the managed OpenCode credentials" >&2
+      if [ -x /run/current-system/sw/bin/service-event ]; then
+        /run/current-system/sw/bin/service-event openchamber-agent agent.rotate-claimed \
+          nonce="$oc_nonce" pid=$$ || true
+      fi
+    fi
     exec ${openchamber}/bin/openchamber serve --foreground \
       --port ${toString port} --host 127.0.0.1
   '';
@@ -247,7 +361,7 @@ in
     ProgramArguments = [
       "/bin/sh"
       "-c"
-      waitExec
+      (openchamberGuard + waitExec)
       "${state}/start"
     ];
     EnvironmentVariables.HOME = home;
@@ -395,6 +509,50 @@ in
             parked=1
           fi
         fi
+        # Recorded in the service event log (dezren39/darwin-nix#670): what this
+        # switch decided and why. Names which part of the key changed, never
+        # the password or its hash.
+        event() {
+          [[ -v DRY_RUN ]] || ${ocPkgs.service-events}/bin/service-event openchamber-deploy "$@" || true
+        }
+        # Deferred activation (docs/services.md; the controlled-switch
+        # contract). A valid defer-next-activation request in $ctl makes this
+        # activation update the links, disable and stop the job, record the
+        # pending key and rename the request to the deferred-activation
+        # barrier, and nothing else. Anything invalid, stale or unknown in
+        # $ctl, or a barrier with no request (an interrupted switch), is
+        # refused here, before any link or launchd change.
+        ${controlFns}
+        ctl="$state/deploy-control"
+        request="$ctl/defer-next-activation"
+        barrier="$ctl/deferred-activation"
+        defer=0
+        defer_nonce=""
+        defer_refuse() { # $1 cause; $2 detail
+          event deploy.defer-refused cause="$1"
+          echo "openchamberDeploy: refusing to activate OpenChamber: $2" >&2
+          exit 1
+        }
+        if [ -e "$request" ] || [ -L "$request" ]; then
+          oc_ctl_dir_ok "$ctl" || defer_refuse invalid-control-dir "$oc_why"
+          oc_ctl_nonce "$request" || defer_refuse invalid-request "$oc_why"
+          defer_nonce="$oc_nonce"
+          stale=""
+          for entry in "$ctl"/* "$ctl"/.[!.]* "$ctl"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            name="''${entry##*/}"
+            if [ "$name" = defer-next-activation ] || [[ "$name" =~ ^rotate-consumed-[0-9a-f]{32}$ ]]; then
+              continue
+            fi
+            stale="$stale $name"
+          done
+          if [ -n "$stale" ]; then
+            defer_refuse stale-markers "$ctl holds stale or unknown entries:$stale"
+          fi
+          defer=1
+        elif [ -e "$barrier" ] || [ -L "$barrier" ]; then
+          defer_refuse interrupted "$barrier exists without a defer-next-activation request: an interrupted controlled switch, not a normal activation"
+        fi
         run /bin/mkdir -p "$state/bin"
         run /bin/ln -sfn "$target" "$state/bin/opencode"
         run /bin/ln -sfn "$script" "$state/start"
@@ -404,12 +562,6 @@ in
           echo "openchamberDeploy: $state/start -> $(/usr/bin/readlink "$state/start") is not an executable; launchd cannot start OpenChamber" >&2
           exit 1
         fi
-        # Recorded in the service event log (dezren39/darwin-nix#670): what this
-        # switch decided and why. Names which part of the key changed, never
-        # the password or its hash.
-        event() {
-          [[ -v DRY_RUN ]] || ${ocPkgs.service-events}/bin/service-event openchamber-deploy "$@" || true
-        }
         # Bounded readiness gate run after every start, restart, or recovery
         # before recording success or updating $state/deployed. Because
         # org.nixos.openchamber execs `/bin/sh -> start -> openchamber serve
@@ -506,7 +658,51 @@ in
         else
           why=ui-password-changed
         fi
-        if [ "$deployed" != "$key" ]; then
+        if [ "$defer" = 1 ]; then
+          # Deferred: the controller starts the new job itself after its own
+          # checks, then promotes the pending key to $state/deployed. No
+          # start, restart, SIGHUP, readiness gate or success marker here.
+          if [[ -v DRY_RUN ]]; then
+            echo "openchamberDeploy: dry run: would defer OpenChamber for campaign $defer_nonce (disable and stop $job, write the pending key, rename $request to $barrier)"
+          else
+            defer_fail() { # $1 cause; $2 detail
+              event deploy.defer-failed cause="$1" nonce="$defer_nonce"
+              echo "openchamberDeploy: deferred activation failed: $2; $request left in place" >&2
+              exit 1
+            }
+            /bin/launchctl disable "$job" || defer_fail disable "launchctl disable $job failed"
+            if /bin/launchctl print "$job" >/dev/null 2>&1; then
+              bootout_rc=0
+              /bin/launchctl bootout "$job" 2>/dev/null || bootout_rc=$?
+              waited=0
+              while /bin/launchctl print "$job" >/dev/null 2>&1; do
+                if [ "$waited" -ge 50 ]; then
+                  defer_fail bootout "$job is still loaded after bootout (exit $bootout_rc, $waited polls)"
+                fi
+                /bin/sleep 0.1
+                waited=$((waited + 1))
+              done
+            fi
+            # The module's own key, never printed: written 0600 beside the
+            # request and renamed into place.
+            pending="$ctl/deployed-key-$defer_nonce"
+            pending_tmp="$ctl/.deployed-key-$defer_nonce.tmp"
+            if ! (umask 077 && printf '%s\n' "$key" > "$pending_tmp") \
+              || ! /bin/mv -n "$pending_tmp" "$pending" || [ -e "$pending_tmp" ] \
+              || [ -L "$pending" ] || [ "$(< "$pending")" != "$key" ]; then
+              /bin/rm -f "$pending_tmp"
+              defer_fail pending-key "could not write $pending"
+            fi
+            # Atomic rename in one directory: the request or the barrier
+            # exists at every instant, so the bootstrap guard never lapses.
+            if ! /bin/mv -n "$request" "$barrier" || [ -e "$request" ] || [ -L "$request" ] \
+              || ! oc_ctl_nonce "$barrier" || [ "$oc_nonce" != "$defer_nonce" ]; then
+              defer_fail barrier "could not rename $request to $barrier"
+            fi
+            event deploy.deferred nonce="$defer_nonce"
+            echo "openchamberDeploy: OpenChamber deferred for campaign $defer_nonce: links updated, job disabled and stopped, pending key written, nothing started" >&2
+          fi
+        elif [ "$deployed" != "$key" ]; then
           # New OpenChamber (or start script, or UI password): restart.
           # SIGTERM leaves the managed OpenCode running and the new process
           # adopts it.

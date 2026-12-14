@@ -37,7 +37,7 @@ the Mac's deploy path, which is unchanged.
 
 | Service | launchd label | Program | Listens | Logs |
 |---|---|---|---|---|
-| OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | Stock `/bin/sh -c` running the shared `launchd-wait-exec.sh` with `~/.local/state/openchamber/start` as `$0`: waits for it, its store target and its `#!` interpreter, then `exec`s it | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
+| OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | Stock `/bin/sh -c` running an OpenChamber-only barrier guard (see [Deferred activation](#deferred-activation)) and then the shared `launchd-wait-exec.sh` with `~/.local/state/openchamber/start` as `$0`: waits for it, its store target and its `#!` interpreter, then `exec`s it | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
 | OpenChamber desktop auto-open | `org.nixos.openchamber-desktop` (`openchamber.nix`, `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) | Stock `/bin/sh -c` launcher that waits for `/Applications/Nix Apps/OpenChamber.app` and `http://127.0.0.1:3000/`, retrying on failure until `/usr/bin/open --env` succeeds and exits `0` | nothing | `~/Library/Logs/openchamber-desktop-launch.log` |
 | OpenCode (the one OpenChamber manages) | none: a child of OpenChamber, left running across OpenChamber restarts (`AbandonProcessGroup = true`) | `~/.local/state/openchamber/bin/opencode`, a link to the wrapped fork build | a random `127.0.0.1` port | `~/.local/share/opencode/log/` |
 | mcpx | `org.nixos.mcpx` (canonical darwin module, program overridden in `mcpx-agent.nix`) | `/usr/local/libexec/mcpx-user/mcpx`, a root-owned copy of a store wrapper refreshed at activation (fixed path, so macOS lists it as "mcpx"; activation restarts the agent when it or the module's copy changes), that runs `mcpx --config ~/.config/mcpx/config.json stop`, then `exec mcpx daemon --config ~/.config/mcpx/config.json` | a unix socket `~/.local/state/mcpx/daemon-<hash>.sock`, plus a loopback HTTP port | `~/Library/Logs/mcpx.log` (was `/tmp/mcpx.err.log`, emptied at boot), `~/.local/state/mcpx/logs/mcpx-<date>.jsonl` |
@@ -154,6 +154,60 @@ change (as when `ExitTimeOut` or the bootstrap itself changes) restarts it once.
 The start script names mcpx, git and openssh through `/run/current-system/sw/bin`,
 not their store paths, so updating them no longer changes the deploy key. Before
 dezren39/darwin-nix#663 every mcpx update restarted OpenChamber.
+
+### Deferred activation
+
+A controlled switch (an external controller that stops the running services,
+activates a built system with `darwin-rebuild activate`, then starts the new
+OpenChamber itself) can tell this module to update everything but start
+nothing. It talks to the module through marker files in
+`~/.local/state/openchamber/deploy-control`: a real directory, mode 0700, owned
+by the user; each marker a regular file (not a symlink), mode 0600, owned by
+the user, holding exactly a 32-character lowercase hex nonce and a newline. The
+contents are data: never sourced, evaluated or printed beyond the nonce.
+
+| Marker | Written by | Meaning |
+|---|---|---|
+| `defer-next-activation` | controller | defer the next activation |
+| `deferred-activation` | activation (atomic rename of the request) | the deferral happened; still a start barrier, not proof the service is up |
+| `deployed-key-<nonce>` | activation | the module's deploy key for the new build, mode 0600, never logged; the controller promotes it to `state/deployed` after its own checks |
+| `rotate-next-start` | controller | rotate the managed OpenCode credentials on the next start |
+| `rotate-consumed-<nonce>` | start script (atomic rename of the request) | audit record that one start claimed the rotation |
+
+- **Bootstrap guard.** The `org.nixos.openchamber` argv runs a guard before the
+  shared wait-exec bootstrap: while either `defer-next-activation` or
+  `deferred-activation` exists in any form (even empty, a directory or a
+  dangling symlink) it exits 1 without starting anything. It uses shell
+  builtins only. This also covers nix-darwin's launchd step, whose `load -w`
+  re-enables and starts a changed agent before Home Manager runs. skhd,
+  JankyBorders and the APIM proxy use the shared bootstrap without the guard.
+- **Activation with a valid request**: refuses first (exit 1, `deploy.defer-refused`,
+  no link or launchd change) if the directory or the request is invalid, if
+  the directory holds anything other than the request and earlier
+  `rotate-consumed-<nonce>` files (a barrier, a pending key, a rotation request
+  or a temporary file all count as stale), or, with no request, if a barrier
+  exists (an interrupted switch). Otherwise it updates `state/start` and
+  `state/bin/opencode` as usual, runs `launchctl disable`, boots the job out if
+  it is loaded and waits (bounded) for it to unload, writes
+  `deployed-key-<nonce>`, renames the request to `deferred-activation` (the
+  request or the barrier exists at every instant), and records
+  `deploy.deferred nonce=<nonce>`. It does not start or restart the job, send
+  SIGHUP, run the readiness gate, or write `state/deployed`. A failure in any of
+  those steps records `deploy.defer-failed` and leaves the request in place.
+  Under `DRY_RUN` it only reports what it would do.
+- **Without a request or barrier** activation is unchanged.
+- **Rotation.** The pinned fork's runtime reads
+  `OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true` once at boot and deletes it
+  (`packages/web/server/runtime.ts:946-947`); `serve --foreground` first
+  deletes every name listed in `OPENCHAMBER_INJECTED_ENV`
+  (`bin/lib/commands-serve.ts:233`). The start script therefore unsets any
+  inherited flag, strips only that name from `OPENCHAMBER_INJECTED_ENV`, and,
+  just before `exec`, renames a valid `rotate-next-start` to
+  `rotate-consumed-<nonce>` (never over an existing claim, verified after the
+  rename) and exports the flag to that one process (`agent.rotate-claimed`).
+  An invalid request, or one whose claim already exists, makes the start exit 1
+  with the request left in place (`agent.rotate-refused`). A later start finds
+  no request and does not rotate.
 
 ### OpenCode (handover)
 
@@ -398,7 +452,9 @@ pids, ports, exit codes and store paths, never secrets.
 | service-monitor | `log.rotate` | an agent log passed 20 MB and was rotated (copy, then truncate; 3 kept) |
 | rebuild | `switch.begin`, `switch.activated`, `switch.fail`, `switch.incomplete`, `switch.recorded` | a `just switch`. Activation output goes to `~/Library/Logs/nix-services/switch-<time>.log`; `switch.incomplete` means `/run/current-system` did not move (#656) |
 | openchamber-deploy | `deploy.restart`, `deploy.start-failed`, `deploy.recover`, `deploy.recover-failed`, `deploy.opencode-handover`, `deploy.unchanged` | what the switch decided for OpenChamber, with `cause` (`first-deploy`, `start-script-changed`, `ui-password-changed`, `opencode-changed`, or for down-job recovery `not-running`, `parked`, `unloaded`); `deploy.start-failed` means the start failed, the deployed marker was not updated, and the next activation retries |
+| openchamber-deploy | `deploy.deferred`, `deploy.defer-refused`, `deploy.defer-failed` | a [deferred activation](#deferred-activation) completed (`nonce`), was refused before any change (`cause`: `invalid-control-dir`, `invalid-request`, `stale-markers`, `interrupted`), or failed part-way with the request left in place (`cause`: `disable`, `bootout`, `pending-key`, `barrier`) |
 | openchamber-agent, mcpx-agent | `agent.start`, `agent.no-ui-password` | the agent's start script ran (`pid`, store path), or exited waiting for sops-nix UI password |
+| openchamber-agent | `agent.rotate-claimed`, `agent.rotate-refused` | the start script claimed a credential-rotation request (`nonce`), or refused to start because the request was invalid or already claimed |
 
 Limits:
 - It samples, so a connection shorter than about 5 s may never be seen.

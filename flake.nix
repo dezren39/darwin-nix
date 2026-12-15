@@ -1791,6 +1791,9 @@ rec {
             }
             ''
               cp $src/openchamber.nix $src/openchamber-deploy.test.sh ./
+              # The shared launchd bootstrap and the configuration.nix wiring
+              # that prefixes it onto skhd, JankyBorders and the APIM proxy.
+              cp $src/launchd-wait-exec.sh $src/configuration.nix ./
               chmod u+w ./openchamber-deploy.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"

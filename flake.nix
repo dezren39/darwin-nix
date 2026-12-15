@@ -1788,16 +1788,30 @@ rec {
                 pkgs.python3
               ];
               src = inputs.self;
+              # Evaluate the real module with a synthetic home. The fixture
+              # drives only an inert browser recorder, never a real profile.
+              programChromeConfig = pkgs.writeText "program-chrome-test-config.json" (
+                builtins.toJSON (
+                  (import ./program-chrome.nix {
+                    config = {
+                      system.primaryUser = "fixture";
+                      users.users.fixture.home = "/Users/fixture";
+                    };
+                  }).launchd.user.agents.program-chrome.serviceConfig
+                )
+              );
             }
             ''
               cp $src/openchamber.nix $src/openchamber-deploy.test.sh ./
               # The shared launchd bootstrap and the configuration.nix wiring
               # that prefixes it onto skhd, JankyBorders and the APIM proxy.
               cp $src/launchd-wait-exec.sh $src/configuration.nix ./
+              cp $src/program-chrome.test.py ./
               chmod u+w ./openchamber-deploy.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               bash ./openchamber-deploy.test.sh
+              python3 ./program-chrome.test.py "$programChromeConfig"
               touch $out
             '';
         # #1393: drive the real deploy-service core with stubbed

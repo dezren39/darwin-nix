@@ -1175,6 +1175,34 @@ rec {
               bash ./opencode-db-backup.test.sh
               touch $out
             '';
+        # 2026-12-14 incident: opencode-db-guard.test.sh drives the real
+        # guard (detect/preserve/quarantine, start gate, single-owner
+        # enforcement, offsite export) against WAL-mode fixture databases
+        # with every side effect stubbed. Self-contained.
+        opencode-db-guard-tests =
+          pkgs.runCommandLocal "opencode-db-guard-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.gawk
+                pkgs.gnutar
+                pkgs.sqlite
+                pkgs.zstd
+              ];
+              src = inputs.self;
+            }
+            ''
+              cp $src/opencode-db-guard.sh $src/opencode-db-guard.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-db-guard.sh ./opencode-db-guard.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash ./opencode-db-guard.test.sh
+              touch $out
+            '';
         # #557: var-folders-clean.test.sh (the #553 test for clean.sh's
         # /private/var/folders sweep) was run by nothing, tested a pasted
         # copy of the loops instead of the shipped logic, and exited 0 on

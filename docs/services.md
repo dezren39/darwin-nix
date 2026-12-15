@@ -444,6 +444,49 @@ the process table.
   This is the `[PushWatcher] connected` line that made up about 80% of both logs
   (#668).
 
+## Protecting the OpenCode database
+
+On 2026-12-14 the live `~/.local/share/opencode/opencode.db` (29 GB) was
+corrupted at 20:50 when a second opencode process opened it while
+OpenChamber's managed server was writing. Nothing noticed for two hours; a
+restart at 22:40 came up on a blank file, OpenChamber then purged its search
+index, and the only surviving copy was a 10:37 deploy backup. The layers in
+`opencode-db-protection.nix` each close one gap:
+
+| Layer | Job / where | Protects against |
+|---|---|---|
+| Detector | `org.nixos.opencode-db-guard-watch`, every 5 min (`opencode-db-guard check`) | silent corruption: new `malformed` / `not a database` / `disk I/O error` log lines, an unreadable or missing file, the session count collapsing below its high-water mark |
+| Preserve + freeze | same, on incident | the damaged file being overwritten: APFS clone of db/-wal/-shm/owner.json into `backup/incident-<ts>/`, APFS snapshot, Litestream and OpenChamber stopped (a final WAL checkpoint is the suspected way the file went blank), `QUARANTINE` written, notification + Lead Teams message |
+| Single owner | same, every run | two writers: a holder running `opencode serve --service` is terminated; a second server or unknown holder raises an alert |
+| Start gate | OpenChamber start script and the Litestream job (`opencode-db-guard gate`) | a server bootstrapping a blank schema over lost data: no start while quarantined or while the database is missing or far below its mark |
+| Litestream | `org.nixos.opencode-litestream`, continuous | losing hours of work: every transaction streamed to OneDrive (`opencode-backup/litestream`), 7 days of history, restore to any second |
+| Hourly proven backup | `org.nixos.opencode-db-backup-hourly` | logical damage (bad prune, migration, wipe): `opencode-db-backup.sh` with its content proof, newest 6 kept; skipped during an incident or with < 20 GiB free |
+| APFS snapshots | `org.nixos.apfs-snapshot-hourly` | anything else on the Data volume (Teams bridge state, configs); macOS purges them after ~24 h |
+| Offsite export | `org.nixos.opencode-db-offsite`, every 6 h | this disk failing: newest proven backup + small state dirs, zstd-verified, to OneDrive `opencode-backup/{db,state}`, newest 28 kept |
+
+### When the guard fires
+
+1. Don't restart anything. The incident directory named in the alert holds the
+   damaged files as they were at detection; `~/Library/Logs/opencode-db-guard-watch.log`
+   says why.
+2. `opencode-db-guard status` shows health, the high-water mark and the newest
+   proven backup.
+3. Recover, best source first:
+   - Litestream, to just before the damage (time in the alert):
+     `opencode-litestream restore -timestamp 2026-12-14T20:50:00-06:00 -o /tmp/restored.db ~/.local/share/opencode/opencode.db`
+     (`opencode-litestream ltx ~/.local/share/opencode/opencode.db` lists what is available)
+     then check it (`sqlite3 /tmp/restored.db 'pragma quick_check; select count(*) from session_v2'`).
+   - The newest `backup/YYYYMMDDTHHMMSS/` (hourly, proven).
+   - `sqlite3 <incident>/opencode.db .recover` on the preserved damaged copy.
+   - The OneDrive `opencode-backup/db/*.tar.zst` exports.
+4. With OpenChamber stopped, move the bad file aside (never delete it), put the
+   restored one in place, then `opencode-db-guard release --reason '...'`.
+   OpenChamber starts on its next KeepAlive retry.
+
+After a deliberate bulk delete (`opencode session delete`, prune), the session
+count falls below the mark and the guard would call it an incident; run
+`opencode-db-guard accept --reason '...'` right after.
+
 ## The service event log
 
 `~/Library/Logs/nix-services/events.jsonl`, one JSON object per line, written by

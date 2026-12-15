@@ -351,6 +351,18 @@ let
           nonce="$oc_nonce" pid=$$ || true
       fi
     fi
+    # Database start gate (opencode-db-protection.nix, 2026-12-14 incident):
+    # never start OpenChamber -- and with it a managed `opencode serve` that
+    # bootstraps whatever file it finds -- while opencode-db-guard holds a
+    # quarantine, or while the database is missing or far below its
+    # high-water mark. On 2026-12-14 a restart came up on a blank file and
+    # OpenChamber then purged its search index of every "missing" session.
+    # The gate sleeps before exiting so KeepAlive does not spin. By its stable
+    # profile path, like service-event above, so guard changes do not change
+    # this script (OpenChamber's deploy key).
+    if [ -x /run/current-system/sw/bin/opencode-db-guard ]; then
+      /run/current-system/sw/bin/opencode-db-guard gate || exit 1
+    fi
     exec ${openchamber}/bin/openchamber serve --foreground \
       --port ${toString port} --host 127.0.0.1
   '';

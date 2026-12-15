@@ -46,6 +46,7 @@ lib.recursiveUpdate {
     ./mcpx-agent.nix
     ./opencode-tmp-guard.nix
     ./opencode-prune-report.nix
+    ./opencode-db-protection.nix
     # ./home.nix
   ];
 

@@ -304,8 +304,9 @@ if [ -n "${TARGET_AFTER:-}" ] && [ "$n" -ge "$TARGET_AFTER" ] && [ ! -x "$ROOT/s
   printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "${INTERP_PATH:-/bin/sh}" > "$ROOT/store-start"
   chmod +x "$ROOT/store-start"
 fi
-if [ -n "${INTERP_AFTER:-}" ] && [ "$n" -ge "$INTERP_AFTER" ] && [ ! -x "$ROOT/store-interp" ]; then
-  ln -sfn /bin/sh "$ROOT/store-interp"
+if [ -n "${INTERP_AFTER:-}" ] && [ "$n" -ge "$INTERP_AFTER" ] && [ ! -x "$ROOT/store-interp/sh" ]; then
+  mkdir -p "$ROOT/store-interp"
+  ln -sfn /bin/sh "$ROOT/store-interp/sh"
 fi
 EOF
 chmod +x "$work/bootbin/sleep"
@@ -351,9 +352,11 @@ rc=$(TARGET_AFTER=3 run_boot "$b_late_target")
 check "bootstrap: waits for dangling store symlink target and executes once mounted" $?
 
 # 2d. Executable start script whose store shebang interpreter arrives late -> waits for interpreter!
+# Keep basename "sh": in Linux's Nix sandbox /bin/sh is BusyBox, a multi-call
+# binary that dispatches on argv[0] (same pitfall as 2i's true).
 b_late_interp="$work/boot-late-interp"
 mkdir -p "$b_late_interp/state"
-printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "$b_late_interp/store-interp" > "$b_late_interp/store-start"
+printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "$b_late_interp/store-interp/sh" > "$b_late_interp/store-start"
 chmod +x "$b_late_interp/store-start"
 ln -sfn "$b_late_interp/store-start" "$b_late_interp/state/start"
 rc=$(INTERP_AFTER=5 run_boot "$b_late_interp")

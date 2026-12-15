@@ -119,8 +119,16 @@ if [ "$DB_DIR_SET" -eq 1 ]; then
   elif [ ! -r "$DB_DIR" ] || [ ! -x "$DB_DIR" ] || ! ls -A "$DB_DIR" >/dev/null 2>&1; then
     die "cannot enumerate database dir: $DB_DIR"
   else
+    # Candidate records are NUL-delimited (#2527): a legal newline in
+    # $DB_DIR or in a candidate filename used to split one
+    # "mtime<TAB>path<NEWLINE>" record into several, so the first
+    # truncated fragment was passed to rm -f — and a missing path counts
+    # as a successful removal, reporting a deletion that never happened
+    # while the real backup remained. NUL cannot appear in a path, so
+    # the record framing is unambiguous; sort -z keeps the same framing
+    # and -rn still orders by the leading mtime field.
     loose=()
-    while IFS=$'\t' read -r mtime path; do
+    while IFS=$'\t' read -r -d '' mtime path; do
       [ -n "${path:-}" ] || continue
       [ -n "$mtime" ] || continue
       loose+=("$path")
@@ -128,8 +136,8 @@ if [ "$DB_DIR_SET" -eq 1 ]; then
       for entry in "$DB_DIR"/opencode.db.bak-*; do
         [ -f "$entry" ] || continue
         [ -L "$entry" ] && continue
-        printf '%s\t%s\n' "$(file_mtime_epoch "$entry")" "$entry"
-      done | sort -rn
+        printf '%s\t%s\0' "$(file_mtime_epoch "$entry")" "$entry"
+      done | sort -z -rn
     )
     loose_total=${#loose[@]}
     if [ "$loose_total" -le "$KEEP" ]; then
@@ -146,7 +154,9 @@ if [ "$DB_DIR_SET" -eq 1 ]; then
           [ $(( (loose_now - mtime) / 86400 )) -gt "$MAX_AGE_DAYS" ] || continue
         fi
         if [ "$APPLY" -eq 1 ]; then
-          if rm -f -- "$path"; then
+          # rm -f exits 0 for a path that does not exist, so success is
+          # only counted when the candidate is actually gone (#2527).
+          if rm -f -- "$path" && [ ! -e "$path" ] && [ ! -L "$path" ]; then
             loose_listed=$((loose_listed + 1))
             echo "deleted loose: $path"
           else

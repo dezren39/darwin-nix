@@ -492,6 +492,23 @@ def read_and_validate_marker(marker_path: str) -> dict[str, Any]:
         for key in ("was_loaded", "was_disabled", "intended_enabled"):
             if not isinstance(j.get(key), bool):
                 raise RuntimeError(f"pause marker {marker_path} missing bool {key} for {label}")
+    # Optional persisted worker evidence (#2582): (pid, process-birth
+    # lstart) identities captured before bootout so a failed-pause retry
+    # can recheck the actual workers even after their LaunchAgent is
+    # unloaded. Absent on markers written before this field existed.
+    workers = data.get("workers", [])
+    if not isinstance(workers, list):
+        raise RuntimeError(f"pause marker {marker_path} workers must be a list")
+    for w in workers:
+        if (
+            not isinstance(w, dict)
+            or not isinstance(w.get("pid"), int)
+            or isinstance(w.get("pid"), bool)
+            or w["pid"] <= 0
+            or not isinstance(w.get("lstart"), str)
+            or not LSTART_RE.match(w["lstart"])
+        ):
+            raise RuntimeError(f"pause marker {marker_path} has invalid workers entry: {w!r}")
     return data
 
 
@@ -563,12 +580,30 @@ def cmd_pause(cfg: dict[str, str], argv: list[str]) -> int:
             marker["updated_at_utc"] = now_utc()
             marker["pause_count"] = int(existing_marker.get("pause_count", 1)) + 1
             marker["last_source"] = source
+            # Seed tracked workers from the evidence persisted in PAUSED
+            # BEFORE bootout (#2582): on a retry the jobs are already
+            # unloaded, so fresh discovery alone would find nobody and
+            # could report quiescence while an orphaned worker still
+            # lives. Identities are (pid, lstart) process-birth pairs, so
+            # a reused pid with a different birth is a different process
+            # and is never signaled or blamed.
+            for w in existing_marker.get("workers", []):
+                tracked_workers.append({"pid": w["pid"], "lstart": w["lstart"]})
             for label in MANAGED_LABELS:
                 loaded, pout = launchctl_print(cfg, label)
                 if loaded:
                     _running, pid = parse_launchctl_pid_running(pout)
                     if pid is not None and pid in procs_initial:
                         tracked_workers.extend(collect_descendants(procs_initial, pid))
+            seen_workers: set[tuple[int, str]] = set()
+            merged_workers: list[dict[str, Any]] = []
+            for w in tracked_workers:
+                key = (w["pid"], w["lstart"])
+                if key not in seen_workers:
+                    seen_workers.add(key)
+                    merged_workers.append({"pid": w["pid"], "lstart": w["lstart"]})
+            tracked_workers = merged_workers
+            marker["workers"] = merged_workers
             atomic_write_json_0600(state_dir, marker_path, marker)
             say(
                 f"pause already active (tx_id={marker['tx_id']}, pause_count={marker['pause_count']}, "
@@ -605,6 +640,13 @@ def cmd_pause(cfg: dict[str, str], argv: list[str]) -> int:
                 "updated_at_utc": now_utc(),
                 "pause_count": 1,
                 "jobs": jobs_state,
+                # Persist worker/descendant (pid, process-birth) evidence
+                # in PAUSED BEFORE bootout (#2582), so a failed-pause
+                # retry rechecks these exact identities even when their
+                # LaunchAgent is already unloaded.
+                "workers": [
+                    {"pid": w["pid"], "lstart": w["lstart"]} for w in tracked_workers
+                ],
             }
             atomic_write_json_0600(state_dir, marker_path, marker)
             say(f"published pause marker {marker_path} (tx_id={new_tx}, source={source})")

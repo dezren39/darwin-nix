@@ -1098,6 +1098,86 @@ run_manager $(base_env)
   && ok "normal handover: active Core absent from DB holders (only drainer holds DB) refused" \
   || fail "active absent rc=$rc: $out"
 
+# === 8. Worker evidence survives failed-pause retries (#2582) ===============
+# First pause times out because the worker tree survives bootout; the
+# (pid, process-birth) identities must be persisted in PAUSED before
+# bootout so the retry — with the LaunchAgent already unloaded, so fresh
+# discovery finds nobody — still refuses quiescence until the actual
+# worker exits. A reused pid with a different birth must NOT be blamed.
+init_ordinary_state
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["keep_workers_after_bootout"] = True
+st["db_holders"] = [2001]  # isolate the tracked-worker path from DB holders
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-retry --wait-seconds 1)
+run_manager $(base_env)
+persist_ok=0
+if [ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ]; then
+  if "$PYTHON3" -I - "$SIM/barrier-state/PAUSED" "$WORKER_LSTART" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+workers = {(w["pid"], w["lstart"]) for w in m.get("workers", [])}
+assert (3001, sys.argv[2]) in workers and (3002, sys.argv[2]) in workers, m.get("workers")
+PY
+  then
+    persist_ok=1
+  fi
+fi
+[ "$persist_ok" -eq 1 ] \
+  && ok "failed pause persists worker (pid, birth) evidence in PAUSED before timing out" \
+  || fail "worker evidence not persisted rc=$rc: $out"
+
+# Retry: job already unloaded -> fresh discovery sees no workers; the
+# persisted evidence alone must still block quiescence.
+MGR_ARGS=(pause --source test-worker-retry --wait-seconds 1)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'pid=3001' \
+  && ok "retry with unloaded LaunchAgent still blocks on persisted orphan worker" \
+  || fail "retry lost the orphan worker rc=$rc: $out"
+
+# Orphan actually exits -> retry reports quiescence and completes.
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["procs"] = [p for p in st["procs"] if p["pid"] not in (3001, 3002)]
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-retry --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] \
+  && ok "retry completes once the persisted orphan worker has actually exited" \
+  || fail "retry did not complete after worker exit rc=$rc: $out"
+
+# PID reuse: same pid, different process birth is a different process and
+# must not block (or be blamed for) the original worker.
+init_ordinary_state
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["keep_workers_after_bootout"] = True
+st["db_holders"] = [2001]
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-reuse --wait-seconds 1)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] || fail "reuse setup pause should time out rc=$rc: $out"
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+for p in st["procs"]:
+    if p["pid"] in (3001, 3002):
+        p["lstart"] = "Wed Dec 16 09:55:00 2026"
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-reuse --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] \
+  && ok "reused pid with a different process birth is not blamed for the original worker" \
+  || fail "pid reuse wrongly blocked pause rc=$rc: $out"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "ALL PASS"
 harness_summary

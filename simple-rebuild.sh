@@ -258,8 +258,14 @@ stage_flake_inputs() {
     [[ -n "$f" ]] || continue
     cands=("$f")
     dir="${f%/*}"
-    while [[ "$dir" != "$f" && "$dir" == */* ]]; do
+    # Ancestors include the final single-component directory (#2517):
+    # the old `== */*` guard stopped one level short, so a new package
+    # in a top-level directory (./newpkg named from flake.nix) was never
+    # a candidate. The loop still never adds the repository root: when
+    # $f has no slash, ${f%/*} is $f itself and the loop does not run.
+    while [[ "$dir" != "$f" ]]; do
       cands+=("$dir")
+      [[ "$dir" == */* ]] || break
       dir="${dir%/*}"
     done
     for cand in "${cands[@]}"; do

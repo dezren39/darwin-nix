@@ -36,11 +36,11 @@
     "cai-claude-apim-proxy-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1795143052,
-        "narHash": "sha256-U3lSMIc4qV3/jurX4LIomtOhi3TmFLNBvPPrlFieo0c=",
+        "lastModified": 1796885531,
+        "narHash": "sha256-O10TvwPnZIBYVv20zdi7D63AydahspKLEhLnQP79GTE=",
         "owner": "vertexinc",
         "repo": "cai-claude-apim-proxy",
-        "rev": "3d5b19deae907302e96a3e985bac6c951247c16c",
+        "rev": "f5086fa79f59951a18d793036bacf3516f18fe9e",
         "type": "github"
       },
       "original": {

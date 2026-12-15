@@ -417,7 +417,15 @@ def ps_single(cfg: dict[str, str], pid: int) -> dict[str, Any] | None:
                 "lstart": re.sub(r"\s+", " ", m.group(4).strip()),
                 "args": m.group(5).strip(),
             }
-    return None
+    # ps exited 0 but produced no parseable identity row for this pid (empty,
+    # malformed, or a row for a different pid). That is an ambiguous
+    # inspection result, NOT proof the process is gone: the only "gone"
+    # verdict is the clean rc=1/no-output case above. Fail closed so a
+    # worker is never reported quiesced on ambiguous evidence (#2582).
+    raise RuntimeError(
+        f"ps inspection for pid {pid} succeeded (rc=0) without a matching identity row; "
+        "refusing to treat ambiguous output as proof the process is gone"
+    )
 
 
 def collect_descendants(procs: dict[int, dict[str, Any]], root_pid: int) -> list[dict[str, Any]]:

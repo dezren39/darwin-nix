@@ -149,6 +149,7 @@ def cfg_env() -> dict[str, str]:
         "chamber_port": os.environ.get("OPENCODE_BARRIER_CHAMBER_PORT", str(CHAMBER_PORT)),
         "launchctl": os.environ.get("OPENCODE_BARRIER_LAUNCHCTL", "/bin/launchctl"),
         "ps": os.environ.get("OPENCODE_BARRIER_PS", "/bin/ps"),
+        "pidpath": os.environ.get("OPENCODE_BARRIER_PIDPATH", ""),
         "lsof": os.environ.get("OPENCODE_BARRIER_LSOF", "/usr/sbin/lsof"),
         "sysctl": os.environ.get("OPENCODE_BARRIER_SYSCTL", "/usr/sbin/sysctl"),
         "hostname_override": os.environ.get("OPENCODE_BARRIER_HOSTNAME_OVERRIDE", ""),
@@ -758,6 +759,68 @@ def cmdline_matches_expected_executable(
     return False
 
 
+def loaded_image_path(cfg: dict[str, str], pid: int) -> str | None:
+    """Return the kernel-loaded executable image path for `pid`.
+
+    This is the process's actual loaded image, not its command line: a
+    selected path appearing in another process's argv proves nothing
+    (#2582). Sources, in order:
+
+    - `cfg["pidpath"]`: an explicit helper executable (the stubbed OS
+      boundary used by the test suite) invoked as `<helper> <pid>` and
+      printing the image path on stdout. Any failure (nonzero exit,
+      stderr output, empty stdout) raises: unreadable process identity
+      must never establish — or deny by silence — the selected build.
+    - Darwin: `libproc.proc_pidpath` via ctypes. A non-positive return
+      (ESRCH, permission, ...) raises for the same reason.
+    - Any other platform without a helper: returns None (no native
+      source available; callers fall back to command-line evidence).
+    """
+    helper = cfg.get("pidpath", "")
+    if helper:
+        res = run_cmd([helper, str(pid)])
+        if res.returncode != 0 or res.stderr.strip() or not res.stdout.strip():
+            raise RuntimeError(
+                f"loaded-image lookup failed for pid {pid} (rc={res.returncode}): "
+                f"{res.stderr.strip()}"
+            )
+        return res.stdout.strip().splitlines()[0].strip()
+    if sys.platform == "darwin":
+        import ctypes
+
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        buf = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        ret = libproc.proc_pidpath(pid, buf, len(buf))
+        if ret <= 0:
+            err = ctypes.get_errno()
+            raise RuntimeError(
+                f"libproc.proc_pidpath failed for pid {pid} (ret={ret}, errno={err})"
+            )
+        return buf.value.decode("utf-8", "surrogateescape")
+    return None
+
+
+def prove_expected_executable(
+    cfg: dict[str, str],
+    pid: int,
+    args: str,
+    expected_executable: str,
+    expected_wrapper: str,
+) -> bool:
+    """Prove pid runs the selected build.
+
+    When kernel-loaded image evidence is available it is authoritative
+    and the command line is NOT consulted: a selected path appearing in
+    another process's argv must not establish the selected build. Only
+    where no native loaded-image source exists (non-Darwin, no helper)
+    does this fall back to the historical command-line comparison.
+    """
+    image = loaded_image_path(cfg, pid)
+    if image is not None:
+        return cmdline_matches_expected_executable(image, expected_executable, expected_wrapper)
+    return cmdline_matches_expected_executable(args, expected_executable, expected_wrapper)
+
+
 def verify_owner_sidecar(
     cfg: dict[str, str],
     *,
@@ -898,7 +961,7 @@ def verify_selected_core_once(cfg: dict[str, str]) -> dict[str, Any]:
         raise RuntimeError(f"active Core pid={core_pid} args do not match managed 'opencode serve'")
     if not re.search(rf"(?:^|\s)--port(?:=|\s+){core_port}(?:\s|$)", proc["args"]):
         raise RuntimeError(f"active Core pid={core_pid} args do not name --port {core_port}")
-    if not cmdline_matches_expected_executable(proc["args"], expected_executable, expected_wrapper):
+    if not prove_expected_executable(cfg, core_pid, proc["args"], expected_executable, expected_wrapper):
         raise RuntimeError(
             f"active Core pid={core_pid} executable does not match selected build {expected_executable!r}"
         )

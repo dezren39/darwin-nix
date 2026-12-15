@@ -75,7 +75,7 @@ make_fixture() { # $1 = fixture dir
   printf '#!%s\n' "$(command -v bash)" > "$fx/bin/nix"
   cat >> "$fx/bin/nix" <<'EOF'
 # Stub for `nix build`: prove with the real nix that the flake can
-# see and read BOTH new inputs at build time (an unregistered file
+# see and read ALL new inputs at build time (an unregistered file
 # makes the eval fail), then fake the build result. Each eval uses a
 # private store so this fixture also works inside a Nix build sandbox.
 set -euo pipefail
@@ -87,6 +87,8 @@ got="$(NIX_REMOTE="$store_uri" "$SR_TEST_REAL_NIX" --store "$store_uri" eval --j
 [ "$got" = '"brand new input\n"' ] || { echo "stub nix: flake did not see new-input.txt (got: $got)" >&2; exit 1; }
 got2="$(NIX_REMOTE="$store_uri" "$SR_TEST_REAL_NIX" --store "$store_uri" eval --json --extra-experimental-features 'nix-command flakes' .#inp2)"
 [ "$got2" = '"pkg input\n"' ] || { echo "stub nix: flake did not see vendor/newpkg/default.nix (got: $got2)" >&2; exit 1; }
+got3="$(NIX_REMOTE="$store_uri" "$SR_TEST_REAL_NIX" --store "$store_uri" eval --json --extra-experimental-features 'nix-command flakes' .#inp3)"
+[ "$got3" = '"top pkg input\n"' ] || { echo "stub nix: flake did not see newpkg/default.nix (got: $got3)" >&2; exit 1; }
 printf '#!/bin/sh\nexit 0\n' > "$SR_TEST_FAKE_SYSTEM/sw/bin/darwin-rebuild"
 chmod +x "$SR_TEST_FAKE_SYSTEM/sw/bin/darwin-rebuild"
 ln -sfn "$SR_TEST_FAKE_SYSTEM" ./result
@@ -112,6 +114,7 @@ EOF
 { outputs = { self }: {
     inp = builtins.readFile (self + "/new-input.txt");
     inp2 = builtins.readFile (self + "/vendor/newpkg" + "/default.nix");
+    inp3 = builtins.readFile (self + "/newpkg" + "/default.nix");
   }; }
 EOF
   printf 'tracked base\n' > "$fx/tracked.txt"
@@ -127,6 +130,8 @@ EOF
   printf 'brand new input\n' > "$fx/new-input.txt"      # new input, referenced by path
   mkdir -p "$fx/vendor/newpkg"
   printf 'pkg input\n' > "$fx/vendor/newpkg/default.nix" # new input, referenced by directory
+  mkdir -p "$fx/newpkg"
+  printf 'top pkg input\n' > "$fx/newpkg/default.nix"   # new input in a TOP-LEVEL dir, referenced by directory (#2517)
   printf 'unrelated untracked\n' > "$fx/notes.txt"      # unrelated untracked file
 }
 
@@ -139,6 +144,7 @@ assert_unstaged() { # $1 = fixture dir, $2 = label prefix
   printf '%s\n' "$st" | grep -q '^?? notes.txt$'; check "$label: unrelated untracked file remains untracked" $?
   printf '%s\n' "$st" | grep -q '^?? new-input.txt$'; check "$label: new input is untracked again after the run (registration removed)" $?
   printf '%s\n' "$st" | grep -q '^?? vendor/$'; check "$label: new package dir is untracked again after the run" $?
+  printf '%s\n' "$st" | grep -q '^?? newpkg/$'; check "$label: new top-level package dir is untracked again after the run" $?
   printf '%s\n' "$st" | grep -q '^A'; [ $? -ne 0 ]; check "$label: no added entries in the index" $?
 }
 
@@ -160,8 +166,8 @@ run_scenario() { # $1 = name, $2 = fixture dir, $3... = script args
   fi
   check "$name: real script exits 0 (stubbed build)" "$rc"
   [ -f "$fx/stub-marker" ]; check "$name: stubbed nix build ran (flake saw both new inputs)" $?
-  grep -q 'registered 2 new flake input(s)' "$fx/run.log"
-  check "$name: exactly the 2 referenced new inputs were registered" $?
+  grep -q 'registered 3 new flake input(s)' "$fx/run.log"
+  check "$name: exactly the 3 referenced new inputs were registered" $?
   assert_unstaged "$fx" "$name"
   after="$(git -C "$fx" rev-list --count HEAD)"
   if [ "$name" = "normal" ]; then

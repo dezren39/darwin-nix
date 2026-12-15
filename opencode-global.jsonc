@@ -290,6 +290,11 @@
   // Tool policy is allow-all; task authorization and incident-safety instructions
   // still apply and do not authorize actions outside the user's request.
   "permissions": [
-    {"action":"*","resource":"*","effect":"allow"}
+    {"action":"*","resource":"*","effect":"allow"},
+    {"action":"shell","resource":"git push*--force*","effect":"deny"},
+    {"action":"shell","resource":"git push*-f *","effect":"deny"},
+    {"action":"shell","resource":"git push* -f","effect":"deny"},
+    {"action":"shell","resource":"git push*--force-with-lease*","effect":"deny"},
+    {"action":"shell","resource":"git push* +*","effect":"deny"}
   ]
 }

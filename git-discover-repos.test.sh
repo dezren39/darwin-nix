@@ -1026,6 +1026,31 @@ case "$OUT" in *"repo"$'\t'"$TAB_WANT"*) echo "ok: default output retains the fu
 run --path "$TAB_SCAN" --count
 [ "$OUT" = "repos=1 worktrees=0 total=1" ] || fail "--count miscounted a tab-containing path (got: $OUT) (#1921)"
 
+# ─── Newline-containing paths survive discovery (#2479) ────────────
+# Internal stages used to be newline-delimited, so a repository whose
+# name contains a newline (valid on Unix) was silently omitted: the run
+# exited 0 and --count reported 0. The contract pinned here: such paths
+# are preserved through enumeration, sorting, filtering and queueing,
+# and --print0 emits their exact bytes.
+NL_SCAN="$TMP_ROOT/nlscan"
+NL_NAME=$'repo\nname'
+mkdir -p "$NL_SCAN/$NL_NAME/.git"
+NL_SCAN_CANON="$(cd "$NL_SCAN" && pwd -P)"
+NL_WANT="$NL_SCAN_CANON/$NL_NAME"
+bash "$SCRIPT" --path "$NL_SCAN" --repos-only --paths-only --print0 > "$TMP_ROOT/nl0.out" 2> "$TMP_ROOT/nl0.err"
+nl_status=$?
+[ "$nl_status" -eq 0 ] || fail "--print0 parent scan of a newline-named repo exited $nl_status (#2479)"
+printf '%s\0' "$NL_WANT" > "$TMP_ROOT/nl0.want"
+cmp -s "$TMP_ROOT/nl0.out" "$TMP_ROOT/nl0.want" || fail "--print0 parent scan lost a newline-named repo (got: $(od -An -c "$TMP_ROOT/nl0.out")) (#2479)"
+cmp -s "$TMP_ROOT/nl0.out" "$TMP_ROOT/nl0.want" && echo "ok: --print0 preserves a newline-named repo byte-for-byte (#2479)"
+run --path "$NL_SCAN" --count
+[ "$OUT" = "repos=1 worktrees=0 total=1" ] || fail "--count miscounted a newline-named repo (got: $OUT) (#2479)"
+run --path "$NL_SCAN/$NL_NAME"
+[ "$STATUS" -eq 0 ] || fail "newline-containing scan root exited $STATUS (#2479)"
+case "$OUT" in *"repo"$'\t'"$NL_WANT"*) echo "ok: newline-containing scan root is discovered (#2479)" ;; *) fail "newline-containing scan root omitted (got: $OUT) (#2479)" ;; esac
+run --path "$NL_SCAN"
+case "$OUT" in *"repo"$'\t'"$NL_WANT"*) echo "ok: default output retains the full newline-containing path (#2479)" ;; *) fail "default output lost a newline-containing path (got: $OUT) (#2479)" ;; esac
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all git-discover-repos --path exit-status checks passed"
 harness_summary

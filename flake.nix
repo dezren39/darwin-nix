@@ -1279,25 +1279,68 @@ rec {
                 specialArgs = { inherit pkgs; };
                 modules = [
                   ./opencode-db-protection.nix
-                  {
-                    options = {
-                      system.primaryUser = pkgs.lib.mkOption { type = pkgs.lib.types.str; };
-                      users.users = pkgs.lib.mkOption { type = pkgs.lib.types.attrsOf pkgs.lib.types.anything; };
-                      environment.systemPackages = pkgs.lib.mkOption {
-                        type = pkgs.lib.types.listOf pkgs.lib.types.package;
-                        default = [ ];
+                  (
+                    { config, lib, ... }:
+                    let
+                      plistEntry =
+                        { config, name, ... }:
+                        {
+                          options = {
+                            enable = lib.mkOption {
+                              type = lib.types.bool;
+                              default = true;
+                            };
+                            text = lib.mkOption {
+                              type = lib.types.lines;
+                              default = "";
+                            };
+                            source = lib.mkOption {
+                              type = lib.types.path;
+                            };
+                          };
+                          config.source = lib.mkDefault (pkgs.writeText name config.text);
+                        };
+                    in
+                    {
+                      options = {
+                        system.primaryUser = lib.mkOption { type = lib.types.str; };
+                        system.activationScripts.preActivation.text = lib.mkOption {
+                          type = lib.types.lines;
+                          default = "";
+                        };
+                        users.users = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+                        environment.systemPackages = lib.mkOption {
+                          type = lib.types.listOf lib.types.package;
+                          default = [ ];
+                        };
+                        environment.userLaunchAgents = lib.mkOption {
+                          type = lib.types.attrsOf (lib.types.submodule plistEntry);
+                          default = { };
+                        };
+                        launchd.user.agents = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                        home-manager.users = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
                       };
-                      launchd.user.agents = pkgs.lib.mkOption {
-                        type = pkgs.lib.types.attrsOf pkgs.lib.types.anything;
-                        default = { };
-                      };
-                    };
-                    config = {
-                      system.primaryUser = "fixtureuser";
-                      users.users.fixtureuser.home = "/Users/fixtureuser";
+                      config = lib.mkMerge [
+                        {
+                          system.primaryUser = "fixtureuser";
+                          users.users.fixtureuser.home = "/Users/fixtureuser";
+                          environment.userLaunchAgents = lib.mapAttrs' (
+                            _: v:
+                            lib.nameValuePair "${v.serviceConfig.Label}.plist" {
+                              text = lib.generators.toPlist { escape = true; } v.serviceConfig;
+                            }
+                          ) config.launchd.user.agents;
+                        }
+                        extra
+                      ];
                     }
-                    // extra;
-                  }
+                  )
                 ];
               };
             defaultEval = evalMod { };
@@ -1306,12 +1349,12 @@ rec {
             evalGuardPkg = pkgByName enabledEval.config.environment.systemPackages "opencode-db-guard";
             evalCliPkg = pkgByName enabledEval.config.environment.systemPackages "opencode-litestream";
             enabledLsStart = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-litestream.serviceConfig.ProgramArguments 3;
-            enabledHourly = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-backup-hourly.serviceConfig.ProgramArguments 3;
-            enabledOffsite = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 3;
+            enabledHourly = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-backup-hourly.serviceConfig.ProgramArguments 4;
+            enabledOffsite = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 4;
             defaultJson = pkgs.writeText "eval-default.json" (
               builtins.toJSON {
                 agents = builtins.attrNames defaultEval.config.launchd.user.agents;
-                offsite_script = builtins.elemAt defaultEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 3;
+                offsite_script = builtins.elemAt defaultEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 4;
               }
             );
             enabledJson = pkgs.writeText "eval-enabled.json" (
@@ -1365,6 +1408,162 @@ rec {
               export EVAL_PREFLIGHT_WRAPPER="$preflight_bin"
               export HARNESS_CHECK=1
               bash ./opencode-litestream-drill.test.sh
+              touch $out
+            '';
+        # Durable all-switch backup barrier (opencode-db-switch-barrier.py +
+        # opencode-db-pause-wrapper.sh + opencode-db-protection.nix hooks &
+        # canonical 3-plist closure retention under userLaunchAgents.*.enable=false).
+        opencode-db-backup-barrier-tests =
+          let
+            evalBarrier =
+              extra:
+              pkgs.lib.evalModules {
+                specialArgs = { inherit pkgs; };
+                modules = [
+                  ./opencode-db-protection.nix
+                  (
+                    { config, lib, ... }:
+                    let
+                      plistEntry =
+                        { config, name, ... }:
+                        {
+                          options = {
+                            enable = lib.mkOption {
+                              type = lib.types.bool;
+                              default = true;
+                            };
+                            text = lib.mkOption {
+                              type = lib.types.lines;
+                              default = "";
+                            };
+                            source = lib.mkOption {
+                              type = lib.types.path;
+                            };
+                          };
+                          config.source = lib.mkDefault (pkgs.writeText name config.text);
+                        };
+                    in
+                    {
+                      options = {
+                        system.primaryUser = lib.mkOption { type = lib.types.str; };
+                        system.activationScripts.preActivation.text = lib.mkOption {
+                          type = lib.types.lines;
+                          default = "";
+                        };
+                        users.users = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+                        environment.systemPackages = lib.mkOption {
+                          type = lib.types.listOf lib.types.package;
+                          default = [ ];
+                        };
+                        environment.userLaunchAgents = lib.mkOption {
+                          type = lib.types.attrsOf (lib.types.submodule plistEntry);
+                          default = { };
+                        };
+                        launchd.user.agents = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                        home-manager.users = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                      };
+                      config = lib.mkMerge [
+                        {
+                          system.primaryUser = "fixtureuser";
+                          users.users.fixtureuser.home = "/Users/fixtureuser";
+                          environment.userLaunchAgents = lib.mapAttrs' (
+                            _: v:
+                            lib.nameValuePair "${v.serviceConfig.Label}.plist" {
+                              text = lib.generators.toPlist { escape = true; } v.serviceConfig;
+                            }
+                          ) config.launchd.user.agents;
+                        }
+                        extra
+                      ];
+                    }
+                  )
+                ];
+              };
+            normalEval = evalBarrier { };
+            disabledFilesEval = evalBarrier {
+              environment.userLaunchAgents = {
+                "org.nixos.opencode-db-guard-watch.plist".enable = pkgs.lib.mkForce false;
+                "org.nixos.opencode-db-backup-hourly.plist".enable = pkgs.lib.mkForce false;
+                "org.nixos.opencode-db-offsite.plist".enable = pkgs.lib.mkForce false;
+              };
+            };
+            pkgByName = list: name: builtins.head (builtins.filter (p: (p.name or "") == name) list);
+            normalMgr = pkgByName normalEval.config.environment.systemPackages "opencode-db-switch-barrier";
+            disabledMgr = pkgByName disabledFilesEval.config.environment.systemPackages "opencode-db-switch-barrier";
+            pauseWrapperBin = builtins.elemAt normalEval.config.launchd.user.agents.opencode-db-guard-watch.serviceConfig.ProgramArguments 3;
+            hmMockLib = {
+              hm.dag.entryAfter = deps: data: { inherit deps data; };
+            };
+            hmRes = normalEval.config.home-manager.users.fixtureuser { lib = hmMockLib; };
+            hmAct = hmRes.home.activation.opencodeBackupBarrierResume;
+            disabledEnabledCount = builtins.length (
+              pkgs.lib.filter (f: f.enable) (
+                builtins.attrValues disabledFilesEval.config.environment.userLaunchAgents
+              )
+            );
+            evalJson = pkgs.writeText "eval-barrier.json" (
+              builtins.toJSON {
+                agents = builtins.attrNames normalEval.config.launchd.user.agents;
+                pre_activation = normalEval.config.system.activationScripts.preActivation.text;
+                hm_resume_after = hmAct.deps;
+                hm_resume_text = hmAct.data;
+                plist_bundle = "__FROM_MANAGER__";
+                disabled_user_launch_agents_enabled_count = disabledEnabledCount;
+                disabled_canonical_sources = {
+                  "org.nixos.opencode-db-guard-watch" =
+                    "${disabledFilesEval.config.environment.userLaunchAgents."org.nixos.opencode-db-guard-watch.plist".source
+                    }";
+                  "org.nixos.opencode-db-backup-hourly" =
+                    "${disabledFilesEval.config.environment.userLaunchAgents."org.nixos.opencode-db-backup-hourly.plist".source
+                    }";
+                  "org.nixos.opencode-db-offsite" =
+                    "${disabledFilesEval.config.environment.userLaunchAgents."org.nixos.opencode-db-offsite.plist".source
+                    }";
+                };
+              }
+            );
+          in
+          pkgs.runCommandLocal "opencode-db-backup-barrier-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.python3
+              ];
+              exportReferencesGraph = [
+                "barrier-closure"
+                disabledMgr
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-db-pause-wrapper.sh $src/opencode-db-switch-barrier.py $src/opencode-db-switch-barrier.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-db-pause-wrapper.sh ./opencode-db-switch-barrier.py ./opencode-db-switch-barrier.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              bundle_path="$(grep -Eo '/nix/store/[^ '"'"'"]+-opencode-db-backup-plists' ${normalMgr}/bin/opencode-db-switch-barrier | head -n 1)"
+              [ -d "$bundle_path/plists" ]
+              python3 -I - ${evalJson} "$bundle_path" "$TMPDIR/eval-barrier.json" <<'PY'
+              import json, sys
+              d = json.load(open(sys.argv[1]))
+              d["plist_bundle"] = sys.argv[2]
+              json.dump(d, open(sys.argv[3], "w"))
+              PY
+              export EVAL_BARRIER_JSON="$TMPDIR/eval-barrier.json"
+              export EVAL_DISABLED_CLOSURE_GRAPH="$PWD/barrier-closure"
+              export EVAL_PAUSE_WRAPPER="${pauseWrapperBin}"
+              export EVAL_BARRIER_MANAGER="${normalMgr}/bin/opencode-db-switch-barrier"
+              export HARNESS_CHECK=1
+              bash ./opencode-db-switch-barrier.test.sh
               touch $out
             '';
         # #557: var-folders-clean.test.sh (the #553 test for clean.sh's

@@ -127,6 +127,7 @@ lib.recursiveUpdate {
             "mcpxConfig"
             "onFilesChange"
             "openchamberDeploy"
+            "opencodeBackupBarrierResume"
             "removeStaleNpmPlaywright"
             "setupLaunchAgents"
             "setupSidePulse"

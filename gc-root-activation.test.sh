@@ -72,6 +72,7 @@ expected_anchors=(
   mcpxConfig
   onFilesChange
   openchamberDeploy
+  opencodeBackupBarrierResume
   removeStaleNpmPlaywright
   setupLaunchAgents
   setupSidePulse

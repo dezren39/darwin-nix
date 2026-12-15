@@ -153,12 +153,10 @@ rec {
     # in that nixpkgs, and a different bun can lay node_modules out
     # differently and miss the fixed-output hash.
     openchamber = {
-      url = "github:developing-today-forks/openchamber/01a359c254a42bc19789cd985ce7aca0eed0edbc";
-      # Deploy both fork mains: OpenChamber's own lock still pins older
-      # OpenCode, so moving only OpenChamber would leave the server behind.
-      # Override only that nested input; retain its matching nixpkgs/Bun and
-      # mcpx-src chain rather than floating mcpx to code main independently.
-      inputs.opencode.url = "github:developing-today-forks/opencode/4ac262aec98007fd588bc9027e9c7fc1c236067b";
+      url = "github:developing-today-forks/openchamber/6588e06550b3b34a280db62d2bf7440e8c8a6b7b";
+      # Its own tested lock now carries the OpenCode Darwin hash repair.
+      # Consume that whole chain without a consumer override; retain the
+      # matching nixpkgs/Bun and mcpx rather than floating mcpx separately.
     };
     sidepulse-src = {
       url = "github:inteliwear/sidepulse/ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb";

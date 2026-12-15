@@ -131,8 +131,9 @@ let
         return 1
       fi
       size="$(/usr/bin/wc -c < "$1")"
-      IFS= read -r line < "$1" || true
-      if [ "$((size))" -ne 33 ] || [[ ! "$line" =~ ^[0-9a-f]{32}$ ]]; then
+      # read must succeed: it fails without a terminating newline, and bash
+      # drops NUL bytes, so "32 hex + NUL" would otherwise pass as 33 bytes.
+      if ! IFS= read -r line < "$1" || [ "$((size))" -ne 33 ] || [[ ! "$line" =~ ^[0-9a-f]{32}$ ]]; then
         oc_why="$1 is not exactly a 32-character lowercase hex nonce and a newline"
         return 1
       fi
@@ -301,6 +302,7 @@ let
     # later start (a launchd retry) finds no request and does not rotate.
     ${controlFns}
     unset OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS
+    injected_orig="''${OPENCHAMBER_INJECTED_ENV-}"
     if [ -n "''${OPENCHAMBER_INJECTED_ENV-}" ]; then
       injected=",$OPENCHAMBER_INJECTED_ENV,"
       while [[ "$injected" == *,OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS,* ]]; do
@@ -326,6 +328,12 @@ let
     if [ -e "$rotate" ] || [ -L "$rotate" ]; then
       oc_ctl_dir_ok "$ctl" || rotate_refused "$oc_why"
       oc_ctl_nonce "$rotate" || rotate_refused "$oc_why"
+      # A rotation needs the injected-name record to be a plain list of
+      # variable names, so stripping one name above is known to be exact.
+      # Normal starts (no request) keep tolerating whatever is there.
+      if [ -n "$injected_orig" ] && [[ ! "$injected_orig" =~ ^[A-Za-z_][A-Za-z0-9_]*(,[A-Za-z_][A-Za-z0-9_]*)*$ ]]; then
+        rotate_refused "OPENCHAMBER_INJECTED_ENV is not a comma-separated list of variable names"
+      fi
       claimed="$ctl/rotate-consumed-$oc_nonce"
       if [ -e "$claimed" ] || [ -L "$claimed" ]; then
         rotate_refused "$claimed already exists"
@@ -682,6 +690,11 @@ in
                 /bin/sleep 0.1
                 waited=$((waited + 1))
               done
+              # A loaded job's bootout error is reported even if the job is
+              # gone by now: it is not turned into a quiet success.
+              if [ "$bootout_rc" -ne 0 ]; then
+                defer_fail bootout "launchctl bootout $job exited $bootout_rc"
+              fi
             fi
             # The module's own key, never printed: written 0600 beside the
             # request and renamed into place.

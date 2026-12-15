@@ -508,6 +508,7 @@ prepare_case() { # $1 fixture root; $2 password text or missing; $3 previous mar
 #   FOREIGN_PID: unrelated pid owning port 3000 when PORT_OWNER_MODE=foreign (default 22457)
 #   DEPLOY_HTTP_CODE: HTTP status returned by curl once port has an owner (default 401; 000 simulates unresponsive)
 #   DISABLE_RC: exit code for launchctl disable/enable (default 0)
+#   BOOTOUT_RC: exit code for launchctl bootout, which still unloads (default 0)
 #   DEPLOY_DRY_RUN: 1 sets DRY_RUN and makes run() print instead of execute
 run_deploy_state() { # $1 root; $2 out file; $3 initial state
   local root=$1 out=$2 init_state=$3
@@ -530,6 +531,7 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
     FOREIGN_PID="${FOREIGN_PID:-22457}" \
     DEPLOY_HTTP_CODE="${DEPLOY_HTTP_CODE:-401}" \
     DISABLE_RC="${DISABLE_RC:-0}" \
+    BOOTOUT_RC="${BOOTOUT_RC:-0}" \
     DEPLOY_DRY_RUN="${DEPLOY_DRY_RUN:-0}" \
     bash -c '
       set -u
@@ -584,7 +586,7 @@ run_deploy_state() { # $1 root; $2 out file; $3 initial state
               echo unloaded > "$ROOT/job-state"
               rm -f "$ROOT/job-pid"
             fi
-            return 0
+            return "$BOOTOUT_RC"
             ;;
           bootstrap)
             if [ "$BOOTSTRAP_RC" -eq 0 ]; then
@@ -949,6 +951,20 @@ rc=$(STUCK_LOADED=1 run_deploy_state "$d3" "$work/defer-stuck.out" running)
   && grep -q 'deploy.defer-failed' "$d3/events.log" && ! grep -q 'deploy.deferred' "$d3/events.log"
 check "defer: bootout failure fails loudly and preserves the request" $?
 
+# D3b. Bootout unloads the job but exits non-zero: reported, not a quiet
+# success; request preserved.
+d3b="$work/defer-bootout-rc"
+prepare_case "$d3b" hunter2 "$d3b/start-script:$old_hash"
+ctl=$(make_ctl "$d3b"); n3b=$(new_nonce)
+make_marker "$ctl/defer-next-activation" "$n3b
+"
+rc=$(BOOTOUT_RC=5 run_deploy_state "$d3b" "$work/defer-bootout-rc.out" running)
+[ "$rc" -eq 1 ] && [ "$(cat "$d3b/job-state")" = unloaded ] \
+  && [ "$(cat "$ctl/defer-next-activation" 2>/dev/null)" = "$n3b" ] && [ ! -e "$ctl/deferred-activation" ] \
+  && [ ! -e "$ctl/deployed-key-$n3b" ] && grep -q 'deploy.defer-failed cause=bootout' "$d3b/events.log" \
+  && grep -q 'exited 5' "$work/defer-bootout-rc.out"
+check "defer: non-zero bootout of a loaded job fails even after it unloads" $?
+
 # D4. launchctl disable fails: same.
 d4="$work/defer-disable-fails"
 prepare_case "$d4" hunter2 "$d4/start-script:$old_hash"
@@ -986,6 +1002,7 @@ setup_extra_line() { make_marker "$1/defer-next-activation" "$(new_nonce)
 extra
 "; }
 setup_no_newline() { make_marker "$1/defer-next-activation" "$(new_nonce)"; }
+setup_nul_no_lf() { (umask 077 && printf '%s\0' "$(new_nonce)" > "$1/defer-next-activation"); }
 setup_mode_0644() { make_marker "$1/defer-next-activation" "$(new_nonce)
 "; chmod 644 "$1/defer-next-activation"; }
 setup_symlink() { make_marker "$2/elsewhere" "$(new_nonce)
@@ -1003,7 +1020,7 @@ setup_stale_rotate() { make_marker "$1/defer-next-activation" "$(new_nonce)
 "; }
 setup_barrier_only() { make_marker "$1/deferred-activation" "$(new_nonce)
 "; }
-for kind in bad_nonce short_nonce extra_line no_newline mode_0644 symlink dir_0755 both stale_key stale_rotate barrier_only; do
+for kind in bad_nonce short_nonce extra_line no_newline nul_no_lf mode_0644 symlink dir_0755 both stale_key stale_rotate barrier_only; do
   refusal_case "$kind" "setup_$kind" running
   check "defer: refuses ($kind) before touching links, launchd or markers" $?
 done
@@ -1184,15 +1201,33 @@ rsetup_bad_nonce() { make_marker "$1/rotate-next-start" "XYZ
 "; }
 rsetup_symlink() { make_marker "$2/elsewhere" "$(new_nonce)
 "; ln -s "$2/elsewhere" "$1/rotate-next-start"; }
+rsetup_nul_no_lf() { (umask 077 && printf '%s\0' "$(new_nonce)" > "$1/rotate-next-start"); }
 rsetup_mode_0644() { make_marker "$1/rotate-next-start" "$(new_nonce)
 "; chmod 644 "$1/rotate-next-start"; }
 rsetup_claim_exists() { local n; n=$(new_nonce); make_marker "$1/rotate-next-start" "$n
 "; make_marker "$1/rotate-consumed-$n" "$n
 "; }
-for kind in bad_nonce symlink mode_0644 claim_exists; do
+for kind in bad_nonce nul_no_lf symlink mode_0644 claim_exists; do
   rotate_refusal "$kind" "rsetup_$kind"
   check "rotate: refuses to start ($kind), request left in place" $?
 done
+
+for record in 'FOO,,BAR' 'FOO,bad-name' ',FOO' 'FOO,'; do
+  r="$work/rotate-injected-bad-$(printf '%s' "$record" | tr -c 'A-Za-z' _)"
+  prepare_start "$r" hunter2
+  ctl=$(make_ctl "$r"); rn=$(new_nonce)
+  make_marker "$ctl/rotate-next-start" "$rn
+"
+  rc=$(OPENCHAMBER_INJECTED_ENV="$record" run_start "$r" "")
+  [ "$rc" -eq 1 ] && [ ! -e "$r/exec.log" ] && [ "$(cat "$ctl/rotate-next-start" 2>/dev/null)" = "$rn" ] \
+    && [ ! -e "$ctl/rotate-consumed-$rn" ] && grep -q 'OPENCHAMBER_INJECTED_ENV' "$r/out"
+  check "rotate: malformed OPENCHAMBER_INJECTED_ENV ($record) refuses before the claim" $?
+done
+r="$work/rotate-injected-bad-normal"
+prepare_start "$r" hunter2
+rc=$(OPENCHAMBER_INJECTED_ENV='FOO,,bad-name' run_start "$r" "")
+[ "$rc" -eq 0 ] && grep -qx 'rotate=<unset>' "$r/exec.log"
+check "rotate: a malformed record does not block a normal start (no request)" $?
 
 # ---------------------------------------------------------------------------
 # 5. desktopLaunchBootstrap (one-shot /bin/sh login auto-open) behavioral tests

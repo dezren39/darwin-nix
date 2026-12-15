@@ -1058,6 +1058,23 @@ lib.recursiveUpdate {
     };
   };
 
+  # ControlUp Edge DX's CoreAgent (a root job outside this config) leaked to
+  # 58-62 GB, mostly compressed, in about 20 hours (Drewry, 2026-12-15). Every
+  # 15 minutes this restarts that one job only when its footprint passes 4 GiB,
+  # logging each restart to /var/log/controlup-kick.log.
+  # Tested by tests/controlup-memory-kick.sh.
+  launchd.daemons.controlup-memory-kick = {
+    serviceConfig = {
+      ProgramArguments = [
+        "/bin/bash"
+        "${./scripts/controlup-memory-kick.sh}"
+      ];
+      StartInterval = 900;
+      RunAtLoad = true;
+      StandardErrorPath = "/var/log/controlup-kick.err.log";
+    };
+  };
+
   # TODO: module launchd
   # `launchctl setenv` equivalent: reaches GUI and launchd-started processes,
   # which never source a shell profile -- OpenChamber.app among them.

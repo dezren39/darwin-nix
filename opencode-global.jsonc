@@ -13,7 +13,7 @@
   // and all; it was last copied on 2026-12-02. Check that it still matches:
   //   node .agents/skills/delegate/scripts/pools.mjs --diff opencode-global.jsonc
   //
-  // The live file's own header, kept verbatim:
+  // The live file's original header (caller-level compatibility updated below):
   // Copilot-machine pools — built 2026-11-16 from AA Intelligence Index v5.1
   // (score + time/task only; cost ignored). Each pool leg below is annotated
   // "AA <score> @ <minutes> min" from that index.
@@ -24,10 +24,10 @@
   //
   // HOW THE FORCING WORKS (verified in the fork, model-governance.ts /
   // model-resolver.ts): a target's own #variant pin beats the variant the pool
-  // was called with, at every called effort including no-effort calls. A pool
-  // whose targets are all pinned offers no levels of its own, so callers cannot
-  // pick an effort for it — every call runs exactly the list below. No remap
-  // tables are needed, and remapping to "" would not do this (that value does
+  // was called with, at every called effort including no-effort calls. Explicit
+  // low/medium/high levels keep callers compatible with D1's default medium;
+  // they do not change the pinned leaf efforts below. No remap tables are
+  // needed, and remapping to "" would not do this (that value does
   // not exist; a remap value is a variant id, or false to sit a level out).
   //
   // A pinned variant the model does not offer silently drops that leg from the
@@ -179,6 +179,7 @@
       // and keeps route_stats / route_adjust available to the agent; those
       // tools disappear when no route is at "agent" (model-route-autonomy.ts).
       "small": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/sol#low",          // AA 34.8 @ 1.9 min
           // "opencode-route/hydrogen#low",  // AA 26.9 @ 1.4 min
@@ -191,6 +192,7 @@
         }
       },
       "speed": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/terra#medium",        // AA 38.2 @ 2.8 min
           // "opencode-route/hydrogen#medium",  // AA 41.2 @ 3.8 min
@@ -203,6 +205,7 @@
         }
       },
       "scout": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/sol#medium",          // AA 46.4 @ 4.3 min
           // "opencode-route/hydrogen#medium",  // AA 41.2 @ 3.8 min
@@ -215,6 +218,7 @@
         }
       },
       "workhorse": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/opus#medium",       // AA 48.2 @ 6.9 min
           "opencode-route/sol#high",          // AA 50.3 @ 7.6 min
@@ -227,6 +231,7 @@
         }
       },
       "specialist": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/sol#xhigh",         // AA 52.5 @ 9.9 min
           "opencode-route/opus#xhigh",        // AA 57.4 @ 15.7 min
@@ -239,6 +244,7 @@
         }
       },
       "summit": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/carbon#high",       // AA 60.0 @ 32.1 min
           "opencode-route/opus#max",          // AA 59.1 @ 24.9 min
@@ -251,6 +257,7 @@
         }
       },
       "background": {
+        "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/carbon#medium",     // AA 58.3 @ 28.4 min
           "opencode-route/sol#max",           // AA 54.6 @ 22.9 min

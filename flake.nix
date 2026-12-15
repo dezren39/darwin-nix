@@ -396,16 +396,17 @@ rec {
               # Root both runtime inputs in this wrapper's closure. The switch
               # controller separately hash-guards the existing global plugin.
               ln -s "${./plugins/tool-definitions.ts}" "$out/libexec/opencode-tool-definitions.ts"
-              # Drewry/Lead Q23, 2026-12-14: local agent development servers are
-              # reachable, but LAN/link-local/cloud metadata remain denied. This
-              # flag belongs to OpenCode's wrapper, never the interactive shell.
+              # Drewry, 2026-12-15 08:03Z: disable the Code Mode destination
+              # restriction on this machine, including private/LAN/link-local
+              # and metadata addresses. Scope the operator opt-in to OpenCode's
+              # wrapper, never the interactive shell; no runtime fork is needed.
               makeShellWrapper ${pkgs.nodejs_24}/bin/node $out/bin/opencode \
                 --add-flags "$out/libexec/opencode-managed-cli.mjs" \
                 --set OPENCODE_MANAGED_CLI_TARGET "${opencode-unwrapped}/bin/opencode" \
                 --set OPENCODE_MANAGED_PS_BIN "${
                   if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
                 }" \
-                --set OPENCODE_CODEMODE_ALLOW_LOOPBACK 1 \
+                --set OPENCODE_CODEMODE_ALLOW_PRIVATE_NETWORK 1 \
                 --set TOOL_DEFINITIONS_DIR "${./tool-definitions}" \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \

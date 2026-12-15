@@ -437,6 +437,23 @@ class RootTests(Sandbox):
         with patch.object(root, 'checked'), self.assertRaisesRegex(RuntimeError, 'target is not current'):
             root.activate(self.args)
 
+    def test_retained_generation_preserves_generation_number_not_new_set(self):
+        self.args.target_generation = 300
+        (self.path / 'system-300-link').symlink_to(self.target)
+        calls = []
+        def checked(command, environment):
+            calls.append(list(map(str, command)))
+            if len(calls) == 1:
+                self.profile.unlink()
+                self.profile.symlink_to('system-300-link')
+            else:
+                self.current.unlink()
+                self.current.symlink_to(self.target)
+        with patch.object(root, 'checked', side_effect=checked):
+            root.activate(self.args)
+        self.assertEqual(calls[0][-2:], ['--switch-generation', '300'])
+        self.assertNotIn('--set', calls[0])
+
 
 if __name__ == '__main__':
     unittest.main()

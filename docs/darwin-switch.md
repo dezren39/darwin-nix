@@ -120,8 +120,8 @@ attempt the old fail-activation/install/retry sequence. A regular unmanaged
 | Rosetta | best effort on by default | same, separately logged; --skip-rosetta available |
 | Brew upgrades | on; retry postwork once; not activation | same default and one postwork retry; --skip-brew-upgrade available |
 | Xcode App Store/postwork | on; install/upgrade then select/license/first-launch | same default and warning policy; --skip-xcode available |
-| Service health | stable PID for 3s + HTTP/mcpx within shared HEALTH_TIMEOUT | same contract; bounded probes, explicit no-autostart mcpx from HOME; --skip-health available |
-| Retained generation | installed darwin-rebuild -G; skip postwork | exact retained closure, same root worker/guards; skip postwork; no credential/schema rollback implied |
+| Service health | stable PID for 3s + HTTP/mcpx within shared HEALTH_TIMEOUT; automatic stderr tail | same health contract; bounded probes, explicit no-autostart mcpx from HOME; failed job/inspection command instead of automatic stderr tail; --skip-health available |
+| Retained generation | installed darwin-rebuild -G; skip postwork | exact retained closure via nix-env --switch-generation (preserves N), same root worker/guards; skip postwork; no credential/schema rollback implied |
 | Events | service-event JSONL best effort + git markers | per-run log replaces script-level events/markers; service-owned events unchanged |
 | Cleanup | temporary input registrations removed | no registrations; retain logs/result roots for explicit operator cleanup |
 

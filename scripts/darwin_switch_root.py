@@ -162,7 +162,13 @@ def activate(args):
     custom = CUSTOM
     if custom.exists() and not custom.is_symlink():
         raise RuntimeError('/etc/nix/nix.custom.conf is unmanaged; review/move it explicitly before switching')
-    checked(['/nix/var/nix/profiles/default/bin/nix-env', '-p', PROFILE, '--set', target], env)
+    target_generation = getattr(args, 'target_generation', None)
+    if target_generation is not None:
+        if target_generation < 1 or (PROFILE.parent / f'system-{target_generation}-link').resolve(strict=True) != target:
+            raise RuntimeError('selected retained generation changed; nothing registered')
+        checked(['/nix/var/nix/profiles/default/bin/nix-env', '-p', PROFILE, '--switch-generation', target_generation], env)
+    else:
+        checked(['/nix/var/nix/profiles/default/bin/nix-env', '-p', PROFILE, '--set', target], env)
     checked([target / 'sw/bin/darwin-rebuild', 'activate'], env)
     if CURRENT.resolve(strict=True) != target or PROFILE.resolve(strict=True) != target:
         raise RuntimeError('activation returned zero but target is not current; manual recovery required')
@@ -173,6 +179,7 @@ def main():
     parser.add_argument('--system', required=True)
     parser.add_argument('--previous', required=True)
     parser.add_argument('--previous-generation', required=True, type=int)
+    parser.add_argument('--target-generation', type=int)
     args = parser.parse_args()
     if os.geteuid() != 0 or args.previous_generation < 1:
         raise RuntimeError('root and a positive previous generation required')

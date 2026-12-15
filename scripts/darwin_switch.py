@@ -508,8 +508,11 @@ def execute(args, runner, directory, run_id):
         with runner.log.phase('macfuse'):
             ensure_macfuse(runner, target)
     with runner.log.phase('activate'), activation_signals(runner.log):
-        runner.run(['/usr/bin/sudo', '-n', python, '-I', worker, '--system', target,
-                    '--previous', previous, '--previous-generation', str(generation)])
+        command = ['/usr/bin/sudo', '-n', python, '-I', worker, '--system', target,
+                   '--previous', previous, '--previous-generation', str(generation)]
+        if isinstance(args.activate_only, int):
+            command += ['--target-generation', str(args.activate_only)]
+        runner.run(command)
         if system_path(CURRENT) != target or system_path(PROFILE) != target:
             raise Refused('activation exited zero but target is not current; do not retry automatically')
         runner.log.emit(f'SWITCH CURRENT: {target}')

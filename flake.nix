@@ -393,6 +393,9 @@ rec {
               mkdir -p $out/bin $out/libexec
               ln -s ${opencode-unwrapped}/share $out/share
               cp ${./opencode-managed-cli.mjs} $out/libexec/opencode-managed-cli.mjs
+              # Root both runtime inputs in this wrapper's closure. The switch
+              # controller separately hash-guards the existing global plugin.
+              ln -s "${./plugins/tool-definitions.ts}" "$out/libexec/opencode-tool-definitions.ts"
               # Drewry/Lead Q23, 2026-12-14: local agent development servers are
               # reachable, but LAN/link-local/cloud metadata remain denied. This
               # flag belongs to OpenCode's wrapper, never the interactive shell.
@@ -403,6 +406,7 @@ rec {
                   if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
                 }" \
                 --set OPENCODE_CODEMODE_ALLOW_LOOPBACK 1 \
+                --set TOOL_DEFINITIONS_DIR "${./tool-definitions}" \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \
                 --run '${pkgs.coreutils}/bin/mkdir -p "$TMPDIR"'
@@ -906,6 +910,7 @@ rec {
             ''
               mkdir -p ./repo-src/plugins ./repo-src/.agents/skills
               cp -r $src/. ./repo-src/plugins/
+              cp $root/flake.nix ./repo-src/flake.nix
               cp -r $root/instructions $root/tool-definitions ./repo-src/
               cp -r $root/.agents/skills/delegate $root/.agents/skills/mcpx-scripts $root/.agents/skills/merge-first ./repo-src/.agents/skills/
               chmod -R u+w ./repo-src

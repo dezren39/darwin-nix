@@ -43,7 +43,8 @@ sounds/                Star Trek notification sounds (opencode-notifier); deploy
                        ~/.config/opencode/sounds by homeUser.nix (#2060)
 themes/                Active TUI theme (vibrant-ink.json)
 justfile               Task runner (rebuild, tidy, share, link-git, mcp logins)
-rebuild.sh r / simple-rebuild.sh s / clean(.sh)   Rebuild + cleanup scripts (each sets its nix PATH inline)
+rebuild.sh r / simple-rebuild.sh s / clean(.sh)   Python switch launchers + cleanup scripts (nix PATH inline)
+scripts/darwin_switch*.py    Host-driven guarded build/switch; docs/darwin-switch.md
 symlinker.sh           Large bash symlink manager (source for pkgs/symlinker)
 .aerospace.toml        AeroSpace tiling WM config
 mcpx.config.nix        Every MCP server, and how mcpx pools it

@@ -120,16 +120,9 @@ EOF
 chmod +x "$HOME_DIR/.nix-profile/bin/cp" "$HOME_DIR/.nix-profile/bin/mv" \
   "$HOME_DIR/.nix-profile/bin/rm"
 
-# --- rebuild.sh fixture -------------------------------------------------------
-REBUILD_WORK="$TMP_ROOT/rebuild"
-mkdir -p "$REBUILD_WORK"
-cp "$SELF_DIR/rebuild.sh" "$REBUILD_WORK/rebuild.sh"
-cat > "$REBUILD_WORK/simple-rebuild.sh" <<EOF
-#!/bin/sh
-echo "simple-rebuild.sh \$*" >> "$LOG"
-exit 0
-EOF
-chmod +x "$REBUILD_WORK/simple-rebuild.sh"
+# rebuild.sh now delegates to the Python controller. Its help, strict argument
+# validation, update ordering and zero-side-effect dry run are covered by
+# scripts/darwin_switch.test.py; retain all independent Zed backup tests here.
 
 # --- backup-zed.sh fixture ----------------------------------------------------
 BACKUP_WORK="$TMP_ROOT/backup"
@@ -163,61 +156,6 @@ expect_no_steps() { # expect_no_steps <desc>
     fail "$1 made step calls — log: $(cat "$LOG")"
   fi
 }
-
-# --- rebuild.sh: --help / -h --------------------------------------------------
-for arg in --help -h; do
-  : > "$LOG"
-  run_script "$REBUILD_WORK" rebuild.sh "$arg"
-  expect_rc "rebuild.sh $arg exits 0" 0
-  check "rebuild.sh $arg prints usage on stdout" \
-    grep -q "Usage: rebuild.sh" "$TMP_ROOT/out"
-  expect_no_steps "rebuild.sh $arg"
-done
-
-# --- rebuild.sh: unknown argument ---------------------------------------------
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh --bogus
-expect_rc "rebuild.sh --bogus exits 2" 2
-check "rebuild.sh --bogus is named on stderr" \
-  grep -q -- "--bogus" "$TMP_ROOT/err"
-check "rebuild.sh --bogus prints usage on stderr" \
-  grep -q "Usage: rebuild.sh" "$TMP_ROOT/err"
-expect_no_steps "rebuild.sh --bogus"
-
-# --- rebuild.sh: help followed by an extra argument (#1830) -------------------
-# The complete argument list is validated before help is honored: a help
-# flag plus anything else is a usage error naming the extra argument.
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh --help unexpected
-expect_rc "rebuild.sh --help unexpected exits 2" 2
-check "rebuild.sh --help unexpected names the extra argument on stderr" \
-  grep -q -- "unexpected" "$TMP_ROOT/err"
-check "rebuild.sh --help unexpected prints usage on stderr" \
-  grep -q "Usage: rebuild.sh" "$TMP_ROOT/err"
-expect_no_steps "rebuild.sh --help unexpected"
-
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh -h --bogus
-expect_rc "rebuild.sh -h --bogus exits 2" 2
-check "rebuild.sh -h --bogus names the extra argument on stderr" \
-  grep -q -- "--bogus" "$TMP_ROOT/err"
-check "rebuild.sh -h --bogus prints usage on stderr" \
-  grep -q "Usage: rebuild.sh" "$TMP_ROOT/err"
-expect_no_steps "rebuild.sh -h --bogus"
-
-# --- rebuild.sh: no-argument control ------------------------------------------
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh
-expect_rc "rebuild.sh no argument exits 0" 0
-if grep -q "^git " "$LOG"; then
-  fail "rebuild.sh no argument must not run git (a053a8e) — log: $(cat "$LOG")"
-else
-  echo "ok: rebuild.sh no argument runs no git command"
-fi
-check "rebuild.sh no argument runs nix flake update" \
-  grep -q "^nix .* flake update$" "$LOG"
-check "rebuild.sh no argument runs ./simple-rebuild.sh" \
-  grep -q "^simple-rebuild.sh" "$LOG"
 
 # --- backup-zed.sh: --help / -h ------------------------------------------------
 for arg in --help -h; do

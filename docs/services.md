@@ -70,13 +70,12 @@ should list nothing.
 A second app at `/Applications/OpenChamber.app` (version 2.1.0, installed by hand)
 is not managed by nix and goes stale.
 
-The terminal UI runs its own shared OpenCode service (`opencode serve --service`,
-state in `~/.local/state/opencode/service.json`), separate from OpenChamber's. The
-first terminal client starts it detached, in its own process group with no
-terminal, so closing that terminal does not stop it; it is reparented to launchd
-and has no idle exit (dezren39/darwin-nix#669).
-Both open the one database `~/.local/share/opencode/opencode.db` (`OPENCODE_DB`,
-forced by the wrapper in `flake.nix`).
+Terminal clients use the same managed server: since dezren39/darwin-nix#2558
+the default `opencode` CLI attaches to the OpenCode that OpenChamber
+manages instead of starting a separate shared service; see
+[`opencode-managed-cli.md`](opencode-managed-cli.md). Every OpenCode here opens
+the one database `~/.local/share/opencode/opencode.db` (`OPENCODE_DB`, forced by
+the wrapper in `flake.nix`).
 
 **Which OpenCode config is live.** `~/.config/opencode` links through
 `~/nix/.opencode` and `~/Documents/.opencode` to `~/.opencode`, so every OpenCode
@@ -195,6 +194,14 @@ contents are data: never sourced, evaluated or printed beyond the nonce.
   SIGHUP, run the readiness gate, or write `state/deployed`. A failure in any of
   those steps records `deploy.defer-failed` and leaves the request in place.
   Under `DRY_RUN` it only reports what it would do.
+  - The unload wait is short (50 checks 0.1 s apart, about 5 s) because the
+    controller is expected to have stopped OpenChamber already; a job that
+    takes longer to exit makes the deferral fail safe (request kept, nothing
+    started), as does a non-zero `launchctl bootout` exit.
+  - A failure after `deployed-key-<nonce>` was written leaves that file
+    behind, and the next deferral refuses it as stale. Before retrying, the
+    operator must inspect the control directory and remove or promote that
+    key deliberately; do not simply rerun the activation.
 - **Without a request or barrier** activation is unchanged.
 - **Rotation.** The pinned fork's runtime reads
   `OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true` once at boot and deletes it
@@ -205,16 +212,23 @@ contents are data: never sourced, evaluated or printed beyond the nonce.
   just before `exec`, renames a valid `rotate-next-start` to
   `rotate-consumed-<nonce>` (never over an existing claim, verified after the
   rename) and exports the flag to that one process (`agent.rotate-claimed`).
-  An invalid request, or one whose claim already exists, makes the start exit 1
-  with the request left in place (`agent.rotate-refused`). A later start finds
-  no request and does not rotate.
+  An invalid request, one whose claim already exists, or a malformed
+  `OPENCHAMBER_INJECTED_ENV` makes the start exit 1 with the request left in
+  place (`agent.rotate-refused`). A later start finds no request and does not
+  rotate.
 
 ### OpenCode (handover)
 
 When OpenChamber starts or reloads, it decides between adopting the recorded
-OpenCode and handing over to a new one, using
-`~/.config/openchamber/managed-opencode/state.json` (pid, port, binary, args,
-launch fingerprint, password, agent tool token). On a handover it starts the
+OpenCode and handing over to a new one, using the managed store
+`~/.config/openchamber/managed-opencode/store.json`: one document
+`{ schema_version: 2, generations: [...], handoffs: [...] }`. Each generation
+records `generation_id`, `pid`, `port`, `binary`, `args`, `fingerprint`,
+`state` (`starting`, `active`, `draining`, `closed`), the launch credentials
+(`password`, `agent_tool_token`) and `instance_dir`; closing a generation
+scrubs its credentials. `state.json` (and `draining.json`) are the retired v1
+files, read only once to migrate an older installation into the store
+(`managed-opencode-state.js` in the pinned fork). On a handover it starts the
 new OpenCode on its own port, sends new work there once it is healthy, and lets
 the old one finish running turns and event streams for up to 30 minutes
 (`DEFAULT_OPENCODE_DRAIN_GRACE_MS`, `draining-opencode.js`). If the new one
@@ -454,7 +468,7 @@ pids, ports, exit codes and store paths, never secrets.
 | openchamber-deploy | `deploy.restart`, `deploy.start-failed`, `deploy.recover`, `deploy.recover-failed`, `deploy.opencode-handover`, `deploy.unchanged` | what the switch decided for OpenChamber, with `cause` (`first-deploy`, `start-script-changed`, `ui-password-changed`, `opencode-changed`, or for down-job recovery `not-running`, `parked`, `unloaded`); `deploy.start-failed` means the start failed, the deployed marker was not updated, and the next activation retries |
 | openchamber-deploy | `deploy.deferred`, `deploy.defer-refused`, `deploy.defer-failed` | a [deferred activation](#deferred-activation) completed (`nonce`), was refused before any change (`cause`: `invalid-control-dir`, `invalid-request`, `stale-markers`, `interrupted`), or failed part-way with the request left in place (`cause`: `disable`, `bootout`, `pending-key`, `barrier`) |
 | openchamber-agent, mcpx-agent | `agent.start`, `agent.no-ui-password` | the agent's start script ran (`pid`, store path), or exited waiting for sops-nix UI password |
-| openchamber-agent | `agent.rotate-claimed`, `agent.rotate-refused` | the start script claimed a credential-rotation request (`nonce`), or refused to start because the request was invalid or already claimed |
+| openchamber-agent | `agent.rotate-claimed`, `agent.rotate-refused` | the start script claimed a credential-rotation request (`nonce`), or refused to start because the request was invalid or already claimed, or `OPENCHAMBER_INJECTED_ENV` was malformed |
 
 Limits:
 - It samples, so a connection shorter than about 5 s may never be seen.
@@ -502,18 +516,24 @@ Limits:
   no trailing newline, so zsh prints a `%` after it; copy it with `sops -d
   --extract '["openchamber_ui_password"]' secrets/openchamber.yaml | pbcopy`.
   Changing it restarts OpenChamber (deploy key).
-- **Managed OpenCode password and OpenChamber's agent tool token:** in
-  `~/.config/openchamber/managed-opencode/state.json`. The server only listens on
+- **Managed OpenCode password and OpenChamber's agent tool token:** in the
+  active generation of `~/.config/openchamber/managed-opencode/store.json`
+  ([OpenCode (handover)](#opencode-handover)). The server only listens on
   loopback, and the token is only accepted from same-machine addresses
   (`agent-tool/runtime.js`). Both are **reused** across OpenChamber restarts on
   purpose, so the running OpenCode can be adopted
   (`ensureLocalOpenCodeServerPassword({ reusePassword })` in
   `auth-state-runtime.js`; `createChildEnv({ reuseToken })` in
   `agent-tool/runtime.js`). A restart does not rotate them.
-  - To rotate (worked out from the code, not yet tested):
-    1. `launchctl bootout gui/$(id -u)/org.nixos.openchamber`.
-    2. Stop the OpenCode whose pid is in that file. This interrupts running turns.
-    3. Delete the file.
-    4. `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.nixos.openchamber.plist`;
-       OpenChamber starts a new OpenCode with new values.
-  - Never print that file. Read only its key names.
+  - To rotate them on the running agent, with the operator's approval to
+    interrupt running turns: `openchamber rotate-credentials --port 3000`. For
+    this foreground instance it stops the server, and launchd (`KeepAlive`)
+    starts it again with fresh credentials
+    (`bin/lib/commands-lifecycle.ts:580-706` in the pinned fork). It rotates
+    nothing when no instance is running ("No running OpenChamber instances"),
+    so it cannot rotate a stopped agent.
+  - During a controlled switch, rotation goes through the
+    [deferred activation](#deferred-activation) markers (`rotate-next-start`)
+    instead.
+  - Do not delete or edit the store, or the retired `state.json`, by hand.
+    Never print either file. Read only its key names.

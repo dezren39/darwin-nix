@@ -45,6 +45,12 @@ def positive(value):
     return int(normalized)
 
 
+def store_python_command(repo):
+    # The caller can be code's justfile rather than the Nix checkout. Never
+    # suggest .#darwin-switch in that unrelated current working directory.
+    return shlex.join(['nix', 'run', str(repo) + '#darwin-switch', '--', '--repo', str(repo), '--activate-only'])
+
+
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
     parser.add_argument('-h', '--help', action='store_true')
@@ -213,45 +219,60 @@ class Runner:
             raise Refused(f'{Path(str(command[0])).name} failed (exit {result.returncode}; captured output withheld)')
         return result
 
-    def run(self, command, *, monitor=False, env=None):
+    def run(self, command, *, monitor=False, env=None, activation=False):
         self.log.emit('$ ' + shlex.join([str(x) for x in command]))
         child = subprocess.Popen([str(x) for x in command], cwd=self.repo, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
+                                 start_new_session=activation)
         formatter = None
         output_error = None
         try:
             output = child.stdout
             if monitor:
-                formatter = subprocess.Popen(['nom', '--json'], stdin=output, stdout=subprocess.PIPE,
-                                             stderr=subprocess.STDOUT, start_new_session=True)
-                output.close()
-                output = formatter.stdout
+                # Render nom directly to the terminal, but log human-readable
+                # Nix events from its INPUT. Recording its animated screen
+                # redraws produces megabytes of cursor-control spam, not a log.
+                formatter = subprocess.Popen(['nom', '--json'], stdin=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT)
+            formatter_input_failed = False
             with output:
-                while data := output.read1(65536):
+                while data := (output.readline() if monitor else output.read1(65536)):
+                    if formatter and not formatter_input_failed:
+                        try:
+                            formatter.stdin.write(data)
+                            formatter.stdin.flush()
+                        except (OSError, ValueError):
+                            formatter_input_failed = True  # Keep draining Nix.
                     # Preserve the pipe reader even if disk/Terminal output
                     # fails. Closing it mid-activation can SIGPIPE a root child;
                     # waiting without draining can deadlock on a full pipe.
                     if output_error is None:
                         try:
-                            text = data.decode(errors='replace')
+                            text = readable_nix_event(data) if monitor else data.decode(errors='replace')
                             self.log.file.write(text)
-                            sys.stdout.write(text)
-                            sys.stdout.flush()
+                            if not monitor:
+                                sys.stdout.write(text)
+                                sys.stdout.flush()
                         except (OSError, ValueError) as error:
                             output_error = error
+            if formatter:
+                with contextlib.suppress(OSError, ValueError):
+                    formatter.stdin.close()
             code = child.wait()
             pretty_code = formatter.wait() if formatter else 0
         except BaseException:
             # Includes a missing/broken nom executable after Nix was spawned.
             # Drain whichever output stream still exists before waiting.
-            drain = formatter.stdout if formatter else child.stdout
+            drain = child.stdout
             if drain is not None and not drain.closed:
                 try:
                     while drain.read1(65536):
                         pass
                 finally:
                     drain.close()
+            if formatter:
+                with contextlib.suppress(OSError, ValueError):
+                    formatter.stdin.close()
             if child.poll() is None:
                 child.wait()
             if formatter and formatter.poll() is None:
@@ -260,8 +281,25 @@ class Runner:
         if output_error is not None:
             raise Refused('command output/logging failed; child was drained and reaped, not killed or retried') from output_error
         self.log.emit(f'exit: {code}' + (f'; nom: {pretty_code}' if formatter else ''))
-        if code or pretty_code:
+        if code or pretty_code or formatter_input_failed:
             raise Refused(f'{Path(str(command[0])).name} exited {code}; nom exited {pretty_code}; no automatic retry')
+
+
+def readable_nix_event(data):
+    text = data.decode(errors='replace')
+    if text.startswith('@nix '):
+        try:
+            event = json.loads(text[5:])
+            # Progress counters are numeric; textual messages/build log fields
+            # are useful durable evidence, unlike nom's repeatedly drawn frame.
+            values = [event.get('msg'), event.get('text')]
+            values += [value for value in event.get('fields', []) if isinstance(value, str)]
+            text = '\n'.join(value for value in values if isinstance(value, str) and value)
+            if text:
+                text += '\n'
+        except (ValueError, TypeError, AttributeError):
+            pass  # Preserve an unrecognized line rather than silently lose it.
+    return re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
 
 
 def refresh_token(runner, home):
@@ -460,10 +498,10 @@ def execute(args, runner, directory, run_id):
                 raise Refused('Xcode license pending; run sudo xcodebuild -license accept in Terminal, then retry')
         with runner.log.phase('build'):
             result = directory / ('result-' + run_id)
-            monitor = bool(shutil.which('nom'))
-            runner.log.emit('build output: nix-output-monitor' if monitor else 'build output: Nix (nom unavailable)')
+            monitor = bool(shutil.which('nom')) and sys.stdout.isatty()
+            runner.log.emit('build output: nix-output-monitor; log: readable Nix events' if monitor else 'build output: plain Nix (batch output or nom unavailable)')
             command = ['nix', '--extra-experimental-features', 'nix-command flakes', 'build',
-                       f'.#darwinConfigurations.{hostname}.system', '--keep-going', '--out-link', result]
+                       f'.#darwinConfigurations.{hostname}.system', '--keep-going', '--print-build-logs', '--out-link', result]
             if monitor:
                 command += ['--log-format', 'internal-json', '-v']
             runner.run(command, monitor=monitor)
@@ -491,7 +529,7 @@ def execute(args, runner, directory, run_id):
             raise Refused('less than 8 GB free in /nix/store (controller safety floor); no activation attempted')
         python = Path(sys.executable).resolve(strict=True)
         if not str(python).startswith('/nix/store/'):
-            raise Refused('activation requires a Nix-store Python; use nix run .#darwin-switch -- --repo "$PWD" --activate-only')
+            raise Refused('activation requires a Nix-store Python; run: ' + store_python_command(args.repo))
         source = Path(__file__).with_name('darwin_switch_root.py')
         worker = Path(runner.capture(['nix', '--extra-experimental-features', 'nix-command', 'store', 'add-path', source]).stdout.strip())
         if not str(worker).startswith('/nix/store/') or not worker.is_file():
@@ -512,7 +550,7 @@ def execute(args, runner, directory, run_id):
                    '--previous', previous, '--previous-generation', str(generation)]
         if isinstance(args.activate_only, int):
             command += ['--target-generation', str(args.activate_only)]
-        runner.run(command)
+        runner.run(command, activation=True)
         if system_path(CURRENT) != target or system_path(PROFILE) != target:
             raise Refused('activation exited zero but target is not current; do not retry automatically')
         runner.log.emit(f'SWITCH CURRENT: {target}')

@@ -27,7 +27,12 @@ One private `0600` log per real run lives in `~/Library/Logs/darwin-switch/`
 (directory `0700`). Each phase has a name, elapsed time, command and original
 exit status. `nom --json` formats Nix's internal-json stream when installed;
 otherwise raw Nix output remains visible. **Both Nix and nom must succeed**.
-The package and next system include nix-output-monitor.
+The package and next system include nix-output-monitor. Animated nom output is
+used only for an interactive terminal; the log records readable Nix input events,
+not screen-redraw escape sequences. Batch/agent runs use plain Nix build logs.
+Build children share the controller's signal group, so cancellation/deadlines
+also stop its build client/formatter; only approved activation is isolated from
+terminal interrupts.
 
 Every build gets a unique out-link beside its log. Only a link produced by this
 invocation can become `./result`; failed/zero-exit-without-output builds never

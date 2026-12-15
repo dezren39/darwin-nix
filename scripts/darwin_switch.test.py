@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import shlex
 import sys
 import tempfile
 import unittest
@@ -36,6 +37,11 @@ class Sandbox(unittest.TestCase):
 
 
 class ParserTests(Sandbox):
+    def test_store_python_recovery_command_anchors_source_not_callers_cwd(self):
+        repo = Path('/Users/fixture/review with spaces')
+        self.assertEqual(shlex.split(switch.store_python_command(repo)),
+                         ['nix', 'run', str(repo) + '#darwin-switch', '--', '--repo', str(repo), '--activate-only'])
+
     def test_conflicts_and_repeated_activation_before_effects(self):
         # Oracle: legacy privilege contract (#1149), not argparse internals.
         for argv in [
@@ -176,6 +182,33 @@ class GuardTests(Sandbox):
 
 
 class RunnerTests(Sandbox):
+    def test_build_children_share_controller_signal_group_but_activation_does_not(self):
+        runner = switch.Runner(self.path, self.log)
+        for activation in (False, True):
+            runner.run([sys.executable, '-I', '-c', 'import os; print("own-group=" + str(os.getpgrp() == os.getpid()))'], activation=activation)
+        contents = (self.path / 'run.log').read_text()
+        self.assertIn('own-group=False\n', contents)
+        self.assertIn('own-group=True\n', contents)
+
+    def test_nom_input_events_become_readable_logs_not_screen_redraws(self):
+        event = b'@nix {"action":"msg","level":0,"msg":"\\u001b[31mbuild failed\\u001b[0m"}\n'
+        self.assertEqual(switch.readable_nix_event(event), 'build failed\n')
+        self.assertEqual(switch.readable_nix_event(b'@nix {"action":"result","fields":[1,2,3]}\n'), '')
+        self.assertEqual(switch.readable_nix_event(b'plain diagnostic\n'), 'plain diagnostic\n')
+
+    def test_monitor_pipeline_logs_input_diagnostics_not_formatter_frames(self):
+        runner = switch.Runner(self.path, self.log)
+        nom = self.path / 'nom'
+        nom.write_text(f'#!{sys.executable}\nimport sys\nsys.stdin.buffer.read()\nprint("formatter-screen-frame")\n')
+        nom.chmod(0o700)
+        event = '@nix ' + json.dumps({'action': 'msg', 'msg': '\x1b[31museful build diagnostic\x1b[0m'})
+        with patch.dict(os.environ, PATH=str(self.path)):
+            runner.run([sys.executable, '-I', '-c', 'import sys; print(sys.argv[1])', event], monitor=True)
+        contents = (self.path / 'run.log').read_text()
+        self.assertIn('useful build diagnostic\n', contents)
+        self.assertNotIn('\x1b', contents)
+        self.assertNotIn('formatter-screen-frame', contents)
+
     def test_native_brew_prefix_on_both_mac_architectures(self):
         with patch.object(switch.os, 'access', return_value=True), patch.object(Path, 'is_file', return_value=True):
             for arch, expected in [('arm64', '/opt/homebrew/bin/brew'), ('x86_64', '/usr/local/bin/brew')]:

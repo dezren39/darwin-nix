@@ -376,8 +376,8 @@ survives.
 
 ## The post-switch health check
 
-`check_services` in `simple-rebuild.sh` runs last in `phase_activate`, after the
-generation is recorded. For each entry in `health_services`, the agent must keep
+`health` in `scripts/darwin_switch.py` runs last, after exact-current activation
+is logged (see [the Python switch policy](darwin-switch.md)). Each agent must keep
 the same pid across two samples 3 s apart, and its check must pass:
 
 - `org.nixos.openchamber`: `http://127.0.0.1:3000/` answers with any status. 401
@@ -386,16 +386,17 @@ the same pid across two samples 3 s apart, and its check must pass:
   only if a daemon is on the socket the CLI computes, so a daemon on a stale
   socket fails it.
 - **Explicit exception — `org.nixos.opencode-litestream`:** intentionally **not**
-  in `health_services`. It is opt-in (`services.opencode.litestream.enable`,
+  in the health list. It is opt-in (`services.opencode.litestream.enable`,
   default `false`), its startup script intentionally sleeps 60 s on capacity,
   mount, or guard refusal (which would falsely satisfy a 3 s PID-stability `-`
   check), and coupling app deploys to backup disk headroom would block urgent
   OpenChamber/OpenCode/mcpx switches. Backup activation, restore verification,
   and remote cloud upload proof are checked separately outside `just switch`.
 
-All agents share `HEALTH_TIMEOUT` seconds (default 60). On failure it prints
-launchd's state, program and last exit code plus the tail of the agent's stderr
-log, and `just switch` exits non-zero. Rollbacks skip it. One-shot agents
+All agents share `HEALTH_TIMEOUT` seconds (default 60). On failure it names the
+failed job and the `launchctl print` command to inspect; `just switch` exits
+non-zero while explicitly reporting the system is already current. Generation
+selection skips it. One-shot agents
 (`KeepAlive = false`, such as colima) do not belong in the list.
 
 A passing `just build` tests none of this. Activation scripts, launchd agents and

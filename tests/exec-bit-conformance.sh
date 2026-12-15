@@ -78,15 +78,11 @@ pkgs/brew-repair/brew-repair.test.sh
 pkgs/opencode-share/opencode-share.sh
 pkgs/opencode-share/opencode-share.test.sh
 rebuild-backup-zed.test.sh
-rebuild-staging.test.sh
 rebuild.sh
 search.sh
 search.test.sh
 scripts/controlup-memory-kick.sh
-simple-rebuild-phase-build.test.sh
-simple-rebuild-token-race.test.sh
 simple-rebuild.sh
-simple-rebuild.test.sh
 spotlight-exclude-artifacts.test.sh
 symlink-scripts.test.sh
 symlinker.sh

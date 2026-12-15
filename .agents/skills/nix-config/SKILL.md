@@ -20,16 +20,14 @@ breakdown; this skill is the fast path.
 
 - `just rebuild` / `./rebuild.sh` / `./r` — flake update + switch.
 - `just switch` / `./simple-rebuild.sh` / `./s` — switch only (no flake update).
-- `just build` — build only, no sudo, commits a build marker. While iterating on a
-  failing build use `just build-no-commit` (alias `build-only`; passes
-  `--no-commit`), then finish with one `just build` to commit.
-- `just switch` builds as you (`nix build`; it fails if nix exits 0 without
-  producing `./result`), activates as root (`sudo ./result/sw/bin/darwin-rebuild
-switch`), fixes repo ownership, commits empty markers (hostname + build store
-  path, then generation), and ends by checking that every long-running launchd
-  agent listed in `health_services` in `simple-rebuild.sh` keeps one pid for 3 s
-  and answers its URL; otherwise the switch exits non-zero. Add new long-running
-  agents to that list.
+- `just build` / `just build-no-commit` (alias `build-only`) — build only, strictly
+  no sudo. Private per-run logs replace git markers; `--no-commit` stays accepted.
+- `just switch` / `./s` delegates to `scripts/darwin_switch.py`: unique fresh build
+  result, guarded exact-build root activation, separately logged default-on
+  token/Brew/Xcode phases and final service health. No git staging/commits or
+  ownership rewrites. Read **`docs/darwin-switch.md` before changing or using the
+  switch flow**: it owns flags, log paths, legacy/manifest identity checks,
+  refusal/recovery rules and the OpenCode-replacement deploy-lane boundary.
 - **A passing build tests nothing that runs at activation.** `just build` never
   runs `home.activation.*`, `system.activationScripts` / `postActivation`, or
   (re)starts launchd agents; only `just switch` does, and that needs sudo and the
@@ -69,7 +67,7 @@ Where things go:
 - Flake input hygiene is maintained by **flake-tidy** — after touching `flake.nix`
   inputs run `just tidy` (or `just tidy-check` in CI). Prefer `follows` over new
   duplicate nixpkgs; the `nixpkgs-hoisted*` inputs exist for this.
-- Commits: rebuild scripts auto-commit; only commit manually when asked.
+- Commits: rebuild scripts do not commit; only commit manually when asked.
 - License headers: `SPDX-License-Identifier: MIT OR Apache-2.0`.
 
 ## Custom packages (`pkgs/`)

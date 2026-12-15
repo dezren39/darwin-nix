@@ -374,6 +374,42 @@ let
   '';
 in
 {
+  # Global sw/bin/openchamber is NOT this overridden service package. Export
+  # immutable restart/replacement identities so the generic switch controller
+  # cannot mistake unchanged CLI wrappers for an unchanged running service.
+  # Older generations use a strict immutable-artifact comparison instead;
+  # missing/ambiguous evidence deliberately requires the reviewed deploy lane.
+  environment.etc."darwin-switch-identities.json".text = builtins.toJSON {
+    schema = 1;
+    servicePackage = toString openchamber;
+    startScript = toString start;
+    opencodePackage = toString ocPkgs.opencode;
+    desktopPackage = toString openchamber-desktop;
+    statePath = state;
+    deployHash =
+      builtins.hashString "sha256"
+        config.home-manager.users.${user}.home.activation.openchamberDeploy.data;
+    launchdHash = builtins.hashString "sha256" (
+      builtins.toJSON config.launchd.user.agents.openchamber.serviceConfig
+    );
+    desktopLaunchdHash = builtins.hashString "sha256" (
+      builtins.toJSON config.launchd.user.agents.openchamber-desktop.serviceConfig
+    );
+    # Hash the EFFECTIVE secret configuration, not this repo's default source
+    # file: host overrides can select a different encrypted input/key/job.
+    effectiveSecretHash = builtins.hashString "sha256" (
+      builtins.toJSON config.home-manager.users.${user}.sops.secrets.openchamber_ui_password
+    );
+    sopsLaunchdHash =
+      let
+        jobs = lib.filterAttrs (
+          name: _: lib.hasInfix "sops" name
+        ) config.home-manager.users.${user}.launchd.agents;
+      in
+      assert builtins.attrNames jobs != [ ];
+      builtins.hashString "sha256" (builtins.toJSON jobs);
+  };
+
   # nix-darwin links it into /Applications/Nix Apps; mac-app-util adds the
   # Launchpad/Spotlight trampoline. At login, org.nixos.openchamber-desktop
   # opens it once after the server answers, supplying attach-only variables via

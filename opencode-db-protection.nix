@@ -7,63 +7,53 @@
 # the running server logged malformed/I/O errors, and a later start came up
 # on a damaged/small file). Each layer covers a failure the others do not:
 #
-#   1. opencode-db-guard-watch (every 5 min): detects damage (new malformed/
-#      I/O error lines streamed without SIGPIPE, missing/0-byte/unreadable DB,
-#      missing session_v2, 0 native sessions without explicit accept, or
-#      session_v2 collapse below high-water mark), writes QUARANTINE atomically
-#      FIRST (before capture-dir creation), preserves damaged files best-effort
-#      by APFS clone into backup/incident-<ts>/, takes an APFS snapshot,
-#      requests configured writer shutdown (SIGTERM -- reported truthfully,
-#      not a guaranteed freeze; cloning+snapshot run first), and alerts.
-#      Serialized with kernel fcntl.flock advisory locks. Uses Nix sqlite3
-#      (Apple's /usr/bin/sqlite3 -readonly fails on idle WAL DBs without -shm).
+#   0. Durable all-switch backup barrier (opencode-db-switch-barrier +
+#      opencode-db-pause-wrapper): EVERY Nix switch (including ordinary `./s`)
+#      pauses the exact three timed jobs (guard-watch, backup-hourly, offsite)
+#      in system.activationScripts.preActivation BEFORE nix-darwin's userLaunchd
+#      (`load -w`) and Home Manager's `openchamberDeploy` app stop/restart.
+#      Each of the three job entry wrappers checks the private fail-closed
+#      PAUSED marker BEFORE opening SQLite, so `load -w` or interval fires
+#      during activation cannot touch the database. The synchronous OpenChamber
+#      start gate (`opencode-db-guard gate`) is NOT paused and stays before
+#      credential rotation. Home Manager's `opencodeBackupBarrierResume` runs
+#      after `openchamberDeploy`: deferred activations leave jobs paused until
+#      explicit verified resume; ordinary switches resume ONLY after proving
+#      the selected expected Core build, PID/start birth/ancestry, sole DB
+#      ownership (+ owner.json sidecar when supported), and authenticated
+#      GET /api/info identity. Canonical 3 plist sources remain rooted in
+#      `canonicalPlistBundle` -> `barrierManager` even under legacy
+#      `environment.userLaunchAgents."<label>.plist".enable = false`.
+#   1. opencode-db-guard-watch (every 5 min): detects damage, writes QUARANTINE
+#      atomically FIRST, preserves damaged files best-effort by APFS clone,
+#      takes an APFS snapshot, requests configured writer shutdown (SIGTERM),
+#      and alerts. Serialized with kernel fcntl.flock advisory locks. Uses Nix
+#      sqlite3 (Apple's /usr/bin/sqlite3 -readonly fails on idle WAL DBs).
 #   2. Start gate (openchamber.nix start script and optional Litestream job):
-#      always verifies the DB even with no prior watermark -- refuses while
-#      quarantined or while the database is missing, 0-byte, non-SQLite,
-#      missing session_v2, holds 0 native sessions without explicit accept, or
-#      is below its high-water mark. Missing gate binary fails closed.
+#      always verifies the DB even with no prior watermark; missing gate binary
+#      fails closed.
 #   3. Litestream (OPTIONAL, default OFF via services.opencode.litestream.enable):
-#      decouples app deploys from Litestream capacity and activation. When
-#      explicitly enabled, replicates committed WAL changes into the local
-#      OneDrive FileProvider folder (opencode-backup/litestream) under umask 077.
-#      Note: local OneDrive folder write is NOT proof of remote cloud upload,
-#      and Files On-Demand eviction can be re-hydrated by Litestream compaction
-#      and snapshots. Restore granularity is coarse outside the 1 h L0 window
-#      (30 s, 5 m, 1 h compaction levels and daily 24 h snapshots held 168 h).
-#      Startup refuses if either replica or DB/meta volume cannot cover the
-#      conservative multi-copy Litestream 0.5.18 budget + 20 GiB reserve.
-#      Intentionally omitted from simple-rebuild.sh's unconditional app
-#      health_services gate (see docs/services.md for the explicit exception).
-#   4. Hourly read-only proven backup (opencode-db-snapshot.py: fcntl.flock
+#      decouples app deploys from Litestream capacity and activation; omitted
+#      from simple-rebuild.sh's unconditional app health_services gate.
+#   4. Hourly read-only proven backup (opencode-db-snapshot.py): fcntl.flock
 #      serialized, mode=ro SQLite online backup API + independent reopen
-#      quick_check + required native session_v2 / session_message / session_part
-#      & legacy/migration counts + positive session_v2 + proof.json committed
-#      LAST), newest 6 proven UTC sets kept; refuses if free space is below
-#      full output + 20 GiB reserve. Legacy manual opencode-db-backup.sh is
-#      left untouched.
+#      quick_check + native tables + proof.json committed LAST; newest 6 kept.
 #   5. APFS local snapshots: existing operator-owned `local.apfs-snapshot-hourly`
-#      remains preserved and persistent across login; no duplicate
-#      `org.nixos.apfs-snapshot-hourly` agent is created.
-#   6. Six-hourly local OneDrive DB staging export: newest proven UTC backup
-#      (shared strict proof.json validator), gated by free space >= source +
-#      20 GiB reserve, verified by producer exit status + zstd -t + tar -tf
-#      before atomic rename, newest 28 job-owned UTC archives kept (pruned
-#      only on successful publish). Scheduled job exports ONLY the proven DB
-#      archive (no broad --state-path of config/lead dirs that may contain
-#      plaintext credentials such as ui-password until an explicit allowlist or
-#      encryption is reviewed). Local OneDrive staging is not remote upload proof.
-#
-# The guard is installed on the system path so callers use the stable
-# /run/current-system/sw/bin/opencode-db-guard (no store path in OpenChamber's
-# start script, which is its deploy key).
-{
+#      remains preserved; no duplicate `org.nixos.apfs-snapshot-hourly` agent.
+#   6. Six-hourly local OneDrive DB staging export: proven DB archive only
+#      (no broad --state-path of config/lead dirs), reserve-checked, verified
+#      before atomic rename, newest 28 UTC archives kept.
+args@{
   config,
   pkgs,
   lib,
   ...
 }:
 let
+  inputs = args.inputs or null;
+  system = args.system or pkgs.stdenv.hostPlatform.system;
   cfg = config.services.opencode.litestream;
+  barrierCfg = config.services.opencode.backupBarrier;
   user = config.system.primaryUser;
   home = config.users.users.${user}.home;
   db = "${home}/.local/share/opencode/opencode.db";
@@ -71,17 +61,53 @@ let
   offsiteRoot = "${oneDrive}/opencode-backup";
   logDir = "${home}/Library/Logs";
 
+  selectedOpencode =
+    if
+      inputs != null
+      && inputs ? self
+      && inputs.self ? packages
+      && inputs.self.packages ? ${system}
+      && inputs.self.packages.${system} ? opencode
+    then
+      inputs.self.packages.${system}.opencode
+    else
+      null;
+
+  selectedOpencodeSrc =
+    if
+      inputs != null
+      && inputs ? openchamber
+      && inputs.openchamber ? inputs
+      && inputs.openchamber.inputs ? opencode
+    then
+      inputs.openchamber.inputs.opencode
+    else
+      null;
+
+  managedBackupLabels = [
+    "org.nixos.opencode-db-guard-watch"
+    "org.nixos.opencode-db-backup-hourly"
+    "org.nixos.opencode-db-offsite"
+  ];
+
   waitExec = [
     "/bin/sh"
     "-c"
     (builtins.readFile ./launchd-wait-exec.sh)
   ];
 
+  # Dependency-free entry wrapper for the exact 3 timed jobs. Has ZERO
+  # reference to barrierManager or canonicalPlistBundle so the Nix DAG is
+  # strictly acyclic: pauseWrapper -> plists -> canonicalPlistBundle -> barrierManager.
+  pauseWrapper = pkgs.runCommandLocal "opencode-db-pause-wrapper" { } ''
+    mkdir -p $out/bin
+    cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
+    chmod +x $out/bin/opencode-db-pause-wrapper
+  '';
+
   # Requests graceful shutdown (SIGTERM) of configured writers on a genuine
   # incident. Checks whether optional org.nixos.opencode-litestream is loaded
   # before signaling it so disabled Litestream does not report a spurious error.
-  # SIGTERM is not a guaranteed instantaneous freeze; operators must still
-  # verify zero holders with lsof before any file swap.
   stopWriters = pkgs.writeShellScript "opencode-db-stop-writers" ''
     uid="$(/usr/bin/id -u)"
     rc=0
@@ -92,10 +118,6 @@ let
     exit "$rc"
   '';
 
-  # Bake default Nix sqlite3, python3, shared proof/lock helper, and
-  # event/alert/stop hooks into the installed guard wrapper with --set-default
-  # so every caller (OpenChamber's start gate, manual CLI runs, launchd agents)
-  # gets real defaults while isolated tests can override any seam.
   guard = pkgs.runCommandLocal "opencode-db-guard" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
     mkdir -p $out/bin $out/libexec
     cp ${./opencode-db-guard.sh} $out/libexec/opencode-db-guard.sh
@@ -130,17 +152,11 @@ let
     OPENCODE_DB_GUARD_PYTHON = "${pkgs.python3}/bin/python3";
     OPENCODE_DB_GUARD_EVENT_CMD = "/run/current-system/sw/bin/service-event";
     OPENCODE_DB_GUARD_STOP_CMD = "${stopWriters}";
-    # The Lead's Teams bridge (outside this repo): alerts reach Drew's phone.
-    # The guard only runs it when it exists and is executable.
     OPENCODE_DB_GUARD_ALERT_CMD = "${home}/.local/share/opencode/lead/teams-chat/send";
   };
 
   litestreamConfig = pkgs.writeText "opencode-litestream.yml" (
     builtins.toJSON {
-      # Restore granularity is the finest level still held for a moment
-      # (verified with Litestream 0.5.18): per-sync L0 files give ~1 s only
-      # while held (1 h); beyond 1 h restores fall back to 30 s, 5 m, 1 h
-      # compaction intervals and daily 24 h snapshots held for 168 h (7 days).
       l0-retention = "1h";
       levels = [
         { interval = "30s"; }
@@ -163,10 +179,6 @@ let
     }
   );
 
-  # Safe Litestream CLI wrapper: enforces explicit non-live `-o PATH` on restore
-  # (with Python realpath+normpath+casefold live-group & metadata-dir protection
-  # and umask 077), refuses overwrite/silent-success flags, and passes
-  # version/leading-help through without injecting unsupported `-config` flags.
   litestreamCli =
     pkgs.runCommandLocal "opencode-litestream" { nativeBuildInputs = [ pkgs.makeWrapper ]; }
       ''
@@ -195,11 +207,6 @@ let
           --set-default OPENCODE_LITESTREAM_MOUNT_ROOT "${oneDrive}"
       '';
 
-  # Litestream must not start on a quarantined, missing, 0-byte, unreadable,
-  # or 0-session database, must not race an absent OneDrive mount root, must
-  # pass the conservative both-volume free-space preflight before creating a
-  # replica or writing initial full snapshots, and runs under umask 077 so
-  # .opencode.db-litestream/ and replica LTX files are private (0700/0600).
   litestreamStart = pkgs.writeShellScript "opencode-litestream-start" ''
     set -eu
     umask 077
@@ -235,10 +242,6 @@ let
     fi
   '';
 
-  # Scheduled local OneDrive staging exports ONLY the proven DB archive by
-  # default; broad config/lead --state-path exports are intentionally omitted
-  # so unencrypted local secrets (e.g. ~/.config/openchamber/ui-password) are
-  # never staged to OneDrive without an explicit reviewed allowlist/encryption.
   offsite = pkgs.writeShellScript "opencode-db-offsite" ''
     set -u
     exec /usr/bin/nice -n 10 ${guard}/bin/opencode-db-guard offsite \
@@ -255,6 +258,63 @@ let
     }
     // extra;
   };
+
+  # Real candidate-rooted bundle of the canonical 3 backup/guard plist sources.
+  # References config.environment.userLaunchAgents."<label>.plist".source
+  # directly (which nix-darwin's write-text.nix populates unconditionally via
+  # `source = mkDefault drv`), so all 3 plists AND their wrapped command
+  # closures stay real dependencies of barrierManager / system closure even if
+  # a legacy override sets `environment.userLaunchAgents."<label>.plist".enable = false`.
+  canonicalPlistSources = lib.listToAttrs (
+    map (label: {
+      name = label;
+      value = config.environment.userLaunchAgents."${label}.plist".source;
+    }) managedBackupLabels
+  );
+
+  canonicalPlistManifest = pkgs.writeText "opencode-db-backup-plists-manifest.json" (
+    builtins.toJSON {
+      schema_version = 1;
+      labels = managedBackupLabels;
+      sources = lib.mapAttrs (_: src: "${src}") canonicalPlistSources;
+    }
+  );
+
+  canonicalPlistBundle = pkgs.runCommandLocal "opencode-db-backup-plists" { } ''
+    mkdir -p $out/plists
+    cp ${canonicalPlistManifest} $out/manifest.json
+    ${lib.concatMapStringsSep "\n" (
+      label:
+      let
+        src = canonicalPlistSources.${label};
+      in
+      ''
+        cp ${src} "$out/plists/${label}.plist"
+        ln -s ${src} "$out/plists/${label}.plist.source"
+      ''
+    ) managedBackupLabels}
+  '';
+
+  barrierManager =
+    pkgs.runCommandLocal "opencode-db-switch-barrier" { nativeBuildInputs = [ pkgs.makeWrapper ]; }
+      ''
+        mkdir -p $out/bin $out/libexec
+        cp ${./opencode-db-switch-barrier.py} $out/libexec/opencode-db-switch-barrier.py
+        chmod +x $out/libexec/opencode-db-switch-barrier.py
+        makeWrapper ${pkgs.python3}/bin/python3 $out/bin/opencode-db-switch-barrier \
+          --add-flags -I \
+          --add-flags $out/libexec/opencode-db-switch-barrier.py \
+          --set-default OPENCODE_DB_BARRIER_STATE ${lib.escapeShellArg "${home}/.local/state/opencode-db-guard/deploy-control"} \
+          --set-default OPENCODE_DB_PATH ${lib.escapeShellArg db} \
+          --set-default OPENCODE_BARRIER_PLIST_BUNDLE ${canonicalPlistBundle} \
+          --set-default OPENCODE_BARRIER_EXPECT_LTX_OFF ${if cfg.enable then "0" else "1"} \
+          --set-default OPENCODE_BARRIER_EXPECTED_CORE_WRAPPER ${lib.escapeShellArg barrierCfg.expectedCore.wrapperPath} \
+          --set-default OPENCODE_BARRIER_EXPECTED_CORE_EXECUTABLE ${lib.escapeShellArg barrierCfg.expectedCore.executablePath} \
+          --set-default OPENCODE_BARRIER_EXPECTED_CORE_VERSION ${lib.escapeShellArg barrierCfg.expectedCore.version} \
+          --set-default OPENCODE_BARRIER_REQUIRE_OWNER_SIDECAR ${
+            if barrierCfg.expectedCore.requireOwnerSidecar then "1" else "0"
+          }
+      '';
 in
 {
   options.services.opencode.litestream.enable = lib.mkEnableOption ''
@@ -263,16 +323,74 @@ in
     separate backup activation/restore/upload proof)
   '';
 
+  options.services.opencode.backupBarrier = {
+    expectedCore = {
+      wrapperPath = lib.mkOption {
+        type = lib.types.str;
+        default = if selectedOpencode != null then "${selectedOpencode}/bin/opencode" else "";
+        description = "Selected OpenCode wrapper binary path expected in OpenChamber's managed store.";
+      };
+      executablePath = lib.mkOption {
+        type = lib.types.str;
+        default = if selectedOpencode != null then "${selectedOpencode.unwrapped}/bin/opencode" else "";
+        description = "Selected Nix-built unwrapped OpenCode executable expected for the live Core process.";
+      };
+      version = lib.mkOption {
+        type = lib.types.str;
+        default = if selectedOpencode != null then selectedOpencode.version else "";
+        description = "Selected Core artifact version returned by authenticated GET /api/info.";
+      };
+      requireOwnerSidecar = lib.mkOption {
+        type = lib.types.bool;
+        default =
+          selectedOpencodeSrc != null
+          && builtins.pathExists "${selectedOpencodeSrc}/packages/core/src/database/owner.ts";
+        description = "Whether the selected Core build writes and requires <db>.owner.json verification.";
+      };
+    };
+  };
+
   config = {
     environment.systemPackages = [
       guard
       snapshotTool
       litestreamCli
+      barrierManager
     ];
+
+    # Early pre-activation pause hook (order 100): executes BEFORE nix-darwin's
+    # userLaunchd (`load -w`) and BEFORE Home Manager (`openchamberDeploy`).
+    # Idempotent if a controlled external caller already invoked `pause` from
+    # this candidate before its manual app stop. Fails activation before any
+    # app stop if pausing/draining the exact 3 jobs fails.
+    system.activationScripts.preActivation.text = lib.mkOrder 100 ''
+      echo "pausing OpenCode backup/guard jobs for switch barrier..." >&2
+      _oc_barrier_uid="$(/usr/bin/id -u ${lib.escapeShellArg user})"
+      /bin/launchctl asuser "$_oc_barrier_uid" \
+        /usr/bin/sudo -H -u ${lib.escapeShellArg user} \
+        ${barrierManager}/bin/opencode-db-switch-barrier pause --source nix-preActivation
+    '';
+
+    # Post-deploy resume hook in Home Manager DAG, strictly after
+    # `openchamberDeploy`: leaves jobs paused on deferred activations
+    # (`--skip-if-deferred`); on ordinary switches resumes ONLY after proving
+    # the selected expected Core is genuinely healthy, owned, and authenticated.
+    home-manager.users.${user} =
+      { lib, ... }:
+      {
+        home.activation.opencodeBackupBarrierResume = lib.hm.dag.entryAfter [ "openchamberDeploy" ] ''
+          if [[ -v DRY_RUN ]]; then
+            echo "opencodeBackupBarrierResume: dry run: would verify selected Core and resume backup/guard jobs (unless deferred)"
+          else
+            ${barrierManager}/bin/opencode-db-switch-barrier resume --skip-if-deferred
+          fi
+        '';
+      };
 
     launchd.user.agents = {
       opencode-db-guard-watch = agent "opencode-db-guard-watch" {
         ProgramArguments = waitExec ++ [
+          "${pauseWrapper}/bin/opencode-db-pause-wrapper"
           "${guard}/bin/opencode-db-guard"
           "check"
         ];
@@ -281,7 +399,10 @@ in
       };
 
       opencode-db-backup-hourly = agent "opencode-db-backup-hourly" {
-        ProgramArguments = waitExec ++ [ "${hourlyBackup}" ];
+        ProgramArguments = waitExec ++ [
+          "${pauseWrapper}/bin/opencode-db-pause-wrapper"
+          "${hourlyBackup}"
+        ];
         StartInterval = 3600;
         RunAtLoad = false;
         LowPriorityIO = true;
@@ -291,7 +412,10 @@ in
       # across login; do not add a duplicate org.nixos.apfs-snapshot-hourly agent.
 
       opencode-db-offsite = agent "opencode-db-offsite" {
-        ProgramArguments = waitExec ++ [ "${offsite}" ];
+        ProgramArguments = waitExec ++ [
+          "${pauseWrapper}/bin/opencode-db-pause-wrapper"
+          "${offsite}"
+        ];
         StartInterval = 21600;
         RunAtLoad = false;
         LowPriorityIO = true;

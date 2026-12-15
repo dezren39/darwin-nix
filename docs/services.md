@@ -473,6 +473,60 @@ each close one gap:
 | APFS snapshots | existing operator-owned `local.apfs-snapshot-hourly` (preserved) | whole Data volume state outside the DB; remains operator-owned and persistent across login. `opencode-db-protection.nix` intentionally creates **no** duplicate `org.nixos.apfs-snapshot-hourly` agent |
 | Six-hourly local OneDrive DB staging export | `org.nixos.opencode-db-offsite`, every 6 h | disk failure once OneDrive actually uploads: exports **only** the newest strictly validated proven UTC DB backup (`proof.json` validated by shared validator), gated by free space >= `source + 20 GiB reserve`, verifies producer exit status + `zstd -t` + `tar -tf` + required members before atomic rename, and prunes only regular non-empty job-owned UTC archives (`--keep 28`) after a successful publish. Broad `--state-path` exports of `~/.config/openchamber`, `~/.config/opencode`, and `lead` are intentionally **omitted** from the scheduled job because they may hold plaintext credentials (such as `ui-password`); `--state-path` remains explicit CLI opt-in only. Local OneDrive folder write is **not** proof of remote cloud upload or readback |
 
+### Durable all-switch backup barrier
+
+Every Nix switch — including an ordinary `./s` (`just switch`) — pauses the exact
+three timed backup/guard LaunchAgents (`org.nixos.opencode-db-guard-watch`,
+`org.nixos.opencode-db-backup-hourly`, `org.nixos.opencode-db-offsite`) before
+nix-darwin's `userLaunchd` (`load -w`) or Home Manager's `openchamberDeploy`
+restarts OpenChamber/OpenCode:
+
+- **Shared CLI (`opencode-db-switch-barrier`):** installed on `/run/current-system/sw/bin`
+  and invoked directly from the candidate build by `system.activationScripts.preActivation`
+  (order 100, running as the primary user via `launchctl asuser ... sudo -H -u`).
+  Subcommands: `pause [--tx-id ID] [--source LABEL] [--wait-seconds N]`,
+  `resume [--tx-id ID] [--wait-seconds N] [--skip-if-deferred]`,
+  `verify-core [--wait-seconds N]`, and `status`.
+- **Fail-closed entry wrapper (`opencode-db-pause-wrapper`):** wraps the three
+  timed jobs' `ProgramArguments` (not the synchronous OpenChamber start gate
+  `opencode-db-guard gate`). Checks `~/.local/state/opencode-db-guard/deploy-control/PAUSED`
+  (under Core's already-protected `~/.local/state/opencode-db-guard` state root,
+  mode `0600` in a `0700` user-owned directory; never sourced) before opening
+  SQLite, so `launchctl load -w` or timer intervals during activation skip
+  harmlessly with zero DB opens.
+- **Controlled / deferred switches:** an external controller may invoke the same
+  candidate's `opencode-db-switch-barrier pause --tx-id <id> --source external-controller`
+  before its own manual app stop; Nix `preActivation`'s subsequent `pause` is
+  idempotent and preserves the original `intended_enabled` snapshot. During
+  deferred activation (`deploy-control/deferred-activation`), Home Manager's
+  `opencodeBackupBarrierResume` (`--skip-if-deferred`) leaves jobs paused until
+  the controller explicitly runs `opencode-db-switch-barrier resume --tx-id <id>`
+  after Core is up (with no `--assume-healthy` escape).
+- **Selected Core proof before resume (normal guarded post-health vs controlled cold cutover):**
+  `resume` verifies `org.nixos.openchamber` owns port 3000, `managed-opencode/store.json`
+  (schema v2) has one active generation matching the selected Nix-built OpenCode
+  package/executable, live PID/UID/`lstart` and ancestry (direct child of
+  OpenChamber or adopted `ppid=1`), port LISTEN ownership, `<db>.owner.json`
+  (`bootId`/`startTime`/`continuity="core"` when supported by the selected Core
+  or present), and no-redirect authenticated `GET /api/info` (unauth `401`,
+  Basic auth `200` with matching `pid` and exact selected artifact `version`,
+  credentials strictly in memory/header). For DB holders during **normal guarded
+  post-health**, the new selected active Core must hold the DB, and additional
+  holders are permitted **only** when each matches exactly one managed-store
+  `state == "draining"` generation (live PID, UID, managed `opencode serve`
+  without `--service`, recorded port, and Chamber ancestry/adoption — supporting
+  in-place `SIGHUP` handovers while busy turns drain); unknown holders always
+  refuse. The **controlled cold literal-zero cutover gate** (external controller
+  legacy->guarded transition) and the **all-switch timed-job pause** (literal
+  zero timed-job DB work while paused) remain separate and unchanged. Only after
+  restoring intended-enabled canonical jobs (and booting out/disabling any
+  intentionally disabled job reloaded by `load -w`) from the candidate-rooted
+  `canonicalPlistBundle` (preserved even under
+  `environment.userLaunchAgents."<label>.plist".enable = false`) and re-checking
+  Core stability does `resume` remove `PAUSED` and trigger a prompt
+  `guard-watch` check. Unexpectedly loaded `org.nixos.opencode-litestream` while
+  `services.opencode.litestream.enable = false` fails `pause` explicitly.
+
 ### Capacity gates, OneDrive Files On-Demand, and residual limits
 
 - **Hourly read-only online backup (`opencode-db-snapshot`)** requires `free >= (db_bytes + wal_bytes) + 20 GiB reserve` (checked under `.snapshot.lock` so overlapping runs cannot race past the reserve).

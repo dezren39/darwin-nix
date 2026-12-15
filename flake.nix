@@ -2280,6 +2280,28 @@ rec {
               bash $src/tests/exec-bit-conformance.sh $src
               touch $out
             '';
+        # #2480: regression fixtures for the exec-bit guard itself —
+        # a dropped bit on the extensionless git-discover-repos and a
+        # tracked executable missing from the manifest must both fail
+        # the guard. The suite builds scratch git repos under its
+        # harness root, so it needs git and coreutils alongside bash.
+        exec-bit-conformance-tests =
+          pkgs.runCommandLocal "exec-bit-conformance-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.git
+              ];
+              src = inputs.self;
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash $src/tests/exec-bit-conformance.test.sh
+              touch $out
+            '';
         # #659: opencode-prune-report.test.sh extracts the real report
         # script from opencode-prune-report.nix and drives it against stub
         # pruners -- both invoked, clean.sh gets --dry-run and

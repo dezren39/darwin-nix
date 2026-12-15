@@ -104,8 +104,10 @@ export default {
         }
       })
     }
-    if (overrides.size === 0) return
-
+    // The tool transform is registered unconditionally: the context-diet
+    // unpinning inside it must apply even when no description overrides
+    // remain (#2564). Only the override-driven description writes and the
+    // reapply hooks below are gated on a non-empty override set.
     await ctx.tool.transform((editor: any) => {
       // Clone options: never change the registration's namespace, executor,
       // schema, idempotence or permissions while changing catalog visibility.
@@ -123,6 +125,8 @@ export default {
         })
       }
     })
+
+    if (overrides.size === 0) return
 
     const reapply = (event: any) => {
       for (const [id, body] of overrides) {

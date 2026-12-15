@@ -144,7 +144,7 @@ await test("v2-named files also reject stale templates and legacy task fields", 
   const plugin = await loadPlugin(dir)
   const { ctx, rec } = makeCtx()
   const warns = await captureWarns(async () => plugin.setup(ctx))
-  assert.equal(rec.transforms, 0)
+  assert.equal(rec.transforms, 1)
   assert.equal(rec.hooks.size, 0)
   assert.equal(warns.length, 2)
 })
@@ -204,21 +204,22 @@ await test("whitespace-only files and non-.txt files are skipped", async () => {
   assert.deepEqual([...rec.updates.keys()], ["edit"])
 })
 
-await test("a dir with no usable definitions registers nothing and does not throw", async () => {
+await test("a dir with no usable definitions still registers the unpinning transform and does not throw", async () => {
   const dir = await fixtureDir("empty", [["shell.txt", "\n"]])
   const plugin = await loadPlugin(dir)
   const { ctx, rec } = makeCtx()
   await plugin.setup(ctx)
-  assert.equal(rec.transforms, 0)
+  assert.equal(rec.transforms, 1)
   assert.equal(rec.hooks.size, 0)
+  assert.equal(rec.updates.size, 0)
 })
 
-await test("missing definitions dir registers nothing and does not throw", async () => {
+await test("missing definitions dir still registers the unpinning transform and does not throw", async () => {
   const plugin = await loadPlugin(join(ROOT, "does-not-exist"))
   const { ctx, rec } = makeCtx()
   const warns = await captureWarns(async () => plugin.setup(ctx))
   assert.deepEqual(warns, [], "missing-directory case stays silent")
-  assert.equal(rec.transforms, 0)
+  assert.equal(rec.transforms, 1)
   assert.equal(rec.hooks.size, 0)
   assert.equal(rec.updates.size, 0)
 })
@@ -278,6 +279,30 @@ await test("search-only tools retain schemas, executors, namespace, idempotence 
     assert.equal(tool.execute, old.execute)
     for (const field of ["namespace", "permission"]) assert.equal(tool.options[field], old.options[field])
     assert.equal(tool.options.codemode.idempotent, true)
+  }
+  assert.deepEqual(tools.get("comms_msg"), original.get("comms_msg"), "coordination tool remains pinned")
+})
+
+await test("search-only tools stay unpinned with an empty overrides directory (#2564)", async () => {
+  const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
+  const all = [...SEARCH_ONLY, ...NATIVE_TO_SEARCH]
+  const dir = await fixtureDir("visibility-empty", [])
+  const plugin = await loadPlugin(dir)
+  const execute = () => "oracle"
+  const tools = new Map(all.map(id => [id, { description: "original", input: { type: "object" }, execute,
+    options: { namespace: "comms", codemode: { pinned: true, idempotent: true }, permission: "edit" } }]))
+  tools.set("comms_msg", { options: { codemode: true, pinned: true } })
+  const original = new Map([...tools].map(([id, tool]) => [id, { ...tool, options: structuredClone(tool.options) }]))
+  await plugin.setup({ tool: { transform: async fn => fn({ get: id => tools.get(id), update: (id, fn) => {
+    if (tools.has(id)) fn(tools.get(id))
+  } }) }, session: { hook: async () => {} } })
+  for (const id of all) {
+    const tool = tools.get(id), old = original.get(id)
+    assert.equal(tool.options.codemode.pinned, false, `${id} codemode unpinned`)
+    assert.equal(tool.options.pinned, false, `${id} unpinned`)
+    assert.equal(tool.description, "original", `${id} description untouched`)
+    assert.equal(tool.input, old.input)
+    assert.equal(tool.execute, old.execute)
   }
   assert.deepEqual(tools.get("comms_msg"), original.get("comms_msg"), "coordination tool remains pinned")
 })

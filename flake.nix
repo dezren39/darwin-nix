@@ -1013,9 +1013,18 @@ rec {
               touch $out
             '';
         orphaned-node-suites-tests =
+          let
+            # On macOS, /bin/ps is setuid-root and rejected with EPERM inside
+            # the Nix build sandbox; nixpkgs' pkgs.ps (adv_cmds) is a non-setuid
+            # store binary that supports `-p <pid> -o args=`.
+            psPkg = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.ps else pkgs.procps;
+          in
           pkgs.runCommandLocal "orphaned-node-suites-tests"
             {
-              nativeBuildInputs = [ pkgs.nodejs_24 ] ++ pkgs.lib.optional (!pkgs.stdenv.isDarwin) pkgs.procps;
+              nativeBuildInputs = [
+                pkgs.nodejs_24
+                psPkg
+              ];
               src = inputs.self;
             }
             ''
@@ -1025,9 +1034,7 @@ rec {
               cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
               chmod -R u+w scripts .agents opencode-managed-cli.mjs opencode-managed-cli.test.mjs
               export HOME="$TMPDIR/home"
-              export OPENCODE_MANAGED_PS_BIN="${
-                if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
-              }"
+              export OPENCODE_MANAGED_PS_BIN="${psPkg}/bin/ps"
               mkdir -p "$HOME"
               node scripts/skill-trigger-eval.test.mjs
               node .agents/skills/delegate/scripts/pools.test.mjs

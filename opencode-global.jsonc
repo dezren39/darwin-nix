@@ -292,12 +292,27 @@
   // Drewry/Lead, 2026-12-15 08:11Z: remove all configured permission blocks.
   // Tool policy is allow-all; task authorization and incident-safety instructions
   // still apply and do not authorize actions outside the user's request.
+  // Force pushes stay denied (Drewry 09:02Z). The shell scanner matches each
+  // subcommand separately, and a subcommand's text includes its heredoc body
+  // and quoted arguments, so a leading "*" refused messages that merely
+  // mentioned "unpushed" near " +" or " -f ". Each rule starts at "git" (plain,
+  // or after one character: a space, "/" or a quote, for env/command/full-path/
+  // bash -c forms). "?" is one character; a trailing " *" also matches the end.
+  // Text that literally names a force push ("git push --force") is still refused.
+  // Cases: scripts/check-force-push-deny.ts.
   "permissions": [
     {"action":"*","resource":"*","effect":"allow"},
-    {"action":"shell","resource":"*git*push*--force*","effect":"deny"},
-    {"action":"shell","resource":"*git*push* -f","effect":"deny"},
-    {"action":"shell","resource":"*git*push* -f *","effect":"deny"},
-    {"action":"shell","resource":"*git*push*--force-with-lease*","effect":"deny"},
-    {"action":"shell","resource":"*git*push* +*","effect":"deny"}
+    {"action":"shell","resource":"git push*--force*","effect":"deny"},
+    {"action":"shell","resource":"git push* -f *","effect":"deny"},
+    {"action":"shell","resource":"git push* +*","effect":"deny"},
+    {"action":"shell","resource":"git * push*--force*","effect":"deny"},
+    {"action":"shell","resource":"git * push* -f *","effect":"deny"},
+    {"action":"shell","resource":"git * push* +*","effect":"deny"},
+    {"action":"shell","resource":"*?git push*--force*","effect":"deny"},
+    {"action":"shell","resource":"*?git push* -f *","effect":"deny"},
+    {"action":"shell","resource":"*?git push* +*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push*--force*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* -f *","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* +*","effect":"deny"}
   ]
 }

@@ -1175,10 +1175,12 @@ rec {
               bash ./opencode-db-backup.test.sh
               touch $out
             '';
-        # 2026-12-14 incident: opencode-db-guard.test.sh drives the real
-        # guard (detect/preserve/quarantine, start gate, single-owner
-        # enforcement, offsite export) against WAL-mode fixture databases
-        # with every side effect stubbed. Self-contained.
+        # 2026-12-15 incident: opencode-db-guard.test.sh drives the real
+        # guard (first-run gate, kernel fcntl.flock locking, SIGPIPE-safe
+        # error-storm detection, quarantine-first concurrency, non-lowering
+        # release, process diagnostics, shared strict proof validation,
+        # reserve-checked transactional offsite export) against WAL-mode
+        # fixture databases with every side effect stubbed. Self-contained.
         opencode-db-guard-tests =
           pkgs.runCommandLocal "opencode-db-guard-tests"
             {
@@ -1187,20 +1189,149 @@ rec {
                 pkgs.coreutils
                 pkgs.gawk
                 pkgs.gnutar
+                pkgs.python3
                 pkgs.sqlite
                 pkgs.zstd
               ];
               src = inputs.self;
             }
             ''
-              cp $src/opencode-db-guard.sh $src/opencode-db-guard.test.sh ./
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-db-guard.sh $src/opencode-db-snapshot.py $src/opencode-db-guard.test.sh ./
               mkdir -p lib
               cp $src/lib/test-harness.sh lib/
-              chmod u+w ./opencode-db-guard.sh ./opencode-db-guard.test.sh
+              chmod u+w ./opencode-db-guard.sh ./opencode-db-snapshot.py ./opencode-db-guard.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               export HARNESS_CHECK=1
               bash ./opencode-db-guard.test.sh
+              touch $out
+            '';
+        # Read-only SQLite online backup + fcntl.flock serialization +
+        # proof.json commit-last + strict proof-only UTC retention + SIGTERM
+        # cleanup (opencode-db-snapshot.py) against WAL-mode fixtures.
+        opencode-db-snapshot-tests =
+          pkgs.runCommandLocal "opencode-db-snapshot-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.python3
+                pkgs.sqlite
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-db-snapshot.py $src/opencode-db-snapshot.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-db-snapshot.py ./opencode-db-snapshot.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash ./opencode-db-snapshot.test.sh
+              touch $out
+            '';
+        # Real evaluated opencode-db-protection.nix proof (default OFF vs
+        # enabled ON, real built wrappers incl. L1 Nix sqlite3 on idle WAL DB,
+        # rendered JSON config), safe CLI wrapper path/case/traversal refusals,
+        # both-volume conservative preflight, and pinned Litestream 0.5.18
+        # fixture round-trip drill.
+        opencode-litestream-drill-tests =
+          let
+            evalMod =
+              extra:
+              pkgs.lib.evalModules {
+                specialArgs = { inherit pkgs; };
+                modules = [
+                  ./opencode-db-protection.nix
+                  {
+                    options = {
+                      system.primaryUser = pkgs.lib.mkOption { type = pkgs.lib.types.str; };
+                      users.users = pkgs.lib.mkOption { type = pkgs.lib.types.attrsOf pkgs.lib.types.anything; };
+                      environment.systemPackages = pkgs.lib.mkOption {
+                        type = pkgs.lib.types.listOf pkgs.lib.types.package;
+                        default = [ ];
+                      };
+                      launchd.user.agents = pkgs.lib.mkOption {
+                        type = pkgs.lib.types.attrsOf pkgs.lib.types.anything;
+                        default = { };
+                      };
+                    };
+                    config = {
+                      system.primaryUser = "fixtureuser";
+                      users.users.fixtureuser.home = "/Users/fixtureuser";
+                    }
+                    // extra;
+                  }
+                ];
+              };
+            defaultEval = evalMod { };
+            enabledEval = evalMod { services.opencode.litestream.enable = true; };
+            pkgByName = list: name: builtins.head (builtins.filter (p: (p.name or "") == name) list);
+            evalGuardPkg = pkgByName enabledEval.config.environment.systemPackages "opencode-db-guard";
+            evalCliPkg = pkgByName enabledEval.config.environment.systemPackages "opencode-litestream";
+            enabledLsStart = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-litestream.serviceConfig.ProgramArguments 3;
+            enabledHourly = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-backup-hourly.serviceConfig.ProgramArguments 3;
+            enabledOffsite = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 3;
+            defaultJson = pkgs.writeText "eval-default.json" (
+              builtins.toJSON {
+                agents = builtins.attrNames defaultEval.config.launchd.user.agents;
+                offsite_script = builtins.elemAt defaultEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 3;
+              }
+            );
+            enabledJson = pkgs.writeText "eval-enabled.json" (
+              builtins.toJSON {
+                agents = builtins.attrNames enabledEval.config.launchd.user.agents;
+                litestream_start_script = enabledLsStart;
+                hourly_script = enabledHourly;
+                offsite_script = enabledOffsite;
+                # Extracted from the real built opencode-litestream wrapper below at check runtime if needed;
+                # also realized directly by grep from enabledLsStart.
+                litestream_config = "__FROM_START_SCRIPT__";
+              }
+            );
+          in
+          pkgs.runCommandLocal "opencode-litestream-drill-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.findutils
+                pkgs.gawk
+                pkgs.litestream
+                pkgs.python3
+                pkgs.sqlite
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-litestream-cli.sh $src/opencode-litestream-preflight.sh $src/opencode-litestream-drill.test.sh $src/opencode-db-protection.nix ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-litestream-cli.sh ./opencode-litestream-preflight.sh ./opencode-litestream-drill.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              cfg_path="$(grep -Eo '/nix/store/[^ "]+-opencode-litestream\.yml' ${enabledLsStart} | head -n 1)"
+              [ -f "$cfg_path" ]
+              preflight_bin="$(grep -Eo '/nix/store/[^ "]+-opencode-litestream-preflight/bin/opencode-litestream-preflight' ${enabledLsStart} | head -n 1)"
+              [ -x "$preflight_bin" ]
+              python3 -I - ${enabledJson} "$cfg_path" "$TMPDIR/eval-enabled.json" <<'PY'
+              import json, sys
+              d = json.load(open(sys.argv[1]))
+              d["litestream_config"] = sys.argv[2]
+              json.dump(d, open(sys.argv[3], "w"))
+              PY
+              export EVAL_DEFAULT_JSON="${defaultJson}"
+              export EVAL_ENABLED_JSON="$TMPDIR/eval-enabled.json"
+              export EVAL_LITESTREAM_CONFIG="$cfg_path"
+              export EVAL_GUARD_WRAPPER="${evalGuardPkg}/bin/opencode-db-guard"
+              export EVAL_CLI_WRAPPER="${evalCliPkg}/bin/opencode-litestream"
+              export EVAL_PREFLIGHT_WRAPPER="$preflight_bin"
+              export HARNESS_CHECK=1
+              bash ./opencode-litestream-drill.test.sh
               touch $out
             '';
         # #557: var-folders-clean.test.sh (the #553 test for clean.sh's

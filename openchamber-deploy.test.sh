@@ -123,6 +123,7 @@ for old, new in {
     "${toString port}": "3000",
     "/run/current-system/sw/bin/service-event": "$ROOT/service-event",
     "/run/current-system/sw/bin/mcpx": "$ROOT/mcpx-stub",
+    "/run/current-system/sw/bin/opencode-db-guard": "$ROOT/opencode-db-guard",
     "/bin/sleep": "sleep",
     "/bin/mv": "mv",
     "/bin/ls": "ls",
@@ -1099,7 +1100,12 @@ EOF
 printf '%s\n' "$*" >> "$ROOT/mcpx-called.log"
 exit 99
 EOF
-  chmod +x "$root/service-event" "$root/openchamber-stub" "$root/mcpx-stub"
+  cat > "$root/opencode-db-guard" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$ROOT/guard.log"
+exit 0
+EOF
+  chmod +x "$root/service-event" "$root/openchamber-stub" "$root/mcpx-stub" "$root/opencode-db-guard"
   if [ "$2" != missing ]; then
     printf '%s' "$2" > "$root/home/.config/openchamber/ui-password"
   fi
@@ -1228,6 +1234,32 @@ prepare_start "$r" hunter2
 rc=$(OPENCHAMBER_INJECTED_ENV='FOO,,bad-name' run_start "$r" "")
 [ "$rc" -eq 0 ] && grep -qx 'rotate=<unset>' "$r/exec.log"
 check "rotate: a malformed record does not block a normal start (no request)" $?
+
+# 4c. Database start gate wiring: fail closed when guard binary is missing,
+# block exec when gate refuses, and run gate BEFORE claiming rotate-next-start
+# so a refused start never consumes one-shot credential rotation.
+gm="$work/gate-missing"
+prepare_start "$gm" hunter2
+rm -f "$gm/opencode-db-guard"
+rc=$(run_start "$gm" "")
+[ "$rc" -eq 1 ] && [ ! -e "$gm/exec.log" ] \
+  && grep -q 'agent.db-guard-missing' "$gm/events.log" \
+  && grep -q 'opencode-db-guard' "$gm/out"
+check "gate: missing opencode-db-guard binary fails closed without exec" $?
+
+gr="$work/gate-refused"
+prepare_start "$gr" hunter2
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$ROOT/guard.log"\necho "stub guard: refused" >&2\nexit 1\n' > "$gr/opencode-db-guard"
+chmod +x "$gr/opencode-db-guard"
+ctl=$(make_ctl "$gr"); rn=$(new_nonce)
+make_marker "$ctl/rotate-next-start" "$rn
+"
+rc=$(run_start "$gr" "")
+[ "$rc" -eq 1 ] && [ ! -e "$gr/exec.log" ] \
+  && grep -qx 'gate' "$gr/guard.log" \
+  && [ "$(cat "$ctl/rotate-next-start" 2>/dev/null)" = "$rn" ] \
+  && [ ! -e "$ctl/rotate-consumed-$rn" ]
+check "gate: refusing gate blocks exec and leaves rotate-next-start unconsumed" $?
 
 # ---------------------------------------------------------------------------
 # 5. desktopLaunchBootstrap (one-shot /bin/sh login auto-open) behavioral tests

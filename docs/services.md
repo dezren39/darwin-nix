@@ -385,6 +385,13 @@ the same pid across two samples 3 s apart, and its check must pass:
 - `org.nixos.mcpx`: `cd ~ && mcpx ls` exits 0. With autostart off this succeeds
   only if a daemon is on the socket the CLI computes, so a daemon on a stale
   socket fails it.
+- **Explicit exception — `org.nixos.opencode-litestream`:** intentionally **not**
+  in `health_services`. It is opt-in (`services.opencode.litestream.enable`,
+  default `false`), its startup script intentionally sleeps 60 s on capacity,
+  mount, or guard refusal (which would falsely satisfy a 3 s PID-stability `-`
+  check), and coupling app deploys to backup disk headroom would block urgent
+  OpenChamber/OpenCode/mcpx switches. Backup activation, restore verification,
+  and remote cloud upload proof are checked separately outside `just switch`.
 
 All agents share `HEALTH_TIMEOUT` seconds (default 60). On failure it prints
 launchd's state, program and last exit code plus the tail of the agent's stderr
@@ -446,46 +453,85 @@ the process table.
 
 ## Protecting the OpenCode database
 
-On 2026-12-14 the live `~/.local/share/opencode/opencode.db` (29 GB) was
-corrupted at 20:50 when a second opencode process opened it while
-OpenChamber's managed server was writing. Nothing noticed for two hours; a
-restart at 22:40 came up on a blank file, OpenChamber then purged its search
-index, and the only surviving copy was a 10:37 deploy backup. The layers in
-`opencode-db-protection.nix` each close one gap:
+On 2026-12-15 (`02:50:49Z`, see `CAUSE.md`), the live `~/.local/share/opencode/opencode.db`
+(29 GB) was truncated in place by an uncommitted OpenChamber handover test fake
+that inherited `OPENCODE_DB` and ran `fs.writeFileSync(database, '')` for ~4.69 s.
+That direct file write bypassed SQLite locking completely (it was **not** caused
+by concurrent SQLite writers or a WAL checkpoint). Nothing noticed for ~2 hours
+while the running server logged thousands of malformed/I/O errors, and a later
+start came up on a damaged/small file. The layers in `opencode-db-protection.nix`
+each close one gap:
 
-| Layer | Job / where | Protects against |
+| Layer | Job / where | Protects against / limits |
 |---|---|---|
-| Detector | `org.nixos.opencode-db-guard-watch`, every 5 min (`opencode-db-guard check`) | silent corruption: new `malformed` / `not a database` / `disk I/O error` log lines, an unreadable or missing file, the session count collapsing below its high-water mark |
-| Preserve + freeze | same, on incident | the damaged file being overwritten: APFS clone of db/-wal/-shm/owner.json into `backup/incident-<ts>/`, APFS snapshot, Litestream and OpenChamber stopped (a final WAL checkpoint is the suspected way the file went blank), `QUARANTINE` written, notification + Lead Teams message |
-| Single owner | same, every run | two writers: a holder running `opencode serve --service` is terminated; a second server or unknown holder raises an alert |
-| Start gate | OpenChamber start script and the Litestream job (`opencode-db-guard gate`) | a server bootstrapping a blank schema over lost data: no start while quarantined or while the database is missing or far below its mark |
-| Litestream | `org.nixos.opencode-litestream`, continuous | losing hours of work: every transaction streamed to OneDrive (`opencode-backup/litestream`), 7 days of history, restore to any second |
-| Hourly proven backup | `org.nixos.opencode-db-backup-hourly` | logical damage (bad prune, migration, wipe): `opencode-db-backup.sh` with its content proof, newest 6 kept; skipped during an incident or with < 20 GiB free |
-| APFS snapshots | `org.nixos.apfs-snapshot-hourly` | anything else on the Data volume (Teams bridge state, configs); macOS purges them after ~24 h |
-| Offsite export | `org.nixos.opencode-db-offsite`, every 6 h | this disk failing: newest proven backup + small state dirs, zstd-verified, to OneDrive `opencode-backup/{db,state}`, newest 28 kept |
+| Detector | `org.nixos.opencode-db-guard-watch`, every 5 min (`opencode-db-guard check`) | silent corruption: new `malformed` / `not a database` / `disk I/O error` log lines (streamed with `awk`, immune to SIGPIPE on large error bursts), missing/0-byte/non-SQLite/schema-less/0-session DB, or `session_v2` collapse below its high-water mark. Uses Nix `sqlite3` (Apple's `/usr/bin/sqlite3 -readonly` fails on idle WAL DBs without `-shm`). Guard state mutations are serialized under a kernel `fcntl.flock` advisory lock (`.guard.flock`) |
+| Preserve + quarantine | same, on incident | silent overwrite: writes `QUARANTINE` atomically **first** (even before creating `backup/incident-<ts>/` and before advancing `log-offset`), best-effort APFS-clones `db`/`-wal`/`-shm`/`-journal`/`owner.json`, takes an APFS snapshot, then requests graceful shutdown (`SIGTERM`) of configured writers and alerts. Graceful `SIGTERM` can allow SQLite close/checkpoint or Litestream shutdown flush before exit — cloning and APFS snapshot run **before** `stop_writers` to capture pre-shutdown state. Clone/capture/stop failures are reported truthfully; `release` never lowers `watermark` (even with `--force`) |
+| Process diagnostics | same, every healthy run | reports competing `opencode serve --service` holders, multiple servers (noting up to 2 servers can legitimately overlap during an OpenCode binary handover drain of up to 30 min), and unknown holders. Does **not** auto-kill processes during routine healthy checks (a `ps` substring is not an ownership fence and cannot stop direct file truncation) |
+| Start gate | OpenChamber start script (runs **before** `rotate-next-start` claim; fails closed if missing) and the optional Litestream job (`opencode-db-guard gate`) | bootstrapping a blank schema over lost data: always checks the DB even with no prior watermark — refuses while quarantined or while the database is missing, 0-byte, non-SQLite, missing `session_v2`, holds 0 native sessions without explicit `accept --allow-zero`, or sits below its mark. Seeds the first watermark atomically on a healthy positive-session start; releases `.guard.flock` before its 60 s refusal backoff |
+| Litestream (optional, default OFF) | `services.opencode.litestream.enable` (default `false`); when enabled, `org.nixos.opencode-litestream` (gated by start gate + both-volume free-space preflight, `umask 077`) | losing hours of work: replicates WAL transactions into the **local** OneDrive FileProvider directory (`opencode-backup/litestream`). Decoupled from app deploys and omitted from `simple-rebuild.sh` `health_services`. **Retention granularity is coarse outside L0:** ~1 s only while L0 files remain (`l0-retention = 1h`), then 30 s, 5 m, 1 h compaction levels, and daily 24 h snapshots held for 168 h (7 days) — **not** "any second for 7 days". **Local directory write is NOT off-device upload proof** |
+| Hourly read-only proven backup | `org.nixos.opencode-db-backup-hourly` (`opencode-db-snapshot`) | logical damage (bad prune, migration, wipe): serialized with `fcntl.flock`, opens live DB `mode=ro` (`PRAGMA query_only=ON`, no implicit creation, no live writes), runs SQLite's online backup API inside a read transaction, independently reopens to prove `PRAGMA quick_check == ok`, required native tables (`session_v2`, `session_message`, `session_part`), positive `session_v2` count, exact byte size and counts, commits `proof.json` **last** in a private `0700` UTC dir (`YYYYMMDDTHHMMSSZ`), cleans `.partial.*` on `SIGTERM`, and prunes only strictly validated proven UTC sets (`--keep 6`). Refuses if free space < `db + wal + 20 GiB reserve`. Legacy manual `opencode-db-backup.sh` is untouched |
+| APFS snapshots | existing operator-owned `local.apfs-snapshot-hourly` (preserved) | whole Data volume state outside the DB; remains operator-owned and persistent across login. `opencode-db-protection.nix` intentionally creates **no** duplicate `org.nixos.apfs-snapshot-hourly` agent |
+| Six-hourly local OneDrive DB staging export | `org.nixos.opencode-db-offsite`, every 6 h | disk failure once OneDrive actually uploads: exports **only** the newest strictly validated proven UTC DB backup (`proof.json` validated by shared validator), gated by free space >= `source + 20 GiB reserve`, verifies producer exit status + `zstd -t` + `tar -tf` + required members before atomic rename, and prunes only regular non-empty job-owned UTC archives (`--keep 28`) after a successful publish. Broad `--state-path` exports of `~/.config/openchamber`, `~/.config/opencode`, and `lead` are intentionally **omitted** from the scheduled job because they may hold plaintext credentials (such as `ui-password`); `--state-path` remains explicit CLI opt-in only. Local OneDrive folder write is **not** proof of remote cloud upload or readback |
 
-### When the guard fires
+### Capacity gates, OneDrive Files On-Demand, and residual limits
 
-1. Don't restart anything. The incident directory named in the alert holds the
-   damaged files as they were at detection; `~/Library/Logs/opencode-db-guard-watch.log`
-   says why.
-2. `opencode-db-guard status` shows health, the high-water mark and the newest
-   proven backup.
-3. Recover, best source first:
-   - Litestream, to just before the damage (time in the alert):
-     `opencode-litestream restore -timestamp 2026-12-14T20:50:00-06:00 -o /tmp/restored.db ~/.local/share/opencode/opencode.db`
-     (`opencode-litestream ltx ~/.local/share/opencode/opencode.db` lists what is available)
-     then check it (`sqlite3 /tmp/restored.db 'pragma quick_check; select count(*) from session_v2'`).
-   - The newest `backup/YYYYMMDDTHHMMSS/` (hourly, proven).
-   - `sqlite3 <incident>/opencode.db .recover` on the preserved damaged copy.
-   - The OneDrive `opencode-backup/db/*.tar.zst` exports.
-4. With OpenChamber stopped, move the bad file aside (never delete it), put the
-   restored one in place, then `opencode-db-guard release --reason '...'`.
-   OpenChamber starts on its next KeepAlive retry.
+- **Hourly read-only online backup (`opencode-db-snapshot`)** requires `free >= (db_bytes + wal_bytes) + 20 GiB reserve` (checked under `.snapshot.lock` so overlapping runs cannot race past the reserve).
+- **Six-hourly local OneDrive staging (`opencode-db-offsite`)** requires `free >= source_bytes + 20 GiB reserve` before writing any `.partial.*` archive and never prunes prior good archives on refusal or failure.
+- **Litestream startup preflight (`opencode-litestream-preflight`)** checks **both** the replica volume and the DB/local-meta volume via `os.statvfs` and budgets multiple full copies because upstream Litestream 0.5.18 (`db.go`, `replica.go`, `file/replica_client.go`) writes the initial full snapshot to local meta L0 (`.opencode.db-litestream/ltx/0/`), copies it to the local file replica L0 via temp+rename, writes a full L9 snapshot, and can temporarily retain the initial range across L1/L2/L3 compaction levels (using per-page LZ4, not `tar.zst` compression). Startup requires `4 * (db_bytes + wal_bytes) + 20 GiB reserve` until a valid completed `"LTX1"` L9 snapshot exists in `ltx/9/*.ltx` (a stray or partial L0 file never downgrades the budget), then `2 * (db_bytes + wal_bytes) + 20 GiB reserve` (and on split volumes, also `source_bytes + 20 GiB reserve` on the DB volume).
+  - **Free space is measured before any replica file is read** so the preflight never materializes online-only OneDrive Files On-Demand L9 files. A split DB/local-meta volume below `source + 20 GiB` refuses, and free space below the 2x budget refuses, without opening `ltx/9`. Free space at or above the 4x budget passes without opening `ltx/9`. Only between those limits are L9 files inspected, and entries whose `st_flags` carry `SF_DATALESS` (`0x40000000`, not locally resident; checked with `lstat`, which does not download) are skipped and treated as absent, so the conservative 4x budget applies.
+- **OneDrive Files On-Demand + Litestream `type: file`:** `~/Library/CloudStorage/OneDrive-Vertex,Inc/opencode-backup` is a local macOS FileProvider directory; local writes exiting 0 do **not** prove cloud upload, retention, or remote readback. Local `.opencode.db-litestream/ltx/0/` always remains on internal APFS, Files On-Demand eviction is neither guaranteed nor upload-acknowledging, and Litestream compaction (`30s`/`5m`/`1h`) and daily snapshots (`24h`) read replica `.ltx` files, which can **re-hydrate evicted cloud-only files back onto local APFS disk** or stall if offline/throttled.
+- **Pre-switch vs post-switch proof split:** Pre-switch checks prove isolated fixture behavior (`opencode-db-guard-tests`, `opencode-db-snapshot-tests`, `opencode-litestream-drill-tests` with real evaluated Nix module default-OFF/enabled-ON configs, real built wrappers, and pinned Litestream 0.5.18 round-trip, `openchamber-deploy-tests`, `simple-rebuild-tests`). Host activation, real-capacity startup on the production DB, production restore drill, and off-device cloud readback remain **unverified** until explicit post-switch verification.
+- **Documented residual operational limits:**
+  - `opencode-db-guard gate` does not scan `opencode.log`, so a restart inside the 5-minute `check` window after damage in `session_message`/`session_part` (while `session_v2` stays readable) is caught by `check`, not `gate` alone.
+  - `scan_log` tracks byte offset without inode; if `opencode.log` rotates and grows past the prior byte offset within 5 minutes, the prefix of the new file is skipped.
+  - A cold `gate` with no prior watermark cannot detect partial pre-activation data loss (e.g. a small positive `session_v2` count) unless the operator pre-seeds `watermark`.
+  - `opencode-db-snapshot.py` holds a single WAL read transaction across `src.backup(dst)`, deferring WAL checkpoints and allowing `-wal` growth during active writes on a multi-GB database.
+  - `opencode-db-guard check` holds `.guard.flock` during `enforce_single_owner` (including `alert_cmd`); a hung alert command (>30 s) will cause concurrent `gate` to time out and fail closed.
 
-After a deliberate bulk delete (`opencode session delete`, prune), the session
-count falls below the mark and the guard would call it an incident; run
-`opencode-db-guard accept --reason '...'` right after.
+### When the guard fires (safe restore runbook)
+
+1. **Do not restart anything or overwrite the live path.** The incident directory
+   named in the alert holds preserved files and `capture-status.txt`;
+   `~/Library/Logs/opencode-db-guard-watch.log` records the trigger.
+2. Run `opencode-db-guard status` to see health, the high-water mark, and the
+   newest proven UTC backup (`YYYYMMDDTHHMMSSZ` carrying `proof.json`).
+3. **Restore first into an exclusive private `0700` directory** — never in place
+   over the live DB and never into world-readable `/tmp`:
+   - Litestream (for a point inside available retention — check `opencode-litestream ltx -level all ~/.local/share/opencode/opencode.db` first):
+     ```sh
+     rdir="$(umask 077 && mktemp -d "$HOME/.local/share/opencode/restore-XXXXXX")"
+     opencode-litestream restore -timestamp 2026-12-15T02:49:00Z \
+       -o "$rdir/restored.db" ~/.local/share/opencode/opencode.db
+     chmod 600 "$rdir/restored.db"
+     sqlite3 -readonly "$rdir/restored.db" 'PRAGMA quick_check; SELECT count(*) FROM session_v2;'
+     ```
+     `opencode-litestream restore` enforces explicit `-o PATH` and refuses the
+     live DB path/group (including symlink aliases), existing files/sidecars,
+     `-force`, `-if-db-not-exists`, and `-if-replica-exists`.
+   - Or inspect the newest proven UTC backup (`backup/YYYYMMDDTHHMMSSZ/opencode.db`
+     + `proof.json`), or an extracted `opencode-backup/db/opencode-*.tar.zst`,
+     or `sqlite3 <incident>/opencode.db .recover` into `$rdir/restored.db`.
+4. **Replacement is explicit operator/deploy work (no command auto-overwrites
+   the live DB):**
+   - Stop **OpenChamber**, **Litestream**, **and** every `opencode` process
+     (`AbandonProcessGroup = true` leaves OpenCode running when OpenChamber stops).
+   - Verify **zero** holders with `lsof -- ~/.local/share/opencode/opencode.db ~/.local/share/opencode/opencode.db-wal`.
+   - Move aside the **entire** old file group together (never delete it, and
+     never leave a stale `-wal` or local Litestream meta dir beside a restored DB):
+     `opencode.db`, `opencode.db-wal`, `opencode.db-shm`, `opencode.db-journal`,
+     `opencode.db.owner.json`, and `.opencode.db-litestream`.
+   - Put the verified restored file in place (`0600`). If restoring from a
+     legacy manual APFS-clone backup (`backup/YYYYMMDDTHHMMSS/` without
+     `proof.json`), copy **both** `opencode.db` and `opencode.db-wal` together.
+   - If the restored snapshot intentionally has >10% fewer `session_v2` rows
+     than the prior high-water mark, run `opencode-db-guard accept --reason '...'`
+     first (use `--allow-zero` only for a deliberate empty reset), then run
+     `opencode-db-guard release --reason '...'`. OpenChamber and Litestream will
+     start on their next KeepAlive retry once `gate` passes.
+
+After a deliberate bulk delete (`opencode session delete`, prune), run
+`opencode-db-guard accept --reason '...'` right after so the high-water mark
+matches the new count.
 
 ## The service event log
 

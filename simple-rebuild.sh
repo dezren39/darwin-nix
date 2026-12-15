@@ -609,8 +609,20 @@ xcode_mas() {
 # shell's copy reported a healthy daemon as not up (switch gen 314,
 # 2026-11-17).
 #
-# Add new long-running agents here. One-shot agents (KeepAlive = false, such
-# as colima and naturalScrollingToggle) exit by design and do not belong.
+# Add new long-running app-plane agents here. One-shot agents (KeepAlive = false,
+# such as colima and naturalScrollingToggle) exit by design and do not belong.
+#
+# Explicit exception: `org.nixos.opencode-litestream` is intentionally NOT in
+# this unconditional app-deploy health gate because:
+#   1. It is opt-in (`services.opencode.litestream.enable`, default false), so
+#      an unconditional entry would fail every app switch when disabled.
+#   2. Even when enabled, `opencode-litestream-start` intentionally refuses and
+#      sleeps 60 s on capacity/mount/gate refusal: a `-` PID-stability check
+#      would falsely report a sleeping refusal shell as `up`, and coupling app
+#      rollouts to backup disk headroom would block urgent OpenChamber/OpenCode/
+#      mcpx switches.
+#   3. Backup activation, restore verification, and remote cloud upload proof
+#      are verified separately outside the app switch gate (docs/services.md).
 health_services=(
   "org.nixos.openchamber http://127.0.0.1:3000/"
   # Single quotes: the launchctl lookup must run when the check runs, after

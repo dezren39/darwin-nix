@@ -50,11 +50,17 @@ opencode-db-backup-prune.sh
 opencode-db-backup-prune.test.sh
 opencode-db-backup.sh
 opencode-db-backup.test.sh
+opencode-db-guard.sh
+opencode-db-guard.test.sh
 opencode-db-pids.test.sh
 opencode-db-prune.sh
 opencode-db-prune.test.sh
+opencode-db-snapshot.test.sh
 opencode-db-vacuum.sh
 opencode-db-vacuum.test.sh
+opencode-litestream-cli.sh
+opencode-litestream-drill.test.sh
+opencode-litestream-preflight.sh
 opencode-notifier-deploy.test.sh
 opencode-prune-report.test.sh
 opencode-tmp-guard.test.sh

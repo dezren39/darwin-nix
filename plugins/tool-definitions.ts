@@ -38,9 +38,10 @@ export const SKILL_DESCRIPTIONS: Record<string, string> = {
 }
 
 // These capabilities stay in Code Mode search; only their always-printed full
-// signatures go away. Keep comms.msg pinned so coordination needs no lookup.
+// signatures go away. Coordination tools remain executable after one search;
+// do not preload the full messaging administration schema into non-comms tasks.
 export const SEARCH_ONLY = [
-  "comms_topics", "comms_sessions", "opencode_session_move",
+  "comms_msg", "comms_topics", "comms_sessions", "opencode_session_move",
   "opencode_worktree_create", "opencode_worktree_list", "opencode_worktree_remove",
 ]
 
@@ -49,7 +50,7 @@ export const SEARCH_ONLY = [
 // UI/secret tools remain native: they cannot run in Code Mode's sandbox.
 export const NATIVE_TO_SEARCH = [
   "plan_info", "route_adjust", "route_stats", "route_usage",
-  "mcpx_discover", "mcpx_project", "mcpx_retract",
+  "mcpx_discover", "mcpx_project", "mcpx_retract", "webfetch", "websearch",
 ]
 
 function load() {

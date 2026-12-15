@@ -211,6 +211,16 @@ else
   esac
 fi
 
+# Decoupled app deploy exception: org.nixos.opencode-litestream MUST NOT be in
+# unconditional health_services (opt-in via services.opencode.litestream.enable
+# default false; 60s refusal sleep would false-green a `-` PID stability check).
+LITESTREAM_ENTRY=$(grep -E "^[[:space:]]*['\"]org\.nixos\.opencode-litestream\b" "$SCRIPT" || true)
+if [ -n "$LITESTREAM_ENTRY" ]; then
+  fail "org.nixos.opencode-litestream must not be unconditionally in health_services (got: $LITESTREAM_ENTRY)"
+else
+  ok "org.nixos.opencode-litestream decoupled from unconditional app health_services"
+fi
+
 # --- brew_upgrade skip branch survives a missing Brewfile (#2031) ----
 # grep finds no Brewfile path in ./result/activate, so the pipeline exits 1;
 # under pipefail + errexit that aborted ./s before the documented skip

@@ -289,6 +289,24 @@ let
     # mcpx/git/openssh by store path restarted OpenChamber, and dropped every
     # client connection, whenever any of them changed (dezren39/darwin-nix#663).
     export PATH="${state}/bin:/run/current-system/sw/bin:${config.environment.systemPath}"
+    # Database start gate (opencode-db-protection.nix, 2026-12-15 incident):
+    # never start OpenChamber -- and with it a managed `opencode serve` that
+    # bootstraps whatever file it finds -- while opencode-db-guard holds a
+    # quarantine, or while the database is missing, 0-byte, unreadable,
+    # 0-session, or far below its high-water mark. Runs BEFORE claiming any
+    # one-shot rotate-next-start request so a refused start never consumes
+    # credential rotation. Fails closed if the guard binary is missing.
+    # The gate sleeps before exiting so KeepAlive does not spin. By its stable
+    # profile path, like service-event above, so guard changes do not change
+    # this script (OpenChamber's deploy key).
+    if [ ! -x /run/current-system/sw/bin/opencode-db-guard ]; then
+      echo "openchamber-serve: refusing to start: /run/current-system/sw/bin/opencode-db-guard is missing or not executable" >&2
+      if [ -x /run/current-system/sw/bin/service-event ]; then
+        /run/current-system/sw/bin/service-event openchamber-agent agent.db-guard-missing pid=$$ || true
+      fi
+      exit 1
+    fi
+    /run/current-system/sw/bin/opencode-db-guard gate || exit 1
     # One-shot managed-credential rotation (docs/services.md, "Deferred
     # activation"). The pinned fork's runtime reads
     # OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true once at boot and deletes it

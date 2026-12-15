@@ -966,6 +966,31 @@ rec {
               bash pkgs/alt-tab-debug.test.sh
               touch $out
             '';
+        # The context diagnostics are offline fixtures, not live provider probes.
+        # Stage their transitive imports too: capture loads the description plugin,
+        # and warming policy parsing invokes Node with the shared JSONC parser.
+        context-diagnostics-tests =
+          pkgs.runCommandLocal "context-diagnostics-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.nodejs_24
+                pkgs.python3
+              ];
+              src = inputs.self;
+            }
+            ''
+              mkdir -p scripts/context-diet-capture plugins .agents/skills/delegate/scripts
+              cp $src/scripts/context-diet-capture.test.mjs $src/scripts/context-warming-check.py $src/scripts/context-warming-check.test.py scripts/
+              cp $src/scripts/context-diet-capture/index.ts scripts/context-diet-capture/
+              cp $src/plugins/tool-definitions.ts plugins/
+              cp $src/.agents/skills/delegate/scripts/jsonc.mjs .agents/skills/delegate/scripts/
+              chmod -R u+w scripts plugins .agents
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              node scripts/context-diet-capture.test.mjs
+              python3 scripts/context-warming-check.test.py
+              touch $out
+            '';
         orphaned-python-suites-tests =
           pkgs.runCommandLocal "orphaned-python-suites-tests"
             {

@@ -298,29 +298,47 @@
   // mentioned "unpushed" near " +" or " -f ". Each rule starts at "git" (plain,
   // or after one character: a space, "/" or a quote, for env/command/full-path/
   // bash -c forms). "?" is one character; a trailing " *" also matches the end.
+  // Short flags combined with -f are listed by letter (-fu, -uf, -qf, -vf, -nf,
+  // -df): a "-?f" glob would also match "--follow-tags".
   // Text that literally names a force push ("git push --force") is still refused.
   // Cases: scripts/check-force-push-deny.ts.
   "permissions": [
     {"action":"*","resource":"*","effect":"allow"},
     {"action":"shell","resource":"git push*--force*","effect":"deny"},
     {"action":"shell","resource":"git push* -f *","effect":"deny"},
-    {"action":"shell","resource":"git push* -?f*","effect":"deny"},
     {"action":"shell","resource":"git push* -f?*","effect":"deny"},
+    {"action":"shell","resource":"git push* -uf*","effect":"deny"},
+    {"action":"shell","resource":"git push* -qf*","effect":"deny"},
+    {"action":"shell","resource":"git push* -vf*","effect":"deny"},
+    {"action":"shell","resource":"git push* -nf*","effect":"deny"},
+    {"action":"shell","resource":"git push* -df*","effect":"deny"},
     {"action":"shell","resource":"git push* +*","effect":"deny"},
     {"action":"shell","resource":"git * push*--force*","effect":"deny"},
     {"action":"shell","resource":"git * push* -f *","effect":"deny"},
-    {"action":"shell","resource":"git * push* -?f*","effect":"deny"},
     {"action":"shell","resource":"git * push* -f?*","effect":"deny"},
+    {"action":"shell","resource":"git * push* -uf*","effect":"deny"},
+    {"action":"shell","resource":"git * push* -qf*","effect":"deny"},
+    {"action":"shell","resource":"git * push* -vf*","effect":"deny"},
+    {"action":"shell","resource":"git * push* -nf*","effect":"deny"},
+    {"action":"shell","resource":"git * push* -df*","effect":"deny"},
     {"action":"shell","resource":"git * push* +*","effect":"deny"},
     {"action":"shell","resource":"*?git push*--force*","effect":"deny"},
     {"action":"shell","resource":"*?git push* -f *","effect":"deny"},
-    {"action":"shell","resource":"*?git push* -?f*","effect":"deny"},
     {"action":"shell","resource":"*?git push* -f?*","effect":"deny"},
+    {"action":"shell","resource":"*?git push* -uf*","effect":"deny"},
+    {"action":"shell","resource":"*?git push* -qf*","effect":"deny"},
+    {"action":"shell","resource":"*?git push* -vf*","effect":"deny"},
+    {"action":"shell","resource":"*?git push* -nf*","effect":"deny"},
+    {"action":"shell","resource":"*?git push* -df*","effect":"deny"},
     {"action":"shell","resource":"*?git push* +*","effect":"deny"},
     {"action":"shell","resource":"*?git * push*--force*","effect":"deny"},
     {"action":"shell","resource":"*?git * push* -f *","effect":"deny"},
-    {"action":"shell","resource":"*?git * push* -?f*","effect":"deny"},
     {"action":"shell","resource":"*?git * push* -f?*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* -uf*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* -qf*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* -vf*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* -nf*","effect":"deny"},
+    {"action":"shell","resource":"*?git * push* -df*","effect":"deny"},
     {"action":"shell","resource":"*?git * push* +*","effect":"deny"}
   ]
 }

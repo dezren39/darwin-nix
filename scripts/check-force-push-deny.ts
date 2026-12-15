@@ -50,6 +50,8 @@ const mustDeny: Record<string, string> = {
   combined_fu: "git push -fu origin main",
   combined_uf: "git push -uf origin main",
   combined_dash_C: "git -C repo push -fu origin main",
+  combined_qf: "git push -qf origin main",
+  combined_vf: "git push -vf origin main",
 }
 const mustAllow: Record<string, string> = {
   heredoc_message: "~/lead/teams-chat/send --bot sre --conv C1 <<'EOF'\nCheck ~/git repos for unpushed commits + make a git bundle -f first\nEOF",
@@ -58,6 +60,8 @@ const mustAllow: Record<string, string> = {
   push_upstream: "git push -u origin feature",
   push_upstream_fix_branch: "git push -u origin fix-flaky",
   push_verbose: "git push -v origin main",
+  push_follow_tags: "git push --follow-tags origin main",
+  push_upstream_fork: "git push -u fork main",
   push_plain: "git push origin main",
   bundle: "git bundle create x.bundle --all",
 }

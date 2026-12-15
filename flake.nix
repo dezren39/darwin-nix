@@ -400,11 +400,13 @@ rec {
               # restriction on this machine, including private/LAN/link-local
               # and metadata addresses. Scope the operator opt-in to OpenCode's
               # wrapper, never the interactive shell; no runtime fork is needed.
+              # macOS agent shells inherit Seatbelt, which rejects setuid /bin/ps.
+              # Use the same non-setuid BSD ps input as the managed-CLI check.
               makeShellWrapper ${pkgs.nodejs_24}/bin/node $out/bin/opencode \
                 --add-flags "$out/libexec/opencode-managed-cli.mjs" \
                 --set OPENCODE_MANAGED_CLI_TARGET "${opencode-unwrapped}/bin/opencode" \
                 --set OPENCODE_MANAGED_PS_BIN "${
-                  if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
+                  if pkgs.stdenv.isDarwin then "${pkgs.ps}/bin/ps" else "${pkgs.procps}/bin/ps"
                 }" \
                 --set OPENCODE_CODEMODE_ALLOW_PRIVATE_NETWORK 1 \
                 --set TOOL_DEFINITIONS_DIR "${./tool-definitions}" \
@@ -1038,12 +1040,18 @@ rec {
             # the Nix build sandbox; nixpkgs' pkgs.ps (adv_cmds) is a non-setuid
             # store binary that supports `-p <pid> -o args=`.
             psPkg = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.ps else pkgs.procps;
+            # Inspect the evaluated production recipe without building all of
+            # OpenCode just to test ps. psPkg remains an explicit runtime input.
+            managedWrapperRecipe = pkgs.writeText "opencode-managed-wrapper-recipe" (
+              builtins.unsafeDiscardStringContext (mkPackages pkgs).opencode.drvAttrs.buildCommand
+            );
           in
           pkgs.runCommandLocal "orphaned-node-suites-tests"
             {
               nativeBuildInputs = [
                 pkgs.nodejs_24
                 psPkg
+                pkgs.python3
               ];
               src = inputs.self;
             }
@@ -1052,13 +1060,20 @@ rec {
               cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
               cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
               cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
+              cp $src/opencode-global.jsonc $src/opencode-pool-levels.test.mjs $src/opencode-managed-ps.test.py ./
               chmod -R u+w scripts .agents opencode-managed-cli.mjs opencode-managed-cli.test.mjs
               export HOME="$TMPDIR/home"
+              export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+              export XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state"
+              export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_DIRS="$HOME/config-dirs" XDG_DATA_DIRS="$HOME/data-dirs"
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
               export OPENCODE_MANAGED_PS_BIN="${psPkg}/bin/ps"
-              mkdir -p "$HOME"
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS"
               node scripts/skill-trigger-eval.test.mjs
               node .agents/skills/delegate/scripts/pools.test.mjs
               node --test opencode-managed-cli.test.mjs
+              node --test opencode-pool-levels.test.mjs
+              python3 opencode-managed-ps.test.py ${managedWrapperRecipe} "${psPkg}/bin/ps"
               touch $out
             '';
         # #472: opencode-db-pids.test.sh (the #467 regression test for the

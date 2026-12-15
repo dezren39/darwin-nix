@@ -795,6 +795,121 @@ class TailFileTest(unittest.TestCase):
 
 
 
+class Utf8PagingTest(unittest.TestCase):
+    """Issue #2542: job_public must not corrupt UTF-8 across pages.
+
+    Oracle: concatenating every page while following the server's own
+    byte cursors reconstructs the spool bytes decoded as UTF-8 exactly,
+    on both streams; a running job whose spool currently ends mid-code
+    point withholds the partial character (cursor stops before it)
+    until its continuation bytes land.
+    """
+
+    def _import_agent(self):
+        with tempfile.NamedTemporaryFile("w", suffix="-token",
+                                         delete=False) as f:
+            f.write("utf8-paging-test-token\n")
+            token_path = f.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        return la
+
+    def _job(self, la, state_dir, job_id, out_bytes, err_bytes,
+             state="done"):
+        spool = la.job_dir(job_id)
+        spool.mkdir(parents=True)
+        (spool / "stdout").write_bytes(out_bytes)
+        (spool / "stderr").write_bytes(err_bytes)
+        return {"id": job_id, "state": state, "proc": None,
+                "exit": 0 if state == "done" else None, "cwd": "/",
+                "cmd_repr": "test", "started_at": time.time(),
+                "ended_at": time.time() if state == "done" else None,
+                "interrupted": False}
+
+    def _drain(self, la, job):
+        out_text, err_text = "", ""
+        out_off = err_off = 0
+        for _ in range(10):
+            page = la.job_public(job, out_off, err_off)
+            out_text += page["stdout"]
+            err_text += page["stderr"]
+            if (page["out_next"] == out_off
+                    and page["err_next"] == err_off):
+                break
+            out_off, err_off = page["out_next"], page["err_next"]
+        return out_text, err_text, out_off, err_off
+
+    def test_multibyte_characters_straddling_pages_survive(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                # '€' is 3 bytes: place it straddling the stdout page
+                # boundary (1 byte in page 1) and the stderr boundary
+                # (2 bytes in page 1) so both split shapes are covered.
+                expected_out = "a" * (la.MAX_OUT - 1) + "€z"
+                expected_err = "b" * (la.MAX_OUT - 2) + "€y"
+                job = self._job(
+                    la, state_dir, "utf8-pages",
+                    expected_out.encode("utf-8"),
+                    expected_err.encode("utf-8"))
+                out_text, err_text, out_off, err_off = self._drain(
+                    la, job)
+        self.assertEqual(out_text, expected_out)
+        self.assertEqual(err_text, expected_err)
+        self.assertEqual(out_off, len(expected_out.encode("utf-8")))
+        self.assertEqual(err_off, len(expected_err.encode("utf-8")))
+
+    def test_running_job_withholds_partial_character_until_it_lands(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                full = "a" * (la.MAX_OUT - 1) + "€z"
+                encoded = full.encode("utf-8")
+                # Spool ends one byte into the '€' while still running.
+                job = self._job(la, state_dir, "utf8-running",
+                                encoded[:la.MAX_OUT], b"",
+                                state="running")
+                # job_state only believes "running" with a live proc.
+                proc = subprocess.Popen(["sleep", "30"])
+                job["proc"] = proc
+                try:
+                    first = la.job_public(job)
+                finally:
+                    proc.terminate()
+                    proc.wait()
+                job["proc"] = None
+                self.assertEqual(first["stdout"], "a" * (la.MAX_OUT - 1))
+                self.assertEqual(first["out_next"], la.MAX_OUT - 1)
+                # The continuation lands and the job finishes: the next
+                # page completes the character and the cursor ends at
+                # EOF (no replacement characters, no stalled cursor).
+                spool = la.job_dir("utf8-running")
+                (spool / "stdout").write_bytes(encoded)
+                job["state"] = "done"
+                job["exit"] = 0
+                job["ended_at"] = time.time()
+                second = la.job_public(job, first["out_next"],
+                                       first["err_next"])
+                self.assertEqual(first["stdout"] + second["stdout"],
+                                 full)
+                self.assertEqual(second["out_next"], len(encoded))
+
+    def test_done_job_flushes_truncated_trailing_sequence(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                # A finished job's spool ends mid-code point forever:
+                # the page must still terminate at EOF with a
+                # replacement character, not withhold forever.
+                payload = b"abc" + "€".encode("utf-8")[:2]
+                job = self._job(la, state_dir, "utf8-truncated",
+                                payload, b"")
+                page = la.job_public(job)
+                self.assertEqual(page["stdout"], "abc�")
+                self.assertEqual(page["out_next"], len(payload))
+
+
 class JobsListShapeTest(unittest.TestCase):
     """Issue #1503: GET /jobs is a summary; output lives on /jobs/<id>.
 

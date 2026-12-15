@@ -606,6 +606,48 @@ rec {
               pytest -q -p no:cacheprovider
               touch $out
             '';
+        atuin-zsh-init-tests =
+          let
+            programs =
+              (import ./homePrograms.nix {
+                inherit inputs pkgs;
+                system = pkgs.stdenv.hostPlatform.system;
+              }).programs;
+            snippet = import ./atuin-zsh-init.nix {
+              inherit (pkgs) lib;
+              package = programs.atuin.package;
+              flags = programs.atuin.flags;
+            };
+            snippetFile = pkgs.writeText "atuin-zsh-init" snippet;
+          in
+          assert !programs.atuin.enableZshIntegration;
+          # Regex comparison cannot carry store context. Only this assertion
+          # drops it; the production init and snippetFile still root Atuin.
+          assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext snippet) (
+            builtins.unsafeDiscardStringContext programs.zsh.initContent
+          );
+          pkgs.runCommandLocal "atuin-zsh-init-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.zsh
+              ];
+              passthru = {
+                inherit snippet;
+                atuinPackage = programs.atuin.package;
+                zshPackage = pkgs.zsh;
+              };
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+              export XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state"
+              export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_DIRS="$HOME/config-dirs" XDG_DATA_DIRS="$HOME/data-dirs"
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS"
+              python3 ${./atuin-zsh-init.test.py} ${snippetFile} ${pkgs.zsh}/bin/zsh ${programs.atuin.package}/bin/atuin
+              touch $out
+            '';
         # #1873: tests/fmt-tidy-propagation.sh is the hermetic regression
         # for #1801 (`just fmt` swallowing a flake-tidy failure via
         # `|| true`). Nothing ran it: it lives outside pkgs/flake-tidy's

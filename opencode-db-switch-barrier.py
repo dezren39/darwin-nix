@@ -28,7 +28,7 @@
 #   markers exist; without --skip-if-deferred it refuses while deferred.
 #   Otherwise it proves the NEW SELECTED Core is genuinely healthy (Chamber
 #   LaunchAgent owning port 3000, store.json v2 sole active generation matching
-#   selected build, live PID/UID/lstart/ancestry-or-adoption, port LISTEN, sole
+#   selected build, live PID/UID/lstart/ancestry-or-registry-validated-adoption, port LISTEN, sole
 #   DB ownership + owner.json sidecar when required or present, no-proxy /
 #   no-redirect GET /api/info unauth 401 + Basic auth 200 with exact PID and
 #   selected version; credentials strictly in RAM/header, never argv/env/logs/
@@ -127,6 +127,7 @@ def cfg_env() -> dict[str, str]:
             "OPENCODE_BARRIER_MANAGED_STORE",
             os.path.join(home, ".config/openchamber/managed-opencode/store.json"),
         ),
+        "registry_dir": os.environ.get("OPENCODE_BARRIER_MANAGED_REGISTRY_DIR", ""),
         "deploy_control_dir": os.environ.get(
             "OPENCODE_BARRIER_DEPLOY_CONTROL_DIR",
             os.path.join(home, ".local/state/openchamber/deploy-control"),
@@ -758,6 +759,84 @@ def cmdline_matches_expected_executable(
     return False
 
 
+def _registry_birth(record: dict[str, Any], *keys: str) -> Any:
+    """First present process-birth identity among flat/nested record fields."""
+    for key in keys:
+        if record.get(key) is not None:
+            return record.get(key)
+    for nest_key in ("identity", "ownerIdentity"):
+        nested = record.get(nest_key)
+        if isinstance(nested, dict):
+            for key in keys:
+                if nested.get(key) is not None:
+                    return nested.get(key)
+    return None
+
+
+def verify_adopted_core_registry(
+    cfg: dict[str, str],
+    *,
+    core_pid: int,
+    core_lstart: str,
+    oc_pid: int,
+    role: str,
+) -> None:
+    """Bind an orphaned (ppid=1) Core to OpenChamber's managed-process registry.
+
+    `ppid=1` alone proves nothing: launchd re-parents any orphan. Acceptance
+    requires the registry record `managed-opencode/<pid>.json` (in the managed
+    store's directory, or OPENCODE_BARRIER_MANAGED_REGISTRY_DIR) to name the
+    ACTUAL live launchd Chamber (`ownerPid` == oc_pid) and, where the record
+    carries process-birth identity, to match the live Core and Chamber
+    lstarts. A missing, malformed, foreign-owned, or stale record refuses.
+    This is Chamber-to-Core adoption evidence only; the Core-to-DB owner
+    sidecar check (verify_owner_sidecar) stays separate.
+    """
+    registry_dir = cfg["registry_dir"] or os.path.dirname(cfg["store_path"])
+    record_path = os.path.join(registry_dir, f"{core_pid}.json")
+    if not os.path.lexists(record_path):
+        raise RuntimeError(
+            f"{role} pid={core_pid} is adopted (ppid=1) but has no managed-process "
+            f"registry record at {record_path}; ppid=1 alone does not prove Chamber ownership"
+        )
+    raw = read_regular_bounded(record_path, MAX_JSON_BYTES)
+    try:
+        record = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"managed-process registry record {record_path} is invalid JSON: {exc}") from exc
+    if not isinstance(record, dict):
+        raise RuntimeError(f"managed-process registry record {record_path} is not a JSON object")
+    rec_pid = record.get("pid")
+    if rec_pid is not None and rec_pid != core_pid:
+        raise RuntimeError(
+            f"managed-process registry record {record_path} pid={rec_pid!r} != {role} pid={core_pid}"
+        )
+    owner_pid = record.get("ownerPid")
+    if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid != oc_pid:
+        raise RuntimeError(
+            f"managed-process registry record for {role} pid={core_pid} has ownerPid={owner_pid!r}, "
+            f"expected the live launchd Chamber pid={oc_pid}"
+        )
+    core_birth = _registry_birth(record, "startTime", "lstart", "birth")
+    if core_birth is not None and core_birth != core_lstart:
+        raise RuntimeError(
+            f"managed-process registry record for {role} pid={core_pid} has stale process-birth "
+            f"identity startTime={core_birth!r} != live lstart={core_lstart!r}"
+        )
+    owner_birth = _registry_birth(record, "ownerStartTime", "ownerLstart", "ownerBirth")
+    if owner_birth is not None:
+        oc_proc = ps_single(cfg, oc_pid)
+        if oc_proc is None:
+            raise RuntimeError(
+                f"cannot verify registry owner identity: live Chamber pid={oc_pid} is not running"
+            )
+        if owner_birth != oc_proc["lstart"]:
+            raise RuntimeError(
+                f"managed-process registry record for {role} pid={core_pid} has stale owner "
+                f"identity ownerStartTime={owner_birth!r} != live Chamber lstart={oc_proc['lstart']!r}"
+            )
+
+
 def verify_owner_sidecar(
     cfg: dict[str, str],
     *,
@@ -888,7 +967,11 @@ def verify_selected_core_once(cfg: dict[str, str]) -> dict[str, Any]:
     my_uid = effective_uid(cfg)
     if proc["uid"] != my_uid:
         raise RuntimeError(f"active Core pid={core_pid} uid={proc['uid']} != expected uid={my_uid}")
-    if proc["ppid"] not in (oc_pid, 1):
+    if proc["ppid"] == 1:
+        verify_adopted_core_registry(
+            cfg, core_pid=core_pid, core_lstart=proc["lstart"], oc_pid=oc_pid, role="active Core"
+        )
+    elif proc["ppid"] != oc_pid:
         raise RuntimeError(
             f"active Core pid={core_pid} ppid={proc['ppid']} is neither OpenChamber pid={oc_pid} nor adopted pid=1"
         )
@@ -950,7 +1033,15 @@ def verify_selected_core_once(cfg: dict[str, str]) -> dict[str, Any]:
                 raise RuntimeError(
                     f"draining DB holder pid={extra_pid} uid={d_proc['uid']} != expected uid={my_uid}"
                 )
-            if d_proc["ppid"] not in (oc_pid, 1):
+            if d_proc["ppid"] == 1:
+                verify_adopted_core_registry(
+                    cfg,
+                    core_pid=extra_pid,
+                    core_lstart=d_proc["lstart"],
+                    oc_pid=oc_pid,
+                    role="draining DB holder",
+                )
+            elif d_proc["ppid"] != oc_pid:
                 raise RuntimeError(
                     f"draining DB holder pid={extra_pid} ppid={d_proc['ppid']} is neither OpenChamber pid={oc_pid} nor adopted pid=1"
                 )

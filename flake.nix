@@ -667,6 +667,26 @@ rec {
               bash tests/plannotator-setup-digest.sh
               touch $out
             '';
+        # tests/controlup-memory-kick.sh feeds the CoreAgent restart script
+        # fake footprint readings and a recording launchctl stand-in, so a
+        # wrong threshold or unit conversion fails here, not on the machine.
+        controlup-memory-kick-tests =
+          pkgs.runCommandLocal "controlup-memory-kick-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.gawk
+                pkgs.gnugrep
+              ];
+            }
+            ''
+              mkdir -p scripts tests
+              cp ${./scripts/controlup-memory-kick.sh} scripts/controlup-memory-kick.sh
+              cp ${./tests/controlup-memory-kick.sh} tests/controlup-memory-kick.sh
+              bash tests/controlup-memory-kick.sh "$PWD"
+              touch $out
+            '';
         # #1887: tests/failing-jobs-extraction.sh pins the main-broken
         # watcher's failing-jobs extraction (`.github/scripts/
         # failing-jobs.sh`) against saved jobs-JSON pages, so a copy

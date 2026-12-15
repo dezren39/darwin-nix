@@ -82,6 +82,7 @@ rebuild-staging.test.sh
 rebuild.sh
 search.sh
 search.test.sh
+scripts/controlup-memory-kick.sh
 simple-rebuild-phase-build.test.sh
 simple-rebuild-token-race.test.sh
 simple-rebuild.sh
@@ -89,6 +90,7 @@ simple-rebuild.test.sh
 spotlight-exclude-artifacts.test.sh
 symlink-scripts.test.sh
 symlinker.sh
+tests/controlup-memory-kick.sh
 tests/failing-jobs-extraction.sh
 tests/fmt-tidy-propagation.sh
 tests/plannotator-setup-digest.sh

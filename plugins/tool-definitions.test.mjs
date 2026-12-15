@@ -94,6 +94,27 @@ await test("shipped search and file descriptions are concise, current v2 guidanc
   }
 })
 
+await test("Nix wrapper roots the shipped plugin and immutable definition directory", async () => {
+  const { readFile, readdir } = await import("node:fs/promises")
+  const source = await readFile(new URL("../flake.nix", import.meta.url), "utf8")
+  const start = source.indexOf("        opencode =\n")
+  const end = source.indexOf("        # Not built here:", start)
+  assert.ok(start >= 0 && end > start, "nonempty real wrapper declaration is the premise")
+  const wrapper = source.slice(start, end)
+  // Oracle: the activation contract requires these Nix source paths, not a
+  // mutable HOME checkout. The full deploy then checks the realized artifacts.
+  assert.match(wrapper, /--set TOOL_DEFINITIONS_DIR "\$\{\.\/tool-definitions\}"/)
+  assert.match(wrapper, /ln -s "\$\{\.\/plugins\/tool-definitions\.ts\}" "\$out\/libexec\/opencode-tool-definitions\.ts"/)
+  assert.doesNotMatch(wrapper, /TOOL_DEFINITIONS_DIR[^\n]*(?:HOME|\.config)/)
+  const expected = ["edit", "glob", "grep", "mcpx_discover", "mcpx_exec", "mcpx_project", "mcpx_retract", "question", "shell", "skill", "subagent", "todowrite", "webfetch", "websearch", "write"]
+  const directory = new URL("../tool-definitions/", import.meta.url)
+  const files = (await readdir(directory)).filter(name => name.endsWith(".txt")).sort()
+  assert.deepEqual(files, expected.map(name => `${name}.txt`), "exact approved 15-file description set")
+  for (const name of files) assert.ok((await readFile(new URL(name, directory), "utf8")).trim().length > 0, `${name}: nonempty`)
+  const plugin = await readFile(new URL("./tool-definitions.ts", import.meta.url), "utf8")
+  assert.match(plugin, /process\.env\.TOOL_DEFINITIONS_DIR/)
+})
+
 await test("stale v1 shell/subagent descriptions never replace upstream v2 tools", async () => {
   const dir = await fixtureDir("stale-v1", [
     ["bash.txt", "${intro}\nOS: ${os}"],

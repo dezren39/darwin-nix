@@ -37,7 +37,8 @@ the Mac's deploy path, which is unchanged.
 
 | Service | launchd label | Program | Listens | Logs |
 |---|---|---|---|---|
-| OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | `~/.local/state/openchamber/start`, a link to the start script in the store | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
+| OpenChamber | `org.nixos.openchamber` (`openchamber.nix`) | Stock `/bin/sh -c` running an OpenChamber-only barrier guard (see [Deferred activation](#deferred-activation)) and then the shared `launchd-wait-exec.sh` with `~/.local/state/openchamber/start` as `$0`: waits for it, its store target and its `#!` interpreter, then `exec`s it | `127.0.0.1:3000` | `~/Library/Logs/openchamber.log` |
+| OpenChamber desktop auto-open | `org.nixos.openchamber-desktop` (`openchamber.nix`, `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) | Stock `/bin/sh -c` launcher that waits for `/Applications/Nix Apps/OpenChamber.app` and `http://127.0.0.1:3000/`, retrying on failure until `/usr/bin/open --env` succeeds and exits `0` | nothing | `~/Library/Logs/openchamber-desktop-launch.log` |
 | OpenCode (the one OpenChamber manages) | none: a child of OpenChamber, left running across OpenChamber restarts (`AbandonProcessGroup = true`) | `~/.local/state/openchamber/bin/opencode`, a link to the wrapped fork build | a random `127.0.0.1` port | `~/.local/share/opencode/log/` |
 | mcpx | `org.nixos.mcpx` (canonical darwin module, program overridden in `mcpx-agent.nix`) | `/usr/local/libexec/mcpx-user/mcpx`, a root-owned copy of a store wrapper refreshed at activation (fixed path, so macOS lists it as "mcpx"; activation restarts the agent when it or the module's copy changes), that runs `mcpx --config ~/.config/mcpx/config.json stop`, then `exec mcpx daemon --config ~/.config/mcpx/config.json` | a unix socket `~/.local/state/mcpx/daemon-<hash>.sock`, plus a loopback HTTP port | `~/Library/Logs/mcpx.log` (was `/tmp/mcpx.err.log`, emptied at boot), `~/.local/state/mcpx/logs/mcpx-<date>.jsonl` |
 | service-monitor | `org.nixos.service-events` (`configuration.nix`) | `service-monitor` from `pkgs/service-events` | nothing | `~/Library/Logs/nix-services/events.jsonl` (see [the service event log](#the-service-event-log)) |
@@ -45,9 +46,18 @@ the Mac's deploy path, which is unchanged.
 The desktop app (`/Applications/Nix Apps/OpenChamber.app`) is meant to be only a
 window onto the server at port 3000. It decides that from
 `OPENCHAMBER_SERVER_URL` and `OPENCHAMBER_SKIP_LOCAL_SERVER=1`, which it reads
-after merging the **login shell's** environment (`packages/electron/main.mjs`,
-`inheritUserShellEnv`, then `shouldSkipLocalServer`). They are set in
-`environment.variables` for that reason. `launchd.user.envVariables` alone is
+from its own environment first and fills in from the **login shell's**
+environment only when unset (`packages/electron/main.mjs`, `inheritUserShellEnv`,
+then `shouldSkipLocalServer`). At login, `org.nixos.openchamber-desktop` waits
+until `127.0.0.1:3000` answers HTTP and launches the app via stock
+`/usr/bin/open --env` with both variables set explicitly, so login auto-open
+does not rely on store-backed shell initialization; `KeepAlive = {
+SuccessfulExit = false; }` with `ThrottleInterval = 5` retries across slow cold
+boots until the open succeeds with exit `0`, after which launchd ends the job
+so quitting the app manually stays quit until the next login (or a switch whose
+`org.nixos.openchamber-desktop` plist changes and reloads once with
+`RunAtLoad`). For interactive launches (Spotlight, Dock, Finder), both variables
+are also set in `environment.variables`; `launchd.user.envVariables` alone is
 applied by `launchctl setenv` during activation and is gone after every reboot.
 Without them the app runs its own server (`0.0.0.0:<random port>`, reachable from
 the LAN) and its own OpenCode beside the agent's. Both OpenChamber servers then
@@ -60,13 +70,12 @@ should list nothing.
 A second app at `/Applications/OpenChamber.app` (version 2.1.0, installed by hand)
 is not managed by nix and goes stale.
 
-The terminal UI runs its own shared OpenCode service (`opencode serve --service`,
-state in `~/.local/state/opencode/service.json`), separate from OpenChamber's. The
-first terminal client starts it detached, in its own process group with no
-terminal, so closing that terminal does not stop it; it is reparented to launchd
-and has no idle exit (dezren39/darwin-nix#669).
-Both open the one database `~/.local/share/opencode/opencode.db` (`OPENCODE_DB`,
-forced by the wrapper in `flake.nix`).
+Terminal clients use the same managed server: since dezren39/darwin-nix#2558
+the default `opencode` CLI attaches to the OpenCode that OpenChamber
+manages instead of starting a separate shared service; see
+[`opencode-managed-cli.md`](opencode-managed-cli.md). Every OpenCode here opens
+the one database `~/.local/share/opencode/opencode.db` (`OPENCODE_DB`, forced by
+the wrapper in `flake.nix`).
 
 **Which OpenCode config is live.** `~/.config/opencode` links through
 `~/nix/.opencode` and `~/Documents/.opencode` to `~/.opencode`, so every OpenCode
@@ -102,29 +111,124 @@ generation's at that moment.
 
 ### OpenChamber
 
-Its plist names the stable link `~/.local/state/openchamber/start`, so nix-darwin
-almost never restarts it. A plist change (as when `ExitTimeOut` was added) does,
-once. `home.activation.openchamberDeploy` decides instead:
+Its plist runs stock `/bin/sh -c` on the shared bootstrap `launchd-wait-exec.sh`
+with `~/.local/state/openchamber/start` as its `$0`; the bootstrap waits for
+`start` (and its `#!` interpreter) to become executable before `exec`ing it, so
+nix-darwin almost never restarts it and launchd does not fail pre-exec with
+`EX_CONFIG` (78) if `/nix/store` or the link is unavailable at login. A plist
+change (as when `ExitTimeOut` or the bootstrap itself changes) restarts it once.
+`home.activation.openchamberDeploy` decides on every switch instead:
 
 - The **deploy key** is `<start script store path>:<sha256 of the UI password
   file>`, compared with `~/.local/state/openchamber/deployed`.
-- Key changed (new OpenChamber, new start script, or new password): `launchctl
-  kickstart -k`. OpenChamber restarts and adopts the running OpenCode.
-- Key unchanged but the OpenCode link target changed: `launchctl kill SIGHUP`,
-  and OpenChamber hands its OpenCode over to the new binary in place.
+- Key changed while running (new OpenChamber, new start script, or new
+  password): `launchctl kickstart -k`. OpenChamber restarts and adopts the
+  running OpenCode.
+- Key changed while down/parked/unloaded, or key unchanged while
+  down/parked/unloaded: bounded, checked recovery via `launchctl bootout` (only
+  when loaded, waiting for unload) and `launchctl bootstrap` through
+  `~/Library/LaunchAgents/org.nixos.openchamber.plist`. This avoids `launchctl
+  kickstart` hanging on jobs launchd parked after `EX_CONFIG` (78) and prevents
+  a down job from staying stopped behind `deploy.unchanged running=0`.
+- After every start, restart, or recovery — before emitting `deploy.restart` /
+  `deploy.recover` or writing `~/.local/state/openchamber/deployed` — a bounded
+  readiness gate verifies that launchd's tracked job
+  `pid` (different from the previous `pid` on restart) owns TCP `LISTEN` port
+  `3000` via `/usr/sbin/lsof` (in-process `startWebUiServer`,
+  `commands-serve.ts:221-300`) **and** `http://127.0.0.1:3000/` answers HTTP
+  (`401` counts as up). If an unrelated process holds port `3000`, activation
+  never kills it: it fails naming the job PID and actual port owner so the
+  deploy operator handles transition explicitly. The gate is an attempt bound,
+  not a wall-clock deadline: up to 151 attempts 0.2 s apart (at least 30 s of
+  sleeping), each running `launchctl print` and `lsof` (no timeout of their
+  own) and, only once the job PID owns the port, one `curl` capped at 2 s.
+- Key unchanged while running and the OpenCode link target changed: `launchctl
+  kill SIGHUP`, and OpenChamber hands its OpenCode over to the new binary in
+  place.
+- Key unchanged while running and OpenCode unchanged: no-op
+  (`deploy.unchanged running=1`).
 - After linking, it checks that `start` resolves to an executable and fails the
-  activation otherwise; launchd's only signal for a bad link is exit 78.
+  activation otherwise, so a broken link never reaches runtime silently.
 
 The start script names mcpx, git and openssh through `/run/current-system/sw/bin`,
 not their store paths, so updating them no longer changes the deploy key. Before
 dezren39/darwin-nix#663 every mcpx update restarted OpenChamber.
 
+### Deferred activation
+
+A controlled switch (an external controller that stops the running services,
+activates a built system with `darwin-rebuild activate`, then starts the new
+OpenChamber itself) can tell this module to update everything but start
+nothing. It talks to the module through marker files in
+`~/.local/state/openchamber/deploy-control`: a real directory, mode 0700, owned
+by the user; each marker a regular file (not a symlink), mode 0600, owned by
+the user, holding exactly a 32-character lowercase hex nonce and a newline. The
+contents are data: never sourced, evaluated or printed beyond the nonce.
+
+| Marker | Written by | Meaning |
+|---|---|---|
+| `defer-next-activation` | controller | defer the next activation |
+| `deferred-activation` | activation (atomic rename of the request) | the deferral happened; still a start barrier, not proof the service is up |
+| `deployed-key-<nonce>` | activation | the module's deploy key for the new build, mode 0600, never logged; the controller promotes it to `state/deployed` after its own checks |
+| `rotate-next-start` | controller | rotate the managed OpenCode credentials on the next start |
+| `rotate-consumed-<nonce>` | start script (atomic rename of the request) | audit record that one start claimed the rotation |
+
+- **Bootstrap guard.** The `org.nixos.openchamber` argv runs a guard before the
+  shared wait-exec bootstrap: while either `defer-next-activation` or
+  `deferred-activation` exists in any form (even empty, a directory or a
+  dangling symlink) it exits 1 without starting anything. It uses shell
+  builtins only. This also covers nix-darwin's launchd step, whose `load -w`
+  re-enables and starts a changed agent before Home Manager runs. skhd,
+  JankyBorders and the APIM proxy use the shared bootstrap without the guard.
+- **Activation with a valid request**: refuses first (exit 1, `deploy.defer-refused`,
+  no link or launchd change) if the directory or the request is invalid, if
+  the directory holds anything other than the request and earlier
+  `rotate-consumed-<nonce>` files (a barrier, a pending key, a rotation request
+  or a temporary file all count as stale), or, with no request, if a barrier
+  exists (an interrupted switch). Otherwise it updates `state/start` and
+  `state/bin/opencode` as usual, runs `launchctl disable`, boots the job out if
+  it is loaded and waits (bounded) for it to unload, writes
+  `deployed-key-<nonce>`, renames the request to `deferred-activation` (the
+  request or the barrier exists at every instant), and records
+  `deploy.deferred nonce=<nonce>`. It does not start or restart the job, send
+  SIGHUP, run the readiness gate, or write `state/deployed`. A failure in any of
+  those steps records `deploy.defer-failed` and leaves the request in place.
+  Under `DRY_RUN` it only reports what it would do.
+  - The unload wait is short (50 checks 0.1 s apart, about 5 s) because the
+    controller is expected to have stopped OpenChamber already; a job that
+    takes longer to exit makes the deferral fail safe (request kept, nothing
+    started), as does a non-zero `launchctl bootout` exit.
+  - A failure after `deployed-key-<nonce>` was written leaves that file
+    behind, and the next deferral refuses it as stale. Before retrying, the
+    operator must inspect the control directory and remove or promote that
+    key deliberately; do not simply rerun the activation.
+- **Without a request or barrier** activation is unchanged.
+- **Rotation.** The pinned fork's runtime reads
+  `OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true` once at boot and deletes it
+  (`packages/web/server/runtime.ts:946-947`); `serve --foreground` first
+  deletes every name listed in `OPENCHAMBER_INJECTED_ENV`
+  (`bin/lib/commands-serve.ts:233`). The start script therefore unsets any
+  inherited flag, strips only that name from `OPENCHAMBER_INJECTED_ENV`, and,
+  just before `exec`, renames a valid `rotate-next-start` to
+  `rotate-consumed-<nonce>` (never over an existing claim, verified after the
+  rename) and exports the flag to that one process (`agent.rotate-claimed`).
+  An invalid request, one whose claim already exists, or a malformed
+  `OPENCHAMBER_INJECTED_ENV` makes the start exit 1 with the request left in
+  place (`agent.rotate-refused`). A later start finds no request and does not
+  rotate.
+
 ### OpenCode (handover)
 
 When OpenChamber starts or reloads, it decides between adopting the recorded
-OpenCode and handing over to a new one, using
-`~/.config/openchamber/managed-opencode/state.json` (pid, port, binary, args,
-launch fingerprint, password, agent tool token). On a handover it starts the
+OpenCode and handing over to a new one, using the managed store
+`~/.config/openchamber/managed-opencode/store.json`: one document
+`{ schema_version: 2, generations: [...], handoffs: [...] }`. Each generation
+records `generation_id`, `pid`, `port`, `binary`, `args`, `fingerprint`,
+`state` (`starting`, `active`, `draining`, `closed`), the launch credentials
+(`password`, `agent_tool_token`) and `instance_dir`; closing a generation
+scrubs its credentials. `state.json` (and `draining.json`) are the retired v1
+files, read only once to migrate an older installation into the store
+(`managed-opencode-state.js` in the pinned fork). On a handover it starts the
 new OpenCode on its own port, sends new work there once it is healthy, and lets
 the old one finish running turns and event streams for up to 30 minutes
 (`DEFAULT_OPENCODE_DRAIN_GRACE_MS`, `draining-opencode.js`). If the new one
@@ -159,14 +263,52 @@ after model routes were saved) and `start (no-state)`.
 
 ### At login
 
-All three are user LaunchAgents (`RunAtLoad`, `KeepAlive`), so they start when
-the user logs in, not at boot before login; with FileVault on, the first login
-is also the unlock. launchd does not order agents, so OpenChamber's start
-script waits for its UI password (sops-nix) and then for `mcpx health`, each up
-to 300 x 0.1 s, before starting OpenChamber and its managed OpenCode; if either
-never arrives it exits 1 and KeepAlive retries. Waiting for mcpx stops an
-OpenCode that starts first from spawning its own daemon
-(developing-today/opencode#134).
+`org.nixos.openchamber`, `org.nixos.mcpx`, and `org.nixos.openchamber-desktop`
+are user LaunchAgents (`RunAtLoad`), so they start when the user logs in, not at
+boot before login; with FileVault on, the first login is also the unlock.
+launchd does not order agents, and `/nix/store` or deploy links can briefly be
+unavailable right at login. When launchd execs a program it cannot reach, it
+fails with `EX_CONFIG` (78) before any code runs and parks the job:
+
+- **Shared bootstrap `launchd-wait-exec.sh`.** `org.nixos.openchamber`,
+  `org.nixos.skhd`, `org.nixos.jankyborders` and
+  `org.nixos.cai-claude-apim-proxy` (all `KeepAlive = true`) run
+  `/bin/sh -c <launchd-wait-exec.sh> PROGRAM ARG...`: stock `/bin/sh` gets the
+  original program as `$0` and its arguments as `"$@"`, waits until the
+  program is an executable file and, when its first two bytes are `#!`, until
+  the interpreter it names is executable, then `exec`s the original argv
+  unchanged. It makes up to 120 checks 0.5 s apart (about 60 s; each check is
+  a stat plus, for a script, `/usr/bin/head -c 2` and one line read), then
+  exits 1 (never 78) so `KeepAlive` retries instead of parking the job. The
+  bootstrap holds no store path; the program path stays in the plist as an
+  argument. `configuration.nix` writes the prefix inline for the APIM proxy
+  and adds it with `lib.mkBefore` in front of nix-darwin's own skhd and
+  JankyBorders `ProgramArguments`, so their binaries and flags are unchanged.
+  It checks only the program and its interpreter, not libraries or programs
+  they start later, which live on the same `/nix` volume.
+- `org.nixos.openchamber` uses `ThrottleInterval = 5`, so a timed-out
+  bootstrap retries every 5 s.
+- Inside `openchamber-serve`, the UI password wait (sops-nix, up to 300 x 0.1 s)
+  is fatal (`exit 1` and `agent.no-ui-password`) so OpenChamber never serves
+  without a password.
+- `openchamber-serve` exports `OPENCODE_MCPX_DAEMON=0` so launchd solely owns
+  the mcpx gateway regardless of agent start order, with no `mcpx health`
+  startup precondition (avoiding `mcpx health`'s `autostart.pingTimeout = 2s`
+  and `http.requestTimeout = 10m` blocking startup against a wedged daemon).
+  OpenChamber starts even if mcpx is down, and the UI surfaces mcpx
+  unavailability directly.
+- `org.nixos.openchamber-desktop` (`RunAtLoad = true`,
+  `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval = 5`) starts via
+  stock `/bin/sh`; each attempt makes up to 180 checks 0.5 s apart for
+  `/Applications/Nix Apps/OpenChamber.app/Contents/MacOS/OpenChamber` and an
+  HTTP response from `http://127.0.0.1:3000/` (any status, including `401`;
+  each probe capped by curl at 2 s, so an attempt lasts at most about 7.5
+  minutes), then exits `1` so launchd retries across slower cold boots (e.g. store/daemon
+  becoming ready minutes after GUI login). Once ready it opens the app via
+  `/usr/bin/open --env` with `OPENCHAMBER_SERVER_URL` and
+  `OPENCHAMBER_SKIP_LOCAL_SERVER=1` and exits `0`, ending the job so quitting
+  the app manually stays quit until the next login (or a switch whose
+  `org.nixos.openchamber-desktop` plist changes and triggers `RunAtLoad` once).
 
 ## Only one of each
 
@@ -177,10 +319,15 @@ OpenCode that starts first from spawning its own daemon
     "disabled by daemon.autostart" and works again once the agent is up. It is a
     client setting, read by every CLI from the user config. A project
     `.mcpx.json` could turn it back on; there are none today.
-  - The OpenCode fork's mcpx plugin starts `mcpx daemon` itself when
-    `/v1/health` does not answer and ignores that setting
-    (`packages/core/src/tool/plugin/mcpx.ts`, `ensureDaemon`;
-    developing-today-forks/opencode#134).
+  - The OpenCode fork's mcpx plugin checks `OPENCODE_MCPX_DAEMON` first
+    (`daemonAutostartEnabled`, `packages/core/src/tool/plugin/mcpx.ts:86-91,353`
+    at opencode `dbee52d`) and then queries `mcpx settings get daemon.autostart`
+    (`mcpxDaemonAutostart`, `:115-132,362`). Caveat: when `mcpx settings get
+    daemon.autostart` fails, times out (5 s), or prints an unparseable answer,
+    `mcpxDaemonAutostart` falls back to `true` (allowing autostart).
+    `openchamber-serve` therefore exports `OPENCODE_MCPX_DAEMON=0` so launchd
+    (`org.nixos.mcpx`) remains the sole gateway owner even while mcpx is down or
+    `mcpx settings` fails.
   - So the agent's wrapper stops whatever answers on its socket before starting.
     launchd never runs two copies of one job, so that process is a stray.
   - A daemon that finds its socket held exits 1, "a daemon is already
@@ -318,8 +465,10 @@ pids, ports, exit codes and store paths, never secrets.
 | service-monitor | `conn.stats` | every 5 minutes per server: connections opened and closed |
 | service-monitor | `log.rotate` | an agent log passed 20 MB and was rotated (copy, then truncate; 3 kept) |
 | rebuild | `switch.begin`, `switch.activated`, `switch.fail`, `switch.incomplete`, `switch.recorded` | a `just switch`. Activation output goes to `~/Library/Logs/nix-services/switch-<time>.log`; `switch.incomplete` means `/run/current-system` did not move (#656) |
-| openchamber-deploy | `deploy.restart`, `deploy.start-failed`, `deploy.opencode-handover`, `deploy.unchanged` | what the switch decided for OpenChamber, with `cause` (`first-deploy`, `start-script-changed`, `ui-password-changed`, `opencode-changed`); `deploy.start-failed` means the start failed, the deployed marker was not updated, and the next activation retries |
-| openchamber-agent, mcpx-agent | `agent.start` | the agent's start script ran (pid, store path) |
+| openchamber-deploy | `deploy.restart`, `deploy.start-failed`, `deploy.recover`, `deploy.recover-failed`, `deploy.opencode-handover`, `deploy.unchanged` | what the switch decided for OpenChamber, with `cause` (`first-deploy`, `start-script-changed`, `ui-password-changed`, `opencode-changed`, or for down-job recovery `not-running`, `parked`, `unloaded`); `deploy.start-failed` means the start failed, the deployed marker was not updated, and the next activation retries |
+| openchamber-deploy | `deploy.deferred`, `deploy.defer-refused`, `deploy.defer-failed` | a [deferred activation](#deferred-activation) completed (`nonce`), was refused before any change (`cause`: `invalid-control-dir`, `invalid-request`, `stale-markers`, `interrupted`), or failed part-way with the request left in place (`cause`: `disable`, `bootout`, `pending-key`, `barrier`) |
+| openchamber-agent, mcpx-agent | `agent.start`, `agent.no-ui-password` | the agent's start script ran (`pid`, store path), or exited waiting for sops-nix UI password |
+| openchamber-agent | `agent.rotate-claimed`, `agent.rotate-refused` | the start script claimed a credential-rotation request (`nonce`), or refused to start because the request was invalid or already claimed, or `OPENCHAMBER_INJECTED_ENV` was malformed |
 
 Limits:
 - It samples, so a connection shorter than about 5 s may never be seen.
@@ -367,18 +516,24 @@ Limits:
   no trailing newline, so zsh prints a `%` after it; copy it with `sops -d
   --extract '["openchamber_ui_password"]' secrets/openchamber.yaml | pbcopy`.
   Changing it restarts OpenChamber (deploy key).
-- **Managed OpenCode password and OpenChamber's agent tool token:** in
-  `~/.config/openchamber/managed-opencode/state.json`. The server only listens on
+- **Managed OpenCode password and OpenChamber's agent tool token:** in the
+  active generation of `~/.config/openchamber/managed-opencode/store.json`
+  ([OpenCode (handover)](#opencode-handover)). The server only listens on
   loopback, and the token is only accepted from same-machine addresses
   (`agent-tool/runtime.js`). Both are **reused** across OpenChamber restarts on
   purpose, so the running OpenCode can be adopted
   (`ensureLocalOpenCodeServerPassword({ reusePassword })` in
   `auth-state-runtime.js`; `createChildEnv({ reuseToken })` in
   `agent-tool/runtime.js`). A restart does not rotate them.
-  - To rotate (worked out from the code, not yet tested):
-    1. `launchctl bootout gui/$(id -u)/org.nixos.openchamber`.
-    2. Stop the OpenCode whose pid is in that file. This interrupts running turns.
-    3. Delete the file.
-    4. `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.nixos.openchamber.plist`;
-       OpenChamber starts a new OpenCode with new values.
-  - Never print that file. Read only its key names.
+  - To rotate them on the running agent, with the operator's approval to
+    interrupt running turns: `openchamber rotate-credentials --port 3000`. For
+    this foreground instance it stops the server, and launchd (`KeepAlive`)
+    starts it again with fresh credentials
+    (`bin/lib/commands-lifecycle.ts:580-706` in the pinned fork). It rotates
+    nothing when no instance is running ("No running OpenChamber instances"),
+    so it cannot rotate a stopped agent.
+  - During a controlled switch, rotation goes through the
+    [deferred activation](#deferred-activation) markers (`rotate-next-start`)
+    instead.
+  - Do not delete or edit the store, or the retired `state.json`, by hand.
+    Never print either file. Read only its key names.

@@ -3405,6 +3405,42 @@ class FileRoutesTest(unittest.TestCase):
             "path": str(aborted), "sha256": abort_sha}), (200, {"ok": True}))
         self.assertFalse(abort_temp.exists())
 
+    def test_stat_rejects_symlink_like_read(self):
+        # Regression (#2526): /files/stat followed symlinks that
+        # /files/read rejects, returning the target's size/mtime and
+        # even its SHA-256. Oracle: stat reports a symlink as missing,
+        # with and without sha256, exactly as read refuses it -- while
+        # the regular file behind the link stats normally.
+        target = self.root / "real.bin"
+        data = b"link target payload"
+        target.write_bytes(data)
+        link = self.root / "link.bin"
+        link.symlink_to(target)
+
+        missing = (200, {"exists": False, "type": "missing", "size": 0})
+        self.assertEqual(
+            self._call("/files/stat", {"path": str(link)}), missing)
+        self.assertEqual(
+            self._call("/files/stat", {"path": str(link), "sha256": True}),
+            missing)
+        self.assertEqual(
+            self._call("/files/read", {
+                "path": str(link), "offset": 0, "length": 4}),
+            (200, {"error": "no such file"}))
+
+        stat = self._call("/files/stat", {
+            "path": str(target), "sha256": True})
+        self.assertEqual(stat, (200, {
+            "exists": True, "type": "file", "size": len(data),
+            "mtime": int(target.stat().st_mtime),
+            "sha256": hashlib.sha256(data).hexdigest()}))
+
+        # A symlink to a directory is likewise missing, not a dir.
+        dir_link = self.root / "dir-link"
+        dir_link.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(
+            self._call("/files/stat", {"path": str(dir_link)}), missing)
+
     def test_restrictive_mode_is_deferred_until_commit(self):
         # A read-only destination mode must not break the transfer: the
         # temp stays writable during write and readable for the commit

@@ -83,9 +83,14 @@ http_code=""
 body=""
 # The dispatch gateway intermittently returns 502/503/504 for a healthy
 # service (#6992; this workflow also failed on three consecutive daily runs
-# with 502). Retry only transient responses/transport failures, matching
-# pm-dispatch-start's bounded policy. A 60-second per-attempt cap plus the
-# backoff stays below this workflow's 10-minute job timeout.
+# with 502). HTTP 530 is the same class through Cloudflare: run
+# 49540089596 failed on `530` with body `error code: 1033` (Cloudflare
+# Tunnel error — the origin tunnel was momentarily unreachable), which
+# the 502-family retry set did not cover, so the run failed on the
+# first attempt (#2580). Retry only transient responses/transport
+# failures, matching pm-dispatch-start's bounded policy. A 60-second
+# per-attempt cap plus the backoff stays below this workflow's
+# 10-minute job timeout.
 attempt=1
 max_attempts=4
 while :; do
@@ -106,7 +111,7 @@ while :; do
     break
   fi
   case "$http_code" in
-    000|429|502|503|504) ;;
+    000|429|502|503|504|530) ;;
     *) break ;;
   esac
   if [ "$attempt" -ge "$max_attempts" ]; then

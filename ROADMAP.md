@@ -25,7 +25,6 @@ How the services run day to day is canonical at [`doc/fleet/services.md`](https:
 
 | Title                                    | Horizon | Status   | Intent                                                                                                             | Links                                                                  |
 | ---------------------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
-| mcpx takeover and handoff on darwin      | Now     | planned  | Takeover/upgrade/handoff is unsupported on darwin, and Linux-only tests break the darwin build.                        | `developing-today/code#237`                                            |
 
 ## Keeping agent work safe on disk
 
@@ -33,7 +32,6 @@ macOS `dirhelper` deletes files in the per-user temp dir that were not accessed 
 
 | Title                                     | Horizon | Status      | Intent                                                                                                                                                         | Links         |
 | ----------------------------------------- | ------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Free disk space keeps dropping            | Next    | proposed    | Investigate between cleans.                                                                                                                                    | #373          |
 
 ## OpenCode and OpenChamber integration
 

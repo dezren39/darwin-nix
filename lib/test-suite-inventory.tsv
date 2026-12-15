@@ -2,6 +2,7 @@
 # path<TAB>disposition<TAB>reason
 .agents/skills/delegate/scripts/pools.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 .github/scripts/pm-dispatch-launch.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+atuin-zsh-init.test.py	interpreter-named	fresh private Zsh startup suite; atuin-zsh-init-tests flake check
 brew-adopt-unmanaged.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 browser-remote-debug-activation.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 browser-remote-debug.test.py	interpreter-named	suite is run through python
@@ -35,7 +36,9 @@ opencode-db-switch-barrier.test.sh	harness	bash suite sources the shared test ha
 opencode-db-vacuum.test.sh	harness	bash suite sources the shared test harness
 opencode-litestream-drill.test.sh	harness	bash suite sources the shared test harness
 opencode-managed-cli.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check
+opencode-managed-ps.test.py	interpreter-named	evaluated managed-wrapper recipe and real non-setuid ps; orphaned-node-suites-tests flake check
 opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+opencode-pool-levels.test.mjs	interpreter-named	seven pinned-pool caller levels; orphaned-node-suites-tests flake check
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 patch-vscode-insiders.test.sh	harness	bash suite sources the shared test harness

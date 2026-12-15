@@ -246,12 +246,24 @@ if [ "$DO_WALK" = "1" ]; then
     #   repo|worktree <TAB> PATH
     #   FOUND <TAB> reason <TAB> status <TAB> PATH
     # so repos and their artifact dirs are found with a single walk.
-    while IFS=$'\t' read -r f1 f2 f3 f4; do
+    # Parse by stripping leading fields, never by splitting the
+    # record into fields (#2490): for repo/worktree records the path
+    # is the remainder after the kind, so a path containing a tab
+    # survives byte-for-byte (#1921's guarantee); for FOUND records
+    # reason and status are discover's own tab-free tokens and the
+    # path is the remainder after them.
+    while IFS= read -r record; do
+      f1="${record%%$'\t'*}"
+      rest="${record#*$'\t'}"
       case "$f1" in
         repo|worktree)
-          mark "$f2/.git"
+          mark "$rest/.git"
           ;;
         FOUND)
+          f3="${rest#*$'\t'}"
+          f3="${f3%%$'\t'*}"
+          f4="${rest#*$'\t'}"
+          f4="${f4#*$'\t'}"
           # Skip git-tracked risky dirs: an untracked marker inside a committed
           # vendor/ would surface in every `git status`.
           if [ "$f3" = "tracked" ]; then skipped=$((skipped + 1)); else mark "$f4"; fi

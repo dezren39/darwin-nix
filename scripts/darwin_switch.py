@@ -52,7 +52,7 @@ def store_python_command(repo):
 
 
 def arguments(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, add_help=False)
+    parser = argparse.ArgumentParser(description=__doc__, add_help=False, allow_abbrev=False)
     parser.add_argument('-h', '--help', action='store_true')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--build-only', action='store_true')
@@ -221,9 +221,15 @@ class Runner:
 
     def run(self, command, *, monitor=False, env=None, activation=False):
         self.log.emit('$ ' + shlex.join([str(x) for x in command]))
+        # sudo's per-terminal approval is keyed by controlling tty + session.
+        # setsid() here would discard the ticket just obtained by sudo -v.
+        # Only the already-privileged root worker isolates its own children;
+        # activation_signals still defers interrupts in this controller.
+        if activation:
+            self.log.emit('privileged launch retains the approved Terminal/session')
         child = subprocess.Popen([str(x) for x in command], cwd=self.repo, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 start_new_session=activation)
+                                 start_new_session=False)
         formatter = None
         output_error = None
         try:

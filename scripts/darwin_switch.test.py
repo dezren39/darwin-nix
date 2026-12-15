@@ -5,16 +5,20 @@ contracts, not Nix or sudo implementations. All data lives in the test sandbox.
 """
 import argparse
 import contextlib
+import errno
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import subprocess
 import shutil
 import shlex
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch, Mock
 
@@ -37,6 +41,18 @@ class Sandbox(unittest.TestCase):
 
 
 class ParserTests(Sandbox):
+    def test_abbreviated_flags_rejected_before_any_effect(self):
+        for argv in [
+            ['--act', '--no-comm'], ['--buil'], ['--skip-token'],
+            ['--skip-brew'], ['--skip-xc'], ['--dry-r'], ['--host', 'MGM9JJ4V3R'],
+            ['--help', '--act'],
+        ]:
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as error_text, patch.object(switch, 'private_directory', side_effect=AssertionError('write')), patch.object(switch.subprocess, 'run', side_effect=AssertionError('subprocess')):
+                with self.assertRaises(SystemExit) as error:
+                    switch.main(argv)
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn('unrecognized arguments', error_text.getvalue())
+
     def test_store_python_recovery_command_anchors_source_not_callers_cwd(self):
         repo = Path('/Users/fixture/review with spaces')
         self.assertEqual(shlex.split(switch.store_python_command(repo)),
@@ -182,13 +198,72 @@ class GuardTests(Sandbox):
 
 
 class RunnerTests(Sandbox):
-    def test_build_children_share_controller_signal_group_but_activation_does_not(self):
+    def test_privileged_launch_preserves_approval_terminal_and_session(self):
+        # sudoers timestamp_type=tty binds approval to session ID + controlling
+        # terminal. Probe those kernel facts through the REAL runner in a PTY;
+        # no sudo, PAM, activation or service command is invoked by this test.
+        probe = '''import json,os
+try:
+ fd=os.open('/dev/tty',os.O_RDONLY|os.O_NOCTTY);os.close(fd);terminal=True
+except OSError:
+ terminal=False
+print('PROBE='+json.dumps({'sid':os.getsid(0),'stdin_tty':os.isatty(0),'terminal':terminal}))
+'''
+        sys.stdout.flush()
+        child, master = pty.fork()
+        if child == 0:
+            try:
+                print('APPROVAL_SESSION=' + str(os.getsid(0)), flush=True)
+                log = switch.Log(self.path / 'tty.log')
+                runner = switch.Runner(self.path, log)
+                runner.run([sys.executable, '-I', '-c', probe])
+                runner.run([sys.executable, '-I', '-c', probe], activation=True)
+                log.file.close()
+                sys.stdout.flush()
+                os._exit(0)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                os._exit(1)
+        output = bytearray()
+        deadline = time.monotonic() + 10
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], max(0, remaining))[0]:
+                    os.kill(child, 9)  # Only this inert fixture helper, on timeout.
+                    self.fail('PTY fixture timed out')
+                try:
+                    data = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not data:
+                    break
+                output.extend(data)
+        finally:
+            os.close(master)
+            _, status = os.waitpid(child, 0)
+        text = output.decode(errors='replace')
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, text)
+        lines = text.splitlines()
+        sessions = [int(line.split('=', 1)[1]) for line in lines if line.startswith('APPROVAL_SESSION=')]
+        rows = [json.loads(line[6:]) for line in lines if line.startswith('PROBE=')]
+        self.assertEqual(len(sessions), 1, text)
+        self.assertEqual(len(rows), 2, text)
+        for row in rows:
+            self.assertTrue(row['stdin_tty'], rows)
+            self.assertTrue(row['terminal'], rows)
+            self.assertEqual(row['sid'], sessions[0], rows)
+
+    def test_commands_share_controller_signal_group_before_privilege(self):
         runner = switch.Runner(self.path, self.log)
         for activation in (False, True):
             runner.run([sys.executable, '-I', '-c', 'import os; print("own-group=" + str(os.getpgrp() == os.getpid()))'], activation=activation)
         contents = (self.path / 'run.log').read_text()
-        self.assertIn('own-group=False\n', contents)
-        self.assertIn('own-group=True\n', contents)
+        self.assertEqual(contents.count('own-group=False\n'), 2)
+        self.assertNotIn('own-group=True\n', contents)
 
     def test_nom_input_events_become_readable_logs_not_screen_redraws(self):
         event = b'@nix {"action":"msg","level":0,"msg":"\\u001b[31mbuild failed\\u001b[0m"}\n'
@@ -393,6 +468,12 @@ class LegacyIdentityTests(unittest.TestCase):
 
 
 class RootTests(Sandbox):
+    def test_root_worker_isolates_inert_child_after_privilege_boundary(self):
+        # Exercise only checked() with an inert interpreter, not root main or
+        # activate(). Isolation belongs here, after sudo has authenticated.
+        root.checked([sys.executable, '-I', '-c',
+                      'import os; assert os.getpgrp() == os.getpid()'], dict(os.environ))
+
     def setUp(self):
         super().setUp()
         self.previous, self.target = self.path / 'old', self.path / 'new'

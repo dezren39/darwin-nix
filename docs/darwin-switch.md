@@ -6,6 +6,19 @@ as the normal user. Host selection uses `scutil --get LocalHostName`, not a
 username, UID, or a hardcoded laptop. Both `MGM9JJ4V3R` and `YW20NCW40V` have host
 entries; other Macs can use `./adopt` before their first build.
 
+**Operational qualifications (2026-12-15 review):**
+
+- **Activation is not transactional.** A failure can leave profile/current-system
+  different; the controller detects/reports partial state and refuses the next
+  inconsistent baseline. It does not make Darwin activation atomic.
+- **The literal PR/default-main checkout differs from generation 326**, including
+  Core (`dbee52d` target versus `33c8e88` installed) and the actual overridden
+  Chamber/start/desktop identities. `flake.lock` is unchanged by this PR. Thus
+  the next switch of that checkout **will refuse as a replacement**, before
+  approval/registration. Reconcile/deploy the intended identities through a
+  **new reviewed deploy-lane packet**, never replay the consumed Dec-15 campaign.
+  This does not block a genuinely unchanged ordinary target on a legacy system.
+
 ```sh
 ./s --dry-run                         # no controller subprocesses/writes/locks
 ./s --build-only --no-commit           # no sudo or activation
@@ -32,7 +45,9 @@ used only for an interactive terminal; the log records readable Nix input events
 not screen-redraw escape sequences. Batch/agent runs use plain Nix build logs.
 Build children share the controller's signal group, so cancellation/deadlines
 also stop its build client/formatter; only approved activation is isolated from
-terminal interrupts.
+terminal interrupts inside the already-privileged root worker. The `sudo -n`
+launch itself retains the same Terminal/session as `sudo -v` so the per-terminal
+approval remains valid; controller/root signal deferral is unchanged.
 
 Every build gets a unique out-link beside its log. Only a link produced by this
 invocation can become `./result`; failed/zero-exit-without-output builds never
@@ -63,7 +78,9 @@ Token values themselves are never printed or placed in argv/environment.
   registered with `nix-env --set`, then **that closure's** darwin-rebuild activates
   it; root never rebuilds or re-evaluates the checkout.
 - Touch ID/PAM approval happens before switch effects; no cached approval is
-  silently reused. Neither worker times out/kills/retries a partial activation.
+  silently reused. The subsequent privileged launch stays in the approved
+  Terminal/session; isolation happens only after authentication in the root
+  worker. Neither worker times out/kills/retries a partial activation.
   Interrupts are deferred while activation runs. The exact current target is
   checked afterwards. No automatic rollback or service wake occurs.
 - **Darwin activation is not transactional.** A command failure can still leave

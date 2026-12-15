@@ -64,7 +64,10 @@
     "github-copilot": {
       "settings": { "cache": { "warming": false } },
       "models": {
-        "claude-opus-5.5": { "settings": { "cache": { "warming": true } } }
+        "claude-opus-5.5": { "settings": { "cache": { "warming": true } } },
+        // One-day trial approved 2026-12-15: 25/50/75-minute pings, at most
+        // three per idle window. A real request starts a new window; no TTL override.
+        "gpt-6.1-sol": { "settings": { "cache": { "warming": { "interval": "25 minutes", "duration": "76 minutes" } } } }
       }
     },
     "opencode-route": {

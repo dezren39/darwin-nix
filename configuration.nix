@@ -42,6 +42,7 @@ lib.recursiveUpdate {
     ./services.nix
     # OpenChamber server agent + desktop client; see the header there.
     ./openchamber.nix
+    ./program-chrome.nix
     ./mcpx-agent.nix
     ./opencode-tmp-guard.nix
     ./opencode-prune-report.nix

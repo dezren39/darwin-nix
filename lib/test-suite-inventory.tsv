@@ -23,6 +23,7 @@ mcp-clients-activation.test.sh	interpreter-named	suite is run through bash; by-n
 mcp-clients.test.py	interpreter-named	suite is run through python
 mcpx-agent-restart.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 openchamber-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+program-chrome.test.py	interpreter-named	real evaluated Nix module is checked through Python with an inert browser boundary
 opencode-db-args.test.sh	harness	bash suite sources the shared test harness
 opencode-db-backup-prune.test.sh	harness	bash suite sources the shared test harness
 opencode-db-backup.test.sh	harness	bash suite sources the shared test harness

@@ -387,6 +387,32 @@ check "dotless build, matching cask: exit 0" test $rc -eq 0
 check "dotless build, matching cask: bundle handoff logged" out_has "brew bundle will install the vendored pkg"
 cp "$tmp/onedrive.rb.orig" "$vendored_rb"
 
+# 18. Dotless CFBundleVersion with CFBundleShortVersionString missing
+# (#2516): the raw dotless value cannot be reconstructed (its first
+# component is unrecoverable), so it must not be compared or offered
+# as a cask version — fail closed with an actionable diagnostic.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26212.1029.0006" OD_CFSHORT=""
+run
+check "dotless build, short missing: exit 1" test $rc -eq 1
+check "dotless build, short missing: diagnostic names the dotless form" out_has "CFBundleVersion (26212.1029.0006) is Microsoft's dotless form"
+check "dotless build, short missing: no bogus self-updated remedy" out_has -v "self-updated to 26212.1029.0006"
+check "dotless build, short missing: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+
+# 19. Same, with the short version present but not a readable
+# three-part version (#2516): still unreconstructable, fail closed.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26212.1029.0006" OD_CFSHORT="26.212"
+run
+check "dotless build, short unreadable: exit 1" test $rc -eq 1
+check "dotless build, short unreadable: diagnostic names the dotless form" out_has "CFBundleVersion (26212.1029.0006) is Microsoft's dotless form"
+check "dotless build, short unreadable: no bogus self-updated remedy" out_has -v "self-updated to 26212.1029.0006"
+check "dotless build, short unreadable: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+
 if [ $failures -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   echo "--- captured script output ---" >&2

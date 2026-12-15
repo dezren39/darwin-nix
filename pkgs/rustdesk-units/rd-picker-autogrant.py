@@ -223,9 +223,34 @@ def grant(picker):
         log("grant WARN - ydotool switch back to workspace failed")
     return gone
 
+SUCCESS_COOLDOWN_S = 300
+FAILURE_RETRY_BASE_S = 15
+FAILURE_RETRY_MAX_S = 240
+
+
+def retry_delay(granted, failures):
+    """Seconds before a picker may be attempted again (#2544).
+
+    A successful grant keeps the full 300s cooldown. A FAILED attempt
+    used to inherit that same 300s suppression — handled[pid] was
+    stamped before grant() ran and only an unknown (None) outcome
+    removed it — so one transient ydotool/workspace/calibration
+    failure left an open picker unretried for five minutes. Failed
+    attempts now retry on a bounded exponential backoff
+    (15s, 30s, 60s, ... capped at 240s): sooner than the success
+    cooldown, never a hot loop. grant() itself still re-checks the
+    workspace and recalibrates before any click, so a retry cannot
+    click on stale conditions.
+    """
+    if granted:
+        return SUCCESS_COOLDOWN_S
+    return min(FAILURE_RETRY_BASE_S * 2 ** max(0, failures - 1),
+               FAILURE_RETRY_MAX_S)
+
+
 def main():
     log("rd-picker-autogrant started")
-    handled = {}  # pid -> timestamp of grant attempt
+    handled = {}  # pid -> (last attempt ts, consecutive failures, granted?)
     while True:
         try:
             if not os.path.exists(DISABLE) and rustdesk_connected():
@@ -234,11 +259,20 @@ def main():
                     if c.get("class") != "hyprland-share-picker":
                         continue
                     pid = c.get("pid")
-                    if pid in handled and time.time() - handled[pid] < 300:
-                        continue
-                    handled[pid] = time.time()
-                    if grant(c) is None:
+                    if pid in handled:
+                        last, failures, granted = handled[pid]
+                        if time.time() - last < retry_delay(granted, failures):
+                            continue
+                    outcome = grant(c)
+                    if outcome is None:
+                        # Unknown outcome: retry next tick (unchanged).
                         handled.pop(pid, None)
+                    elif outcome:
+                        handled[pid] = (time.time(), 0, True)
+                    else:
+                        prev = handled.get(pid)
+                        failures = (prev[1] if prev else 0) + 1
+                        handled[pid] = (time.time(), failures, False)
                 live_now = cl
                 if live_now is not None:
                     # Prune from this tick's own snapshot instead of a

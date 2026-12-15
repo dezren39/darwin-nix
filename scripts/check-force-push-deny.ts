@@ -47,12 +47,17 @@ const mustDeny: Record<string, string> = {
   command_builtin: "command git push --force",
   absolute_path: "/usr/bin/git push --force",
   bash_c: "bash -c 'git push --force'",
+  combined_fu: "git push -fu origin main",
+  combined_uf: "git push -uf origin main",
+  combined_dash_C: "git -C repo push -fu origin main",
 }
 const mustAllow: Record<string, string> = {
   heredoc_message: "~/lead/teams-chat/send --bot sre --conv C1 <<'EOF'\nCheck ~/git repos for unpushed commits + make a git bundle -f first\nEOF",
   quoted_argument: 'echo "git repos have unpushed commits + more"',
   gh_body: 'gh pr comment 1 --body "unpushed + done -f"',
   push_upstream: "git push -u origin feature",
+  push_upstream_fix_branch: "git push -u origin fix-flaky",
+  push_verbose: "git push -v origin main",
   push_plain: "git push origin main",
   bundle: "git bundle create x.bundle --all",
 }

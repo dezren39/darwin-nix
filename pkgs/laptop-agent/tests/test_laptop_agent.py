@@ -1107,6 +1107,79 @@ class RunOneSpecValidationTest(unittest.TestCase):
                          "command env must be an object")
 
 
+class ExecGroupCleanupTest(unittest.TestCase):
+    """Issue #2525: /exec returns while background descendants live on.
+
+    Oracle: when the shell leader exits but a background child keeps
+    running, run_one terminates the whole process group and reports the
+    cleanup (exit None + descendants_terminated) instead of an ordinary
+    successful completion; the child must not survive the call.
+    """
+
+    def _run_one(self, la, spec, timeout_s):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "exec").mkdir(parents=True)
+            with patch.object(la, "STATE_DIR", state):
+                return la.run_one(spec, timeout_s)
+
+    def test_leader_exit_with_live_child_terminates_group(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as t:
+            t.write("exec-group-test-token\n")
+            token_path = t.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "child.pid"
+            spec = {"shell": f"sleep 30 & echo $! > {pidfile}; echo leader-done"}
+            result = self._run_one(la, spec, 10)
+            child_pid = int(pidfile.read_text().strip())
+            try:
+                self.assertIsNone(result["exit"], result)
+                self.assertTrue(result.get("descendants_terminated"), result)
+                self.assertIn("leader-done", result["stdout"])
+                # The child must be gone (allow a brief settle window).
+                # A zombie counts as gone: after the leader exits the
+                # child is reparented, and a container PID 1 may not reap
+                # it promptly, so kill(pid, 0) alone can keep succeeding
+                # for a terminated child.
+                def child_gone():
+                    try:
+                        os.kill(child_pid, 0)
+                    except OSError:
+                        return True
+                    try:
+                        stat = Path(f"/proc/{child_pid}/stat").read_text()
+                        return stat.rsplit(")", 1)[1].split()[0] == "Z"
+                    except OSError:
+                        return False
+
+                deadline = time.time() + 5
+                while time.time() < deadline and not child_gone():
+                    time.sleep(0.05)
+                if not child_gone():
+                    self.fail(f"child {child_pid} survived run_one")
+            finally:
+                try:
+                    os.kill(child_pid, 9)
+                except OSError:
+                    pass
+
+    def test_ordinary_command_still_reports_success(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as t:
+            t.write("exec-group-test-token\n")
+            token_path = t.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        result = self._run_one(
+            la, {"argv": [sys.executable, "-c", "print(6789)"]}, 10)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertNotIn("descendants_terminated", result)
+        self.assertIn("6789", result["stdout"])
+
+
 class ExecSpoolFailureTest(unittest.TestCase):
     """Issue #1923: POST /exec spool-dir creation OSError escapes run_one.
 

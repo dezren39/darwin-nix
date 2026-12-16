@@ -24,6 +24,7 @@ after 24h, spool directory included.
 """
 import base64
 import binascii
+import codecs
 import hashlib
 import hmac
 import json
@@ -689,6 +690,26 @@ def job_state(job):
     return job["state"]
 
 
+def decode_output_page(data, final):
+    """Decode one job-output page without splitting a UTF-8 code point.
+
+    Returns (text, consumed): consumed counts only the bytes fully
+    decoded into text. A trailing incomplete sequence is withheld
+    (consumed < len(data)) unless final, so the caller's byte cursor
+    re-reads those bytes once their continuation lands in the spool;
+    decoding each page independently with errors="replace" instead
+    destroyed any character straddling a page boundary (#2542). When
+    final (the job is done and the spool is at EOF) the remainder is
+    flushed, so a truncated trailing sequence still decodes — with
+    replacement characters — and the cursor reaches EOF.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text = decoder.decode(data, final)
+    if final:
+        return text, len(data)
+    return text, len(data) - len(decoder.buffer)
+
+
 def job_public(job, out_off=0, err_off=0):
     state = job_state(job)
     try:
@@ -702,19 +723,31 @@ def job_public(job, out_off=0, err_off=0):
         d = None
     out = b""
     err = b""
+    out_eof = err_eof = False
     if d is not None:
         try:
             with open(d / "stdout", "rb") as f:
+                size = os.fstat(f.fileno()).st_size
                 f.seek(out_off)
                 out = f.read(MAX_OUT)
+                out_eof = out_off + len(out) >= size
         except OSError:
             pass
         try:
             with open(d / "stderr", "rb") as f:
+                size = os.fstat(f.fileno()).st_size
                 f.seek(err_off)
                 err = f.read(MAX_OUT)
+                err_eof = err_off + len(err) >= size
         except OSError:
             pass
+    # A page is final only when the job is done and the read reached
+    # the end of the spool: no continuation bytes can ever arrive, so
+    # decode_output_page flushes instead of withholding (#2542).
+    out_text, out_consumed = decode_output_page(
+        out, state == "done" and out_eof)
+    err_text, err_consumed = decode_output_page(
+        err, state == "done" and err_eof)
     return {"job_id": job["id"], "state": state,
             "exit": job["exit"] if state == "done" else None,
             "cwd": job["cwd"], "cmd": job["cmd_repr"],
@@ -722,9 +755,10 @@ def job_public(job, out_off=0, err_off=0):
             "interrupted": job.get("interrupted", False),
             "duration_ms": int(((job["ended_at"] or time.time())
                                 - job["started_at"]) * 1000),
-            "stdout": out.decode("utf-8", "replace"),
-            "stderr": err.decode("utf-8", "replace"),
-            "out_next": out_off + len(out), "err_next": err_off + len(err)}
+            "stdout": out_text,
+            "stderr": err_text,
+            "out_next": out_off + out_consumed,
+            "err_next": err_off + err_consumed}
 
 
 def job_summary(job):

@@ -17,6 +17,11 @@
 # - same-second/overlapping runs (#2065): a run whose start second's
 #   backup name is already taken retries under a free timestamp, and
 #   two concurrent runs stage privately and both publish.
+# - a database parent directory whose name contains SQLite URI
+#   metacharacters (?, #, %) (#2485): the staged copy is re-read with
+#   -readonly instead of a file: URI, so the backup still publishes
+#   and verifies; the test's own content check likewise avoids a
+#   file: URI for these paths.
 #
 # Run: ./opencode-db-backup.test.sh
 # It is run by the flake check `opencode-db-backup-tests`.
@@ -297,6 +302,33 @@ printf '%s' "$out" | grep -q '^backup: ' || fail "quoted-path run printed no suc
 [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "quoted-path run left a staging dir behind"
 rm -f ./INJECTED
 [ "$failures" -eq "$before" ] && ok "a database path with quotes and shell metacharacters backs up without executing them"
+
+# --- database path with URI metacharacters in the parent dir (#2485) ---
+# A valid OPENCODE_DB_PATH parent may contain ?, #, or a
+# percent-escape-looking sequence. Interpolated into a SQLite file:
+# URI, ? starts the query, # starts a fragment, and %XX is decoded, so
+# the verification would open a different file (or none) and a valid
+# backup would be rejected. The script re-reads the staged copy with
+# -readonly and a plain path argument, so each of these parents must
+# back up and verify exactly like a plain one. The content check here
+# also uses -readonly: a file: URI built from these paths would
+# mis-address the published copy in the test itself.
+for suffix in 'notes?draft' 'notes#draft' 'notes%20draft'; do
+  before=$failures
+  D="$WORK/$suffix"
+  make_db "$D"
+  out="$(run_backup "$D" "$WORK/cp-ok")"
+  rc=$?
+  [ "$rc" -eq 0 ] || fail "URI-metachar parent $suffix exited $rc: $out"
+  printf '%s' "$out" | grep -q "^backup: $D/backup/" || fail "URI-metachar parent $suffix printed no success line: $out"
+  [ "$(ts_dirs "$D/backup")" -eq 1 ] || fail "URI-metachar parent $suffix published $(ts_dirs "$D/backup") timestamp dirs, expected 1"
+  [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "URI-metachar parent $suffix left a staging dir behind"
+  pub="$(ls -d "$D"/backup/[0-9]* 2>/dev/null | head -1)"
+  counts="$("$SQLITE3" -readonly "$pub/opencode.db" "select 'sessions', count(*) from session;" "select 'migrations', count(*), max(id) from migration;")"
+  [ "$counts" = "sessions|3
+migrations|2|m2" ] || fail "URI-metachar parent $suffix published backup content wrong: $counts"
+  [ "$failures" -eq "$before" ] && ok "a database under a parent named $suffix backs up and verifies"
+done
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-db-backup tests passed"

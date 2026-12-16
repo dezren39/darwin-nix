@@ -258,6 +258,15 @@ await test("a directory named *.txt is skipped; its valid neighbours still load 
   assert.equal(rec.updates.size, 2)
 })
 
+await test("messaging and web lookup schemas are loaded on demand, not removed", async () => {
+  const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
+  assert.ok(SEARCH_ONLY.includes("comms_msg"), "messaging lookup replaces unconditional full-signature preload")
+  for (const id of ["webfetch", "websearch"]) assert.ok(NATIVE_TO_SEARCH.includes(id), `${id}: searchable Code Mode entry`)
+  for (const id of ["shell", "read", "edit", "write", "patch", "openchamber_render", "openchamber_secret"]) {
+    assert.equal(NATIVE_TO_SEARCH.includes(id), false, `${id}: retain model file/UI tool policy`)
+  }
+})
+
 await test("search-only tools retain schemas, executors, namespace, idempotence and permission", async () => {
   const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
   const all = [...SEARCH_ONLY, ...NATIVE_TO_SEARCH]
@@ -266,7 +275,7 @@ await test("search-only tools retain schemas, executors, namespace, idempotence 
   const execute = () => "oracle"
   const tools = new Map(all.map(id => [id, { description: "original", input: { type: "object" }, execute,
     options: { namespace: "comms", codemode: { pinned: true, idempotent: true }, permission: "edit" } }]))
-  tools.set("comms_msg", { options: { codemode: true, pinned: true } })
+  tools.set("shell", { options: { codemode: false } })
   const original = new Map([...tools].map(([id, tool]) => [id, { ...tool, options: structuredClone(tool.options) }]))
   await plugin.setup({ tool: { transform: async fn => fn({ get: id => tools.get(id), update: (id, fn) => {
     if (tools.has(id)) fn(tools.get(id))
@@ -280,7 +289,7 @@ await test("search-only tools retain schemas, executors, namespace, idempotence 
     for (const field of ["namespace", "permission"]) assert.equal(tool.options[field], old.options[field])
     assert.equal(tool.options.codemode.idempotent, true)
   }
-  assert.deepEqual(tools.get("comms_msg"), original.get("comms_msg"), "coordination tool remains pinned")
+  assert.deepEqual(tools.get("shell"), original.get("shell"), "core terminal tool remains native")
 })
 
 await test("search-only tools stay unpinned with an empty overrides directory (#2564)", async () => {
@@ -291,7 +300,7 @@ await test("search-only tools stay unpinned with an empty overrides directory (#
   const execute = () => "oracle"
   const tools = new Map(all.map(id => [id, { description: "original", input: { type: "object" }, execute,
     options: { namespace: "comms", codemode: { pinned: true, idempotent: true }, permission: "edit" } }]))
-  tools.set("comms_msg", { options: { codemode: true, pinned: true } })
+  tools.set("shell", { options: { codemode: false } })
   const original = new Map([...tools].map(([id, tool]) => [id, { ...tool, options: structuredClone(tool.options) }]))
   await plugin.setup({ tool: { transform: async fn => fn({ get: id => tools.get(id), update: (id, fn) => {
     if (tools.has(id)) fn(tools.get(id))
@@ -304,7 +313,7 @@ await test("search-only tools stay unpinned with an empty overrides directory (#
     assert.equal(tool.input, old.input)
     assert.equal(tool.execute, old.execute)
   }
-  assert.deepEqual(tools.get("comms_msg"), original.get("comms_msg"), "coordination tool remains pinned")
+  assert.deepEqual(tools.get("shell"), original.get("shell"), "core terminal tool remains native")
 })
 
 await test("missing or empty skill descriptions are not promoted into default triggers", async () => {

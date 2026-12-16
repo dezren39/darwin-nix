@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Sanitized second context-diet measurement; private request bodies, secrets and telemetry databases are not committed.",
+  "runtime": {
+    "binary": "/nix/store/mbkwy2hv7xx7rgp0ka4m9zksbfwnbzny-opencode-2.4.4+dbee52d/bin/opencode",
+    "sourceCommit": "dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34",
+    "nixBase": "71774805",
+    "agent": "build",
+    "model": "github-copilot/gpt-6.1-sol",
+    "endpoint": "https://api.githubcopilot.com/responses",
+    "prompt": "Reply exactly OK. Do not call tools.",
+    "sessionKind": "fresh root CLI with managed tool plugin, no OpenChamber instruction entries; not an agent-owned or human-managed context measurement"
+  },
+  "receipts": {
+    "before": { "sessionID": "ses_e5d8737408affeybROGw5WJ0WR", "input": 3, "cacheRead": 0, "cacheWrite": 13582, "output": 5, "totalInputContext": 13585 },
+    "after": { "sessionID": "ses_e5d872586edffegUUAJ23vF7lI", "input": 3, "cacheRead": 0, "cacheWrite": 12267, "output": 5, "totalInputContext": 12270 },
+    "savedInputContext": 1315,
+    "source": "Completed step_finish output from the isolated standalone commands. The primary HTTP hook retained the first wire request and config hashes; raw captures stay machine-local. This is not a forecast of every model/task's cost."
+  },
+  "capturePrefixes": {
+    "before": "$HOME/.local/share/opencode/tmp/opencode/context-prefix-v2/baseline",
+    "after": "$HOME/.local/share/opencode/tmp/opencode/context-prefix-v2/unpin"
+  },
+  "serializedProxy": {
+    "encoding": "o200k_base",
+    "notProviderBilling": true,
+    "beforeUserMessages": { "before": 14880, "after": 13577 },
+    "providerTools": { "before": 8544, "after": 8148 },
+    "nativeSchemas": { "before": 4951, "after": 4826 },
+    "nativeDescriptions": { "before": 3075, "after": 2984 },
+    "codeMode": { "before": 2054, "after": 1152 },
+    "skillCatalog": { "before": 1895, "after": 1895 },
+    "globalInstructions": { "before": 1025, "after": 1025 },
+    "nativeTools": { "before": 18, "after": 16 },
+    "nativeMoves": ["webfetch", "websearch"],
+    "unpinOnly": ["comms_msg"],
+    "note": "Components overlap and are tokenized independently. Unpinning makes room for other bounded catalog listings, so the 1447-token old messaging listing is not a 1447-token net saving."
+  },
+  "functionalDiscovery": {
+    "sessionID": "ses_e5d8720f008ffe9TmdPu9oRYD0",
+    "result": "A real Sol task used execute/search and found tools.comms.msg, tools.webfetch and tools.websearch with their full signatures; no message send or web request was executed.",
+    "calls": "One execute containing three parallel searches, then a final answer.",
+    "limitation": "This required an additional model step and schema lookup. Lookup is not free, and this single discovery smoke test is not a broad task-quality or net-cost evaluation."
+  },
+  "safety": {
+    "commandsStartedWith": "env -u OPENCODE_DB -u OPENCODE_DATA_DIR",
+    "databaseIsolation": "Each measurement used the raw unwrapped binary, --standalone, an explicit distinct owned diagnostic SQLite path and an isolation assertion in the capture plugin. No live database, shared server restart, service discovery or session continuation was used.",
+    "laterStandingRule": "After the stricter sandbox rule was issued, subsequent tests clear all inherited OC/OCh path variables and use /private/tmp/opencode-test-context-prefix-v2-20261215 with private HOME/XDG directories. Initial fresh-session captures above predate that stricter HOME rule; they are provenance, not commands approved for blind replay.",
+    "forbiddenTestNotRun": "lifecycle-handoff.test.js"
+  },
+  "regeneration": "Use scripts/context-diet-budget.py BEFORE_PREFIX AFTER_PREFIX --allow-moved webfetch websearch with the saved private captures and tiktoken installed; run only inside the currently approved isolated environment. No raw capture or diagnostic DB is part of this manifest."
+}

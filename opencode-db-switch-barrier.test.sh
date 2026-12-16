@@ -1115,6 +1115,7 @@ case "\$mode" in
   rc0-malformed) echo "this is not a ps row"; exit 0 ;;
   rc0-empty) exit 0 ;;
   rc0-wrongpid) echo "999999 1 $MY_UID Tue Dec 15 10:00:00 2026 /bin/other serve"; exit 0 ;;
+  rc0-extra) echo "4242 1 $MY_UID Tue Dec 15 10:00:00 2026 /bin/fake serve"; echo "garbage"; exit 0 ;;
   rc0-valid) echo "4242 1 $MY_UID Tue Dec 15 10:00:00 2026 /bin/fake serve"; exit 0 ;;
   *) echo "unknown stub mode: \$mode" >&2; exit 3 ;;
 esac
@@ -1149,6 +1150,7 @@ ps1_check rc2 "raise:" "exit-2/permission failure raises"
 ps1_check rc0-malformed "raise:" "rc=0 malformed output raises (not proof of gone)"
 ps1_check rc0-empty "raise:" "rc=0 empty output raises (not proof of gone)"
 ps1_check rc0-wrongpid "raise:" "rc=0 row for a different pid raises (not proof of gone)"
+ps1_check rc0-extra "raise:" "rc=0 matching row plus extra output raises"
 ps1_check rc0-valid "row:4242:/bin/fake serve" "rc=0 matching identity row returns the record"
 
 HARNESS_FAILURES="$failures"

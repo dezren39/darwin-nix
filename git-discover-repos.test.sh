@@ -574,6 +574,17 @@ ARTIBARE_CANON="$(cd "$ARTIBARE" && pwd -P)"
 [ "$OUT" = "repo"$'\t'"$ARTIBARE_CANON/build" ] || fail "artifact-named bare repo not reported (got: $OUT)"
 echo "ok: artifact-named bare repo still reported"
 
+# A non-bare directory named objects must remain traversable. The combined
+# discovery/candidate walk may prune only a confirmed Git object store, so a
+# nested repository inside an unrelated objects directory still appears.
+NONBARE_OBJECTS="$TMP_ROOT/non-bare-objects"
+NONBARE_NESTED="$NONBARE_OBJECTS/objects/nested"
+mkdir -p "$NONBARE_NESTED/.git"
+NONBARE_CANON="$(cd "$NONBARE_OBJECTS" && pwd -P)"
+run --path "$NONBARE_OBJECTS"
+[ "$STATUS" -eq 0 ] || fail "non-bare objects scan exited $STATUS"
+case "$OUT" in *$'repo\t'"$NONBARE_CANON/objects/nested"*) echo "ok: nested repo under a non-bare objects directory remains discoverable" ;; *) fail "non-bare objects scan missed its nested repo (got: $OUT)" ;; esac
+
 # Error suppression applies to bare interiors only: an unreadable sibling
 # whose name merely starts with a bare root's name stays a named failure
 # (#1637 review). Non-root only.

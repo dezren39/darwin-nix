@@ -357,17 +357,15 @@ is_numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
 build_name_expr PRUNE_EXPR "${ALL_ARTIFACT_NAMES[@]}"
 
-# Two find passes: a candidate pass identifies bare repos from their objects
-# directories, then a discovery pass prints artifact directories and every
-# other directory and the read loop in scan_deep classifies the stream
-# against the candidate list. Checking every directory with find -exec would
-# launch a shell once per dir; the candidate pass only runs the shape checks
-# for directories named objects. Bare candidates are matched in the loop,
-# never in find's argument list, whose size the OS caps.
-#
-# The candidate pass looks one level deeper than --depth because a bare repo
-# at depth N has its objects directory at depth N+1. Artifact directories stay
-# pruned in both passes.
+# One find walk emits discovery hits and checks only directories named
+# objects for the bare-repository shape. Valid bare repos add their root to a
+# side file and prune the object store immediately; ordinary `.git/objects`
+# and `.worktrees/objects` stores are pruned too. Candidates and hits are
+# sorted after the walk so bare-root filtering remains independent of find's
+# traversal order. Checking every directory with find -exec would launch a
+# shell once per directory; the probe runs only for `objects` directories.
+# Bare candidates stay in a file, not find's argument list, whose size the OS
+# caps.
 ARTIFACTS_FILE="$(mktemp)"
 BARE_CANDIDATES_FILE="$(mktemp)"
 
@@ -382,8 +380,7 @@ scan_deep() {
   # seed_path turns the status into the script's exit status. --auto is
   # best-effort by design, so seed_auto ignores the status and the
   # failure stays quiet there.
-  local candidate_status_file candidate_stderr_file
-  local status_file stderr_file find_status bare_maxdepth
+  local status_file stderr_file find_status
   local hits_file candidate_list filtered_file err_line err_path cand_path keep
   # shellcheck disable=SC2016
   local bare_candidate_probe='
@@ -400,49 +397,21 @@ else
   exit 1
 fi
 '
-  local -a bare_depth_args=()
   : > "$BARE_CANDIDATES_FILE"
-  if [ -n "$DEPTH_LIMIT" ]; then
-    if [ "$DEPTH_LIMIT" -lt 2147483647 ]; then
-      bare_maxdepth=$((DEPTH_LIMIT + 1))
-    else
-      # The deepest representable limit cannot have an additional child level
-      # on supported find implementations; avoid overflowing their depth type.
-      bare_maxdepth="$DEPTH_LIMIT"
-    fi
-    bare_depth_args=(-maxdepth "$bare_maxdepth")
-  fi
-
-  # Candidate pass (best-effort): probe only directories named objects. This
-  # pass walks one level deeper than the discovery pass and enters bare-repo
-  # interiors the old -exec implementation pruned at the bare root, so its
-  # own failures must never fail the scan — a directory it cannot read that
-  # the discovery pass also traverses is reported by the discovery pass, and
-  # the rest were never reported before. Status and stderr are discarded.
-  candidate_status_file="$(mktemp)"
-  candidate_stderr_file="$(mktemp)"
-  outcome_enumerate "$candidate_status_file" "$candidate_stderr_file" -- \
-    find -H "$1" ${bare_depth_args[@]+"${bare_depth_args[@]}"} \
-      \( "${PRUNE_EXPR[@]}" \) -prune -o \
-      \( -name objects -exec sh -c "$bare_candidate_probe" sh {} "$BARE_CANDIDATES_FILE" \; \) -prune
-  rm -f "$candidate_status_file" "$candidate_stderr_file"
-
   candidate_list="$(mktemp)"
-  LC_ALL=C sort -u "$BARE_CANDIDATES_FILE" > "$candidate_list"
-
-  # Discovery pass: print artifact directories (pruned, as before) and every
-  # other directory, plus .git files (worktree markers). Bare candidates are
-  # classified in the read loop below, never in find's argument list — an
-  # argument per candidate exceeds the OS argument-size limit on scans with
-  # many bare repos and takes the whole scan down with it.
+  # Emit discovery hits and probe object directories in the same traversal.
+  # A successful probe prunes that object's subtree; a non-bare `objects`
+  # directory falls through to the normal discovery branch.
   hits_file="$(mktemp)"
   status_file="$(mktemp)"
   stderr_file="$(mktemp)"
   outcome_enumerate "$status_file" "$stderr_file" -- \
     find -H "$1" ${DEPTH_ARGS[@]+"${DEPTH_ARGS[@]}"} \
       \( "${PRUNE_EXPR[@]}" \) -prune -print -o \
+      \( -name objects -exec sh -c "$bare_candidate_probe" sh {} "$BARE_CANDIDATES_FILE" \; -prune \) -o \
       -type d -print -o \
       -name .git -print > "$hits_file"
+  LC_ALL=C sort -u "$BARE_CANDIDATES_FILE" > "$candidate_list"
 
   # Classify the sorted hit stream against the sorted candidate list (both
   # LC_ALL=C, so the cursor comparisons match the sort order). Output order

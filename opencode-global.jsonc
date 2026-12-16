@@ -64,10 +64,17 @@
     "github-copilot": {
       "settings": { "cache": { "warming": false } },
       "models": {
-        "claude-opus-5.5": { "settings": { "cache": { "warming": true } } },
-        // One-day trial approved 2026-12-15: 25/50/75-minute pings, at most
-        // three per idle window. A real request starts a new window; no TTL override.
-        "gpt-6.1-sol": { "settings": { "cache": { "warming": { "interval": "25 minutes", "duration": "76 minutes" } } } }
+        // End warming trial: insufficient telemetry to attribute savings.
+        "claude-opus-5.5": { "settings": { "cache": { "warming": false } } },
+        "gpt-6.1-sol": { "disabled": true, "settings": { "cache": { "warming": false } } },
+        "gpt-6.2-sol": {
+          "settings": { "cache": { "warming": false } },
+          // GitHub Copilot models-and-pricing, checked 2026-12-16; USD per 1M tokens.
+          "cost": [
+            { "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
+            { "tier": { "type": "context", "size": 272000 }, "input": 4, "output": 15, "cache": { "read": 0.2, "write": 5 } }
+          ]
+        }
       }
     },
     "opencode-route": {
@@ -111,8 +118,8 @@
         }
       },
       "sol": {
-        "name": "GPT-6.1 Sol (Copilot)",
-        "targets": ["github-copilot/gpt-6.1-sol"],
+        "name": "GPT-6.2 Sol (Copilot)",
+        "targets": ["github-copilot/gpt-6.2-sol"],
         "selection": "ordered",
         "autonomy": "rules",
         "health": {

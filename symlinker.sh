@@ -492,15 +492,51 @@ split_undo_record() {
   UNDO_F1="${1%%$'\t'*}"
   UNDO_F2="${1#*$'\t'}"
   if [[ "$UNDO_VERSION" -ge 4 ]]; then
-    UNDO_F1="$(undo_unescape "$UNDO_F1")"
-    UNDO_F2="$(undo_unescape "$UNDO_F2")"
+    # Unescape through capture_line (#2487): a plain $(undo_unescape ...)
+    # strips a trailing newline the unescaped path itself ends with,
+    # so a newline-named link read back as a different, missing path.
+    capture_line undo_unescape_nl "$UNDO_F1"; UNDO_F1="$CAPTURED"
+    capture_line undo_unescape_nl "$UNDO_F2"; UNDO_F2="$CAPTURED"
   fi
+}
+
+# undo_unescape_nl <escaped> — undo_unescape plus a terminator
+# newline, so capture_line's sentinel protocol can carry an
+# unescaped value that itself ends in a newline (#2487).
+undo_unescape_nl() {
+  undo_unescape "$1"
+  printf '\n'
 }
 
 # write_undo_record <file> <type> <field1> <field2> — append one v4
 # record (fields escaped, single literal tab separator).
 write_undo_record() {
   printf '%s:%s\t%s\n' "$2" "$(undo_escape "$3")" "$(undo_escape "$4")" >> "$1"
+}
+
+# capture_line <cmd...> — run a command that prints a single path and
+# store its output in CAPTURED, preserving trailing newlines that are
+# part of the path itself (#2487). Command substitution strips every
+# trailing newline, so deriving a basename or resolved path through
+# $(...) silently renamed a file whose name ends in one (and could
+# collapse distinct entries such as `report` and `report\n` onto one
+# output path). The sentinel 'x' protects the value's own trailing
+# newlines; exactly one terminator newline — the command's own — is
+# removed afterwards. Returns the command's exit status.
+CAPTURED=""
+capture_line() {
+  local out rc
+  out="$("$@" && printf x)"; rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  out="${out%x}"
+  CAPTURED="${out%$'\n'}"
+}
+
+# resolve_or_readlink <path> — print the canonical path, falling back
+# to the raw link target when realpath cannot resolve it. A helper so
+# the pair can be captured with capture_line (#2487).
+resolve_or_readlink() {
+  realpath "$1" 2>/dev/null || readlink "$1"
 }
 
 # ─── Undo operation ─────────────────────────────────────────────────────────
@@ -658,7 +694,8 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
           undo_unlinked_paths+=("$link")
           # Record for undo-of-undo: recreate the symlink
           if [[ -L "$link" ]]; then
-            actual_target="$(readlink "$link")"
+            capture_line readlink "$link" || CAPTURED=""
+            actual_target="$CAPTURED"
             write_undo_record "$UNDO_OF_UNDO_FILE" RELINK "$link" "$actual_target"
           elif [[ -n "$target" ]]; then
             write_undo_record "$UNDO_OF_UNDO_FILE" RELINK "$link" "$target"
@@ -667,7 +704,8 @@ if [[ -n "$UNDO_TIMESTAMP" ]]; then
         fi
 
         if [[ -L "$link" ]]; then
-          actual_target="$(readlink "$link")"
+          capture_line readlink "$link" || CAPTURED=""
+          actual_target="$CAPTURED"
           err_msg=""
           if err_msg="$(rm "$link" 2>&1)"; then
             ulog "  rm $link"
@@ -1151,7 +1189,9 @@ fi
 rm -f "$scan_list"
 
 while IFS= read -r -d '' entry; do
-  name="$(basename "$entry")"
+  # Basename without command substitution (#2487): $(basename ...)
+  # strips trailing newlines from the name itself.
+  name="${entry##*/}"
 
   # Skip excluded names
   if [[ -n "${EXCLUDES_MAP["$name"]+x}" ]]; then
@@ -1171,24 +1211,26 @@ while IFS= read -r -d '' entry; do
     continue
   fi
 
-  if [[ -L "$entry" && ! -e "$entry" ]] || ! target="$(realpath "$entry" 2>/dev/null)"; then
+  if [[ -L "$entry" && ! -e "$entry" ]] || ! capture_line realpath "$entry" 2>/dev/null; then
     # Unresolvable entry (a broken symlink, or one realpath cannot
     # resolve): its target does not exist, so it must never be linked
     # (#1092), but it must not vanish
     # either (#1280) — record it by name, with its dangling target
     # when it has one, so the report and summary account for it.
     unresolvable_links+=("$entry")
-    if [[ -L "$entry" ]]; then
-      unresolvable_targets+=("$(readlink "$entry")")
+    if [[ -L "$entry" ]] && capture_line readlink "$entry"; then
+      unresolvable_targets+=("$CAPTURED")
     else
       unresolvable_targets+=("")
     fi
     continue
   fi
+  target="$CAPTURED"
   link="$OUTPUT_DIR/$name"
 
   if [[ -L "$link" ]]; then
-    existing="$(realpath "$link" 2>/dev/null || readlink "$link")"
+    capture_line resolve_or_readlink "$link" || CAPTURED=""
+    existing="$CAPTURED"
     if [[ "$existing" == "$target" ]]; then
       skip_links+=("$link");      skip_targets+=("$target")
     else

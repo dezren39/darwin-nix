@@ -58,7 +58,7 @@ let
   home = config.users.users.${user}.home;
   db = "${home}/.local/share/opencode/opencode.db";
   oneDrive = "${home}/Library/CloudStorage/OneDrive-Vertex,Inc";
-  offsiteRoot = "${oneDrive}/opencode-backup";
+  offsiteRoot = config.services.opencode.backup.offsiteRoot;
   logDir = "${home}/Library/Logs";
 
   selectedOpencode =
@@ -99,14 +99,17 @@ let
   # Dependency-free entry wrapper for the exact 3 timed jobs. Has ZERO
   # reference to barrierManager or canonicalPlistBundle so the Nix DAG is
   # strictly acyclic: pauseWrapper -> plists -> canonicalPlistBundle -> barrierManager.
-  pauseWrapper = pkgs.runCommandLocal "opencode-db-pause-wrapper" {
-    nativeBuildInputs = [ pkgs.bash ];
-  } ''
-    mkdir -p $out/bin
-    cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
-    chmod +x $out/bin/opencode-db-pause-wrapper
-    patchShebangs $out/bin/opencode-db-pause-wrapper
-  '';
+  pauseWrapper =
+    pkgs.runCommandLocal "opencode-db-pause-wrapper"
+      {
+        nativeBuildInputs = [ pkgs.bash ];
+      }
+      ''
+        mkdir -p $out/bin
+        cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
+        chmod +x $out/bin/opencode-db-pause-wrapper
+        patchShebangs $out/bin/opencode-db-pause-wrapper
+      '';
 
   # Requests graceful shutdown (SIGTERM) of configured writers on a genuine
   # incident. Checks whether optional org.nixos.opencode-litestream is loaded
@@ -320,6 +323,14 @@ let
       '';
 in
 {
+  # Independent hosts sharing a cloud account must not share replica files or
+  # prune each other's archives. Preserve the existing primary-host default.
+  options.services.opencode.backup.offsiteRoot = lib.mkOption {
+    type = lib.types.str;
+    default = "${oneDrive}/opencode-backup";
+    description = "Host-specific OneDrive directory for database archives and the optional Litestream replica.";
+  };
+
   options.services.opencode.litestream.enable = lib.mkEnableOption ''
     continuous Litestream WAL replication for the live OpenCode database
     (default false; decouples app deploys from Litestream capacity and

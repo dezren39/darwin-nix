@@ -153,11 +153,12 @@ rec {
     # in that nixpkgs, and a different bun can lay node_modules out
     # differently and miss the fixed-output hash.
     openchamber = {
-      url = "github:developing-today-forks/openchamber";
-      # No overrides: consume the fork's tested openchamber -> opencode ->
-      # mcpx-src chain together. Updating only this input preserves the
-      # matching Bun, node_modules hashes and mcpx/Go pairing. Do not float
-      # mcpx-src to code main independently of that chain.
+      url = "github:developing-today-forks/openchamber/5ec6fe28afce01c04640cad3f7d9afcf13d2f02a";
+      # Keep the deployed Chamber source exact while moving only its Core pin
+      # to the reviewed logger merge. Preserve every other locked input,
+      # including the matching Bun, node_modules hashes and mcpx/Go pairing.
+      # Do not float either producer main or mcpx-src independently.
+      inputs.opencode.url = "github:developing-today-forks/opencode/1c91642c57abac0b9e3fee70f68af4e68a436be9";
     };
     sidepulse-src = {
       url = "github:inteliwear/sidepulse/ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb";
@@ -263,8 +264,10 @@ rec {
         # extraModules = [ ];
         # extraSpecialArgs = { };
       };
-      # Drewry's next Mac; all machine selection remains LocalHostName-driven.
-      YW20NCW40V = { };
+      # Drewry's second Mac; all machine selection remains LocalHostName-driven.
+      YW20NCW40V = {
+        extraModules = [ ./hosts/YW20NCW40V.nix ];
+      };
     };
     # Default darwin system configuration shared by all hosts
     defaultDarwinSystem = {
@@ -788,6 +791,11 @@ rec {
               bash tests/workflow-dispatch-timeouts.sh
               touch $out
             '';
+        # Host policy is checked against sshd's effective configuration, not
+        # just matching source text; the primary Mac must stay unchanged.
+        second-laptop-ssh = import ./tests/second-laptop-ssh.nix {
+          inherit pkgs darwinConfigurations;
+        };
         # Replaces shell-function extraction tests with the actual Python
         # controller: parser/privilege ordering, fresh result, both pipeline
         # statuses, token privacy, locks, replacement refusal and CLI wrappers.

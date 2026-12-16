@@ -2125,7 +2125,12 @@ if [ "$discover_rc" -ne 0 ]; then
   [ -s "$DISCOVER_ERR" ] && cat "$DISCOVER_ERR" >&2
   exit "$discover_rc"
 fi
-awk -F'\t' '$1=="repo"{print $2}' "$DISCOVERY_FILE" > "$REPOS_ONLY_FILE"
+# Discovery records are kind<TAB>path (or FOUND<TAB>reason<TAB>status<TAB>path):
+# the path is the remainder after the leading field(s), never a split
+# field — a path containing a tab must survive byte-for-byte (#2490,
+# #1921's guarantee), so these filters cut at the first tab(s) with
+# index/substr instead of printing $2/$4.
+awk -F'\t' '$1=="repo"{i=index($0,"\t"); print substr($0,i+1)}' "$DISCOVERY_FILE" > "$REPOS_ONLY_FILE"
 # Artifact ownership is resolved against repos AND worktrees, while maintenance
 # still runs against REPOS_ONLY_FILE alone. Keeping these separate matters: a
 # linked worktree has no real repo as a path prefix, so resolving ownership from
@@ -2134,7 +2139,7 @@ awk -F'\t' '$1=="repo"{print $2}' "$DISCOVERY_FILE" > "$REPOS_ONLY_FILE"
 # of .venv/node_modules here, 28 GB of it under a single nested container.
 # Worktrees must NOT enter the maintenance loop: they share the parent's object
 # store, so maintaining each would repeat identical work N times.
-awk -F'\t' '$1=="repo"||$1=="worktree"{print $2}' "$DISCOVERY_FILE" > "$OWNERS_FILE"
+awk -F'\t' '$1=="repo"||$1=="worktree"{i=index($0,"\t"); print substr($0,i+1)}' "$DISCOVERY_FILE" > "$OWNERS_FILE"
 n_repos=$(wc -l < "$REPOS_ONLY_FILE" | tr -d ' ')
 n_wt=$(awk -F'\t' '$1=="worktree"' "$DISCOVERY_FILE" | wc -l | tr -d ' ')
 n_found=$(awk -F'\t' '$1=="FOUND"' "$DISCOVERY_FILE" | wc -l | tr -d ' ')
@@ -2149,7 +2154,7 @@ echo "📝 checking which trees the operators' notes name"
 # entries of the opencode scratch roots.
 NAMES_FILE="$(mktemp /tmp/clean-names.XXXXXX)"
 {
-  awk -F'\t' '$1=="repo"||$1=="worktree"{print $2} $1=="FOUND"{print $4}' "$DISCOVERY_FILE" \
+  awk -F'\t' '$1=="repo"||$1=="worktree"{i=index($0,"\t"); print substr($0,i+1)} $1=="FOUND"{p=$0; for(k=0;k<3;k++){i=index(p,"\t"); p=substr(p,i+1)} print p}' "$DISCOVERY_FILE" \
     | awk -F/ '{for (i = 1; i <= NF; i++) print $i}'
   if [ -z "$TARGET_PATH" ]; then
     for _ocd in "$OC_SHARE_DIR/tmp/opencode" "$OC_SHARE_DIR/worktree" "$OC_SHARE_DIR" "$VAR_FOLDERS_ROOT"/*/*/T/opencode; do
@@ -2451,7 +2456,7 @@ done < "$DISCOVERY_FILE"
 # Mark every discovered object store too.
 while IFS=$'\t' read -r kind path; do
   case "$kind" in repo|worktree) mark_dir "$path/.git" ;; esac
-done < <(awk -F'\t' '$1=="repo"||$1=="worktree"{print $1"\t"$2}' "$DISCOVERY_FILE")
+done < <(awk -F'\t' '$1=="repo"||$1=="worktree"{i=index($0,"\t"); print $1"\t"substr($0,i+1)}' "$DISCOVERY_FILE")
 
 echo "   $TRASHED .trash removed, $PRUNED artifact dirs pruned ($NONGIT outside any repo), $PROTECTED kept in protected trees, $MARKED marked, $SKIPPED_TRACKED tracked skipped"
 
@@ -2748,7 +2753,7 @@ repair_git_ownership() {
       repaired=$((repaired + 1))
     fi
     pointer=""
-  done < <(awk -F'\t' '$1=="repo"||$1=="worktree"{print $1"\t"$2}' "$DISCOVERY_FILE")
+  done < <(awk -F'\t' '$1=="repo"||$1=="worktree"{i=index($0,"\t"); print $1"\t"substr($0,i+1)}' "$DISCOVERY_FILE")
   [ "$repaired" -gt 0 ] && echo "   $repaired Git metadata directories ownership repaired"
 }
 
@@ -2835,7 +2840,7 @@ fi
 # session), so this is repo cleanup and config only.
 if [ -z "$TARGET_PATH" ] && [ -d "$ROOT_HOME" ] && [ "$ROOT_HOME" != "$CALLER_USER_HOME" ]; then
   echo "🔧 root-owned repositories"
-  root_repos=$("$SELF_DIR/git-discover-repos" --auto --repos-only --user root 2>/dev/null | cut -f2)
+  root_repos=$("$SELF_DIR/git-discover-repos" --auto --repos-only --user root 2>/dev/null | cut -f2-)
   if [ -n "$root_repos" ]; then
     while IFS= read -r repo; do
       [ -d "$repo" ] || continue

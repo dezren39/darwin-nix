@@ -127,11 +127,15 @@ def check(name, cond, detail=""):
 
 HEADER = "PID\tStatus\tLabel\n"
 
+# Captured before the probes below stub monitor.run: the #2537 probes
+# exercise the real run() -> sockets() -> tick() path.
+REAL_RUN = monitor.run
+
 # #1613: a superscript-digit pid field is "no pid" (None), never a
 # ValueError -- and the rest of the sample still parses: an ordinary
 # decimal pid converts, and '-' (not running) stays None, including
 # for a label matched by prefix.
-monitor.run = lambda argv: (
+monitor.run = lambda argv, **_kw: (
     HEADER
     + "\u00b2\t0\torg.nixos.openchamber\n"
     + "123\t0\torg.nixos.mcpx\n"
@@ -155,13 +159,13 @@ check("1613 unwatched label still skipped",
 
 # A failed sampler (run() -> None) still reads as a failed sample
 # (#1380), not as an empty job set.
-monitor.run = lambda argv: None
+monitor.run = lambda argv, **_kw: None
 check("1613 failed sampler still returns None", monitor.launchd_jobs() is None)
 
 # #1659: malformed lsof p-fields are skipped without attaching their n/T
 # records to the preceding valid pid; ordinary listener/connection parsing
 # still round-trips, and a failed lsof run remains a failed sample (#1380).
-monitor.run = lambda argv: (
+monitor.run = lambda argv, **_kw: (
     "p123\n"
     "n*:8000\nTST=LISTEN\n"
     "p²\n"
@@ -185,7 +189,7 @@ check(
     repr(malformed_sockets),
 )
 
-monitor.run = lambda argv: (
+monitor.run = lambda argv, **_kw: (
     "p123\n"
     "n*:3000\nTST=LISTEN\n"
     "n127.0.0.1:3000->127.0.0.1:51324\nTST=ESTABLISHED\n"
@@ -205,7 +209,7 @@ check(
 # #1728: every p record begins a new file record and resets its n-field.
 # A T record without a current n-field is ignored, and must not prevent
 # valid records after it from contributing to the same sample.
-monitor.run = lambda argv: (
+monitor.run = lambda argv, **_kw: (
     "p123\n"
     "n*:8000\nTST=LISTEN\n"
     "p123\nTST=LISTEN\n"
@@ -229,7 +233,7 @@ check(
     repr(missing_listen_name),
 )
 
-monitor.run = lambda argv: (
+monitor.run = lambda argv, **_kw: (
     "p123\n"
     "n*:8000\nTST=LISTEN\n"
     "p123\n"
@@ -255,8 +259,118 @@ check(
     repr(missing_established_name),
 )
 
-monitor.run = lambda argv: None
+monitor.run = lambda argv, **_kw: None
 check("1659 failed lsof sampler still returns None", monitor.sockets({123}) is None)
+
+
+def _lsof_no_match_probes():
+    # #2537: a clean lsof no-match (exit 1, empty stdout and stderr) is
+    # a successful empty socket sample, not a sampler failure; any
+    # diagnostic output or other exit code keeps the #1380 failure
+    # behaviour. Drive the real run() with a fake subprocess module so
+    # the CompletedProcess contract itself is under test.
+    import subprocess as _sp
+    import time as _time
+    from types import SimpleNamespace
+
+    real_subprocess = monitor.subprocess
+
+    def with_completed(completed):
+        monitor.subprocess = SimpleNamespace(
+            run=lambda argv, **kw: completed, SubprocessError=_sp.SubprocessError
+        )
+
+    try:
+        monitor.run = REAL_RUN
+        with_completed(_sp.CompletedProcess([], 1, stdout="", stderr=""))
+        clean = monitor.sockets({123})
+        check(
+            "2537 clean lsof no-match is an empty sample",
+            clean == {123: (set(), set())},
+            repr(clean),
+        )
+        with_completed(_sp.CompletedProcess([], 1, stdout="", stderr="lsof: no such file\n"))
+        check(
+            "2537 lsof exit 1 with diagnostics still fails",
+            monitor.sockets({123}) is None,
+        )
+        with_completed(_sp.CompletedProcess([], 1, stdout="p123\n", stderr=""))
+        check(
+            "2537 lsof exit 1 with stdout still fails",
+            monitor.sockets({123}) is None,
+        )
+        with_completed(_sp.CompletedProcess([], 2, stdout="", stderr=""))
+        check(
+            "2537 lsof exit 2 still fails",
+            monitor.sockets({123}) is None,
+        )
+        # The clean-no-match acceptance is lsof-only: ps/launchctl
+        # callers do not pass clean_no_match, so their exit 1 stays a
+        # failure even when silent.
+        with_completed(_sp.CompletedProcess([], 1, stdout="", stderr=""))
+        check(
+            "2537 silent exit 1 without the flag still fails",
+            monitor.run(["ps"]) is None,
+        )
+
+        # Tick level (the issue's reproduction): a still-alive process
+        # whose only long-lived connection is gone gets its conn.close
+        # from the clean empty sample, and its later exit reports no
+        # stale conn.drop.
+        procs = {123: ("opencode", 1, "opencode")}
+        conn = "127.0.0.1:4096->127.0.0.1:55000"
+        saved = (monitor.launchd_jobs, monitor.processes)
+        monitor.launchd_jobs = lambda: {}
+        monitor.processes = lambda: procs
+        try:
+            m = monitor.Monitor()
+            m.first = False
+            m.procs = dict(procs)
+            m.conns = {123: {conn: _time.time() - 100}}
+            m.stats = {123: [1, 0]}
+            m.last_rotate = _time.time()
+            events = []
+            m.emit = lambda event, **fields: events.append((event, fields))
+            with_completed(_sp.CompletedProcess([], 1, stdout="", stderr=""))
+            m.tick()
+            check(
+                "2537 clean no-match tick emits no monitor.error",
+                not any(e == "monitor.error" for e, _ in events),
+                repr(events),
+            )
+            check(
+                "2537 clean no-match tick closes the long-lived conn once",
+                any(e == "conn.close" for e, _ in events),
+                repr(events),
+            )
+            check(
+                "2537 clean no-match tick clears the conn state",
+                m.conns.get(123) == {},
+                repr(m.conns),
+            )
+            events.clear()
+            monitor.processes = lambda: {}
+            m.tick()
+            check(
+                "2537 later exit reports no open connections",
+                any(
+                    e == "process.exit" and f.get("open_connections") == 0
+                    for e, f in events
+                ),
+                repr(events),
+            )
+            check(
+                "2537 later exit emits no stale conn.drop",
+                not any(e == "conn.drop" for e, _ in events),
+                repr(events),
+            )
+        finally:
+            monitor.launchd_jobs, monitor.processes = saved
+    finally:
+        monitor.subprocess = real_subprocess
+
+
+_lsof_no_match_probes()
 
 
 def _pid_reuse_probes():

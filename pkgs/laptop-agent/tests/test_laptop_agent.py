@@ -34,6 +34,34 @@ def free_port():
         return s.getsockname()[1]
 
 
+def close_proc_pipes(proc):
+    """Close a spawned agent's captured stdout/stderr streams (#2528)."""
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def stop_agent(proc):
+    """Terminate, wait for, and close the pipes of a spawned agent (#2528).
+
+    Idempotent, so it is safe both as an addCleanup hook (runs even
+    when an assertion fails) and as a direct teardown call.
+    """
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+    finally:
+        close_proc_pipes(proc)
+
+
 def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
     """Spawn laptop_agent.py on a fresh port, healing port theft (#2325).
 
@@ -50,7 +78,7 @@ def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
     returned port is the one the live agent actually bound.
     """
     proc = port = None
-    for _ in range(attempts):
+    for attempt in range(attempts):
         port = free_port()
         env = dict(env, LAPTOP_AGENT_PORT=str(port))
         proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
@@ -77,6 +105,13 @@ def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
             time.sleep(0.02)
         if proc.poll() is None:
             return proc, port
+        # A non-final attempt died early (lost the port race): its
+        # captured pipes are never returned to the caller, so close
+        # them here instead of leaking the descriptors (#2528). The
+        # final attempt is returned as-is so the caller can inspect
+        # it (and owns closing its pipes).
+        if attempt < attempts - 1:
+            close_proc_pipes(proc)
     return proc, port
 
 
@@ -95,6 +130,8 @@ class SpawnAgentPortRaceTest(unittest.TestCase):
                     LAPTOP_AGENT_TOKEN_FILE=f.name,
                     LAPTOP_AGENT_HOST="127.0.0.1",
                     LAPTOP_AGENT_STATE=tempfile.mkdtemp())
+
+    _stop_agent = staticmethod(stop_agent)
 
     def _health_ok(self, port):
         req = urllib.request.Request(
@@ -119,7 +156,7 @@ class SpawnAgentPortRaceTest(unittest.TestCase):
             proc, port = spawn_agent(
                 self._env(), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE)
-        self.addCleanup(proc.kill)
+        self.addCleanup(self._stop_agent, proc)
         return proc, port, stolen
 
     def test_spawn_agent_recovers_when_first_port_is_stolen(self):
@@ -133,8 +170,7 @@ class SpawnAgentPortRaceTest(unittest.TestCase):
             proc, port, stolen = self._spawn_with_stolen_first_port()
             self.assertNotEqual(port, stolen)
             self.assertTrue(self._health_ok(port))
-            proc.terminate()
-            proc.wait(timeout=10)
+            self._stop_agent(proc)
 
 
 
@@ -265,6 +301,7 @@ class AuthHeaderTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             os.unlink(token_path)
 
 
@@ -293,7 +330,7 @@ class AuthNonAsciiTest(unittest.TestCase):
         proc, port = spawn_agent(env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE)
         self.addCleanup(os.unlink, f.name)
-        self.addCleanup(proc.kill)
+        self.addCleanup(stop_agent, proc)
         deadline = time.time() + 10
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -387,6 +424,7 @@ class AuthFailureConnectionTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _conn(self):
@@ -470,6 +508,7 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _conn(self):
@@ -902,6 +941,7 @@ class JobsListShapeTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             os.unlink(token_path)
 
 
@@ -990,6 +1030,7 @@ class JobSlotsTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             os.unlink(token_path)
 
     def test_spool_creation_failure_returns_400_and_releases_slot(self):
@@ -1065,6 +1106,7 @@ class JobSlotsTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             proc.stdout.close()
             proc.stderr.close()
             os.unlink(token_path)
@@ -1217,6 +1259,7 @@ class ExecSpoolFailureTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             proc.stdout.close()
             proc.stderr.close()
             os.unlink(token_path)
@@ -1260,6 +1303,7 @@ class MalformedRequestTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _conn(self):
@@ -1460,6 +1504,7 @@ class StalledHeaderTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path):
@@ -1549,6 +1594,7 @@ class StalledResponseReaderTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path, body=None):
@@ -1664,6 +1710,7 @@ class StalledBodyTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path, payload=None):
@@ -2945,6 +2992,7 @@ class ReaperStartupTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
+                close_proc_pipes(proc)
                 os.unlink(token_path)
 
     def test_unsafe_persisted_ids_do_not_escape_jobs_at_startup(self):
@@ -3003,6 +3051,7 @@ class ReaperStartupTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
+                close_proc_pipes(proc)
                 os.unlink(token_path)
 
 
@@ -3053,6 +3102,7 @@ class ExecBatchBoundsTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path, body=None):
@@ -3295,6 +3345,7 @@ class FileRoutesTest(unittest.TestCase):
         if proc is not None:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             proc.stdout.close()
             proc.stderr.close()
         tempdir = getattr(self, "tempdir", None)

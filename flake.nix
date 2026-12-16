@@ -153,11 +153,10 @@ rec {
     # in that nixpkgs, and a different bun can lay node_modules out
     # differently and miss the fixed-output hash.
     openchamber = {
-      url = "github:developing-today-forks/openchamber";
-      # No overrides: consume the fork's tested openchamber -> opencode ->
-      # mcpx-src chain together. Updating only this input preserves the
-      # matching Bun, node_modules hashes and mcpx/Go pairing. Do not float
-      # mcpx-src to code main independently of that chain.
+      url = "github:developing-today-forks/openchamber/6588e06550b3b34a280db62d2bf7440e8c8a6b7b";
+      # Its own tested lock now carries the OpenCode Darwin hash repair.
+      # Consume that whole chain without a consumer override; retain the
+      # matching nixpkgs/Bun and mcpx rather than floating mcpx separately.
     };
     sidepulse-src = {
       url = "github:inteliwear/sidepulse/ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb";

@@ -100,6 +100,9 @@ MAX_EXEC_COMMANDS = 100
 JOB_TTL_S = 24 * 3600
 REAP_INTERVAL_S = 3600       # background reaper cadence (#1504)
 KILL_GRACE_S = 5
+# After an /exec leader exits, its process group gets this long to drain
+# on its own before the survivors are terminated (#2525).
+GROUP_DRAIN_GRACE_S = 1
 # Slot semantics (#1545): LAPTOP_AGENT_SLOTS is ONE shared pool for all
 # work the daemon runs, not a per-route cap. POST /exec acquires a slot
 # for the duration of the call; POST /jobs acquires a slot before
@@ -325,6 +328,7 @@ def run_one(spec, timeout_s):
                         "duration_ms": int((time.time() - t0) * 1000),
                         "truncated": False}
             timed_out = False
+            descendants_terminated = False
             try:
                 p.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -334,15 +338,34 @@ def run_one(spec, timeout_s):
                     p.wait(timeout=KILL_GRACE_S)
                 except subprocess.TimeoutExpired:
                     pass
+            if not timed_out and _group_alive(p.pid):
+                # Issue #2525: the leader exited but background
+                # descendants still hold the process group. Completion
+                # is a whole-group property: give the group a brief
+                # drain grace, then terminate whatever survives and
+                # report the cleanup instead of an ordinary success, so
+                # no descendant outlives a completed /exec. (Long-running
+                # work belongs on /jobs; there is no detached opt-in.)
+                drain_deadline = time.time() + GROUP_DRAIN_GRACE_S
+                while time.time() < drain_deadline and _group_alive(p.pid):
+                    time.sleep(0.05)
+                if _group_alive(p.pid):
+                    descendants_terminated = True
+                    terminate_group(p.pid)
         out, out_tr = tail_file(out_path)
         err, err_tr = tail_file(err_path)
-        result = {"exit": None if timed_out else p.returncode,
+        result = {"exit": None if (timed_out or descendants_terminated)
+                  else p.returncode,
                   "stdout": out.decode("utf-8", "replace"),
                   "stderr": err.decode("utf-8", "replace"),
                   "duration_ms": int((time.time() - t0) * 1000),
                   "truncated": out_tr or err_tr}
         if timed_out:
             result["timeout"] = True
+        if descendants_terminated:
+            result["descendants_terminated"] = True
+            result["error"] = ("process group still running after leader "
+                               "exit; descendants terminated")
         return result
     except OSError as e:  # spool-file setup failed after mkdtemp (#1923)
         return {"exit": None, "error": f"{type(e).__name__}: {e}",

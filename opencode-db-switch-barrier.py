@@ -784,7 +784,12 @@ def loaded_image_path(cfg: dict[str, str], pid: int) -> str | None:
                 f"loaded-image lookup failed for pid {pid} (rc={res.returncode}): "
                 f"{res.stderr.strip()}"
             )
-        return res.stdout.strip().splitlines()[0].strip()
+        lines = res.stdout.splitlines()
+        if len(lines) != 1 or not lines[0].strip():
+            raise RuntimeError(
+                f"loaded-image lookup for pid {pid} returned ambiguous multi-line output"
+            )
+        return lines[0].strip()
     if sys.platform == "darwin":
         import ctypes
 

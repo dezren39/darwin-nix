@@ -1111,6 +1111,7 @@ mode="\$(cat "$PIDPATH_MODE")"
 case "\$mode" in
   old-image) echo "$SIM/core-v1/bin/opencode"; exit 0 ;;
   selected-image) echo "$SIM/core-v2/bin/opencode"; exit 0 ;;
+  multiline) echo "$SIM/core-v2/bin/opencode"; echo "$SIM/core-v1/bin/opencode"; exit 0 ;;
   esrch) exit 1 ;;
   unreadable) echo "pidpath: operation not permitted" >&2; exit 2 ;;
   *) echo "unknown stub mode: \$mode" >&2; exit 3 ;;
@@ -1158,6 +1159,7 @@ PY
 prove_check old-image "$SIM/core-v2/bin/opencode serve --port 49999" "false" "spoofed selected path in argv + old loaded image -> refused"
 prove_check selected-image "/bin/unrelated serve --port 49999" "true" "actual selected loaded image (unrelated argv) -> accepted"
 prove_check esrch "$SIM/core-v2/bin/opencode serve" "raise:" "ESRCH loaded-image lookup raises"
+prove_check multiline "$SIM/core-v2/bin/opencode serve" "raise:" "multi-line helper output raises"
 prove_check unreadable "$SIM/core-v2/bin/opencode serve" "raise:" "unreadable process identity raises"
 prove_check none "$SIM/core-v2/bin/opencode serve" "fallback-true" "no native source: cmdline fallback accepts selected argv0"
 prove_check none "/bin/other serve" "fallback-false" "no native source: cmdline fallback refuses other argv0"

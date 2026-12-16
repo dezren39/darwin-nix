@@ -65,7 +65,9 @@ pkgs.runCommandLocal "second-laptop-ssh-tests"
     effective = {}
     for line in (root / 'effective-sshd-config').read_text().splitlines():
         key, value = line.split(' ', 1)
-        effective.setdefault(key, []).append(value)
+        # OpenSSH 10.6 prints canonical-case keywords; sshd_config keywords
+        # are case-insensitive. Values and required policy remain exact.
+        effective.setdefault(key.lower(), []).append(value)
     expected = {
         'authenticationmethods': ['publickey'],
         'pubkeyauthentication': ['yes'],

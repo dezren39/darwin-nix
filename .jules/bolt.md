@@ -67,3 +67,7 @@
 ## 2026-11-24 - Sweep the Whole Module for Inline Line-Loop Regexes, Not Just the Hottest Function
 **Learning:** After several rounds of precompiling flake-tidy's hottest paths, a whole-file grep for `re.(match|search|findall)(r` still found ~35 inline static patterns in the less-profiled scanners (`_add_deep_follows_overrides`, `_parse_deep_follows`, `check_url_follows_conflicts`, insertion helpers). Hoisting all of them (including token-interpolated f-string patterns, which pay interpolation + cache lookup per line) to module level cut those scanners 17-45% with zero behavior change (differential-verified on the real flake.nix/lock).
 **Action:** After optimizing the profiled hottest function, grep the entire module for remaining inline regex calls inside line loops and hoist them in one pass — the long tail across many scanners outweighs further micro-work on the top function.
+
+## 2026-12-16 - Combine Git Candidate and Discovery Walks
+**Learning:** `git-discover-repos` walked each root once to find bare-repository `objects` stores and again to emit directory hits; the second walk also traversed normal `.git/objects` content. On a synthetic tree with 32,768 loose-object entries and 10,000 source directories, the two-pass version took 1.12–1.19s and the combined walk took 1.04–1.09s.
+**Action:** Probe only directories named `objects`, prune confirmed Git object stores during discovery, and keep walking unrelated `objects` directories so nested repositories remain visible.

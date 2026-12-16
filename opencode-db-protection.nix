@@ -99,10 +99,13 @@ let
   # Dependency-free entry wrapper for the exact 3 timed jobs. Has ZERO
   # reference to barrierManager or canonicalPlistBundle so the Nix DAG is
   # strictly acyclic: pauseWrapper -> plists -> canonicalPlistBundle -> barrierManager.
-  pauseWrapper = pkgs.runCommandLocal "opencode-db-pause-wrapper" { } ''
+  pauseWrapper = pkgs.runCommandLocal "opencode-db-pause-wrapper" {
+    nativeBuildInputs = [ pkgs.bash ];
+  } ''
     mkdir -p $out/bin
     cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
     chmod +x $out/bin/opencode-db-pause-wrapper
+    patchShebangs $out/bin/opencode-db-pause-wrapper
   '';
 
   # Requests graceful shutdown (SIGTERM) of configured writers on a genuine

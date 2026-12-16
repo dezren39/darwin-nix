@@ -214,6 +214,19 @@ elif [ -d "$APPLICATIONS/OneDrive.app" ]; then
   # A four-part CFBundleVersion (the older format) is used as-is.
   if [[ "$bundle_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$short_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     installed_version="$short_version.${bundle_version##*.}"
+  elif [[ "$bundle_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    # Three-part CFBundleVersion without a readable three-part short
+    # version: the bundle value is the dotless mangled form above, and
+    # without CFBundleShortVersionString it cannot be reconstructed —
+    # the missing first component is not recoverable from the raw
+    # value. Comparing or recommending the raw value as a dotted cask
+    # version would name a version that does not exist (#2516), so
+    # fail closed like the both-fields-unreadable case (#1845).
+    log "ERROR: OneDrive is present at $APPLICATIONS/OneDrive.app and its CFBundleVersion ($bundle_version) is Microsoft's dotless form, but CFBundleShortVersionString is missing or unreadable in $APPLICATIONS/OneDrive.app/Contents/Info.plist, so the installed version cannot be reconstructed."
+    log "ERROR: without the reconstructed version, the downgrade guard cannot prove the vendored pkg (${vendored_version:-unknown}) is not a downgrade, and the raw dotless value is not a valid cask version, so it fails closed."
+    log "ERROR: remedy: fix or reinstall OneDrive so both CFBundleVersion and CFBundleShortVersionString are readable in its Info.plist, or remove $APPLICATIONS/OneDrive.app if the bundle is corrupt — then re-run ./s."
+    log "ERROR: aborting before brew bundle so the failure is this message, not the installer's."
+    exit 1
   else
     installed_version=${bundle_version:-$short_version}
   fi

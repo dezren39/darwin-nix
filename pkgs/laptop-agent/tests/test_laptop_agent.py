@@ -3552,3 +3552,20 @@ class FileRoutesTest(unittest.TestCase):
             "path": str(short_target), "sha256": short_digest}),
             (200, {"ok": True}))
         self.assertFalse(short_temp.exists())
+
+    def test_stat_reports_special_files_without_opening(self):
+        # #2534: /files/stat must never open a special file — opening a
+        # FIFO for reading blocks until a writer connects, pinning the
+        # handler. Both the metadata-only and sha256 forms report the
+        # documented type "special" from stat metadata, promptly.
+        fifo = self.root / "pipe"
+        os.mkfifo(fifo)
+        info = fifo.stat()
+        expected = (200, {"exists": True, "type": "special",
+                          "size": info.st_size,
+                          "mtime": int(info.st_mtime)})
+        for body in ({"path": str(fifo)},
+                     {"path": str(fifo), "sha256": True}):
+            started = time.monotonic()
+            self.assertEqual(self._call("/files/stat", body), expected)
+            self.assertLess(time.monotonic() - started, 10)

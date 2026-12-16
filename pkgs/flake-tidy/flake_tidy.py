@@ -4706,47 +4706,75 @@ def apply_merge(
     with open(lock_path) as f:
         saved_lock = f.read()
 
-    # Apply all merge proposals
-    for p in proposals:
-        # 1. Remove the old deep follows lines
-        if verbose:
-            for ln in sorted(p["line_numbers"]):
-                print(f"  remove deep follows line {ln + 1}")
-        content = _remove_lines(content, p["line_numbers"])
+    def _restore_originals() -> None:
+        """Back out all merge changes: restore flake.nix and flake.lock."""
+        write_flake_nix(flake_dir, saved_content)
+        try:
+            run_nixfmt(flake_dir)
+        except Exception:
+            pass
+        with open(lock_path, "w") as f:
+            f.write(saved_lock)
 
-        # 2. Add the new root input block with sub-follows
+    # Apply all merge proposals. Every proposal's line_numbers are
+    # coordinates into the ORIGINAL content, so all removals must
+    # happen as one batch before any insertion: applying proposals one
+    # at a time let an earlier proposal's removals/insertions shift a
+    # later proposal's stale coordinates onto unrelated lines,
+    # corrupting flake.nix (#2488). The insertions below search the
+    # current content for their anchors, so they are safe to run
+    # sequentially on the post-removal content.
+    all_line_numbers: set[int] = set()
+    for p in proposals:
+        all_line_numbers.update(p["line_numbers"])
+    if verbose:
+        for ln in sorted(all_line_numbers):
+            print(f"  remove deep follows line {ln + 1}")
+    content = _remove_lines(content, all_line_numbers)
+
+    for p in proposals:
+        # Add the new root input block with sub-follows
         if verbose:
             print(f'  add root input: {p["child"]} = {{ url = "{p["url"]}"; ... }}')
         content = insert_root_input_block(
             content, p["child"], p["url"], p["sub_follows"]
         )
 
-        # 3. Add follows on the parent: parent.inputs.CHILD.follows = "CHILD"
+        # Add follows on the parent: parent.inputs.CHILD.follows = "CHILD"
         follows_parts = [p["parent"], p["child"]]
         if not follows_exists_in_content(content, follows_parts, p["child"]):
             if verbose:
                 print(f"  add follows: {p['parent']}.{p['child']} -> {p['child']}")
             content = insert_follows_in_content(content, follows_parts, p["child"])
 
-    write_flake_nix(flake_dir, content)
-    run_nixfmt(flake_dir)
-    content = read_flake_nix(flake_dir)
+    try:
+        write_flake_nix(flake_dir, content)
+        run_nixfmt(flake_dir)
+        content = read_flake_nix(flake_dir)
 
-    print("  locking after merge...")
-    saved_lock_data = json.loads(saved_lock)
-    ok, stderr = run_nix_flake_lock_robust(
-        flake_dir, lock_data=saved_lock_data, flake_content=content
-    )
+        print("  locking after merge...")
+        saved_lock_data = json.loads(saved_lock)
+        ok, stderr = run_nix_flake_lock_robust(
+            flake_dir, lock_data=saved_lock_data, flake_content=content
+        )
+    except Exception as e:
+        # A formatter/parse failure after the write (run_nixfmt raises
+        # NixfmtError on invalid Nix, #2457) or a lock exception must
+        # not leave the partially edited flake behind: restore the
+        # original flake.nix and flake.lock and report every proposal
+        # as failed, like the lock-failure backout below (#2488).
+        print(
+            f"  warning: merge failed after write ({e}), backing out",
+            file=sys.stderr,
+        )
+        _restore_originals()
+        return 0, proposals
     if ok:
         return len(proposals), []
     else:
         # Back out all merge changes
         print("  warning: lock failed after merge, backing out", file=sys.stderr)
-        content = saved_content
-        write_flake_nix(flake_dir, content)
-        run_nixfmt(flake_dir)
-        with open(lock_path, "w") as f:
-            f.write(saved_lock)
+        _restore_originals()
         return 0, proposals
 
 

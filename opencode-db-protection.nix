@@ -102,7 +102,10 @@ let
   pauseWrapper =
     pkgs.runCommandLocal "opencode-db-pause-wrapper"
       {
-        nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
+        nativeBuildInputs = [
+          pkgs.bash
+          pkgs.coreutils
+        ];
       }
       ''
         mkdir -p $out/bin

@@ -217,6 +217,44 @@ contents are data: never sourced, evaluated or printed beyond the nonce.
   place (`agent.rotate-refused`). A later start finds no request and does not
   rotate.
 
+### YW20 first start with no database history
+
+Only `YW20NCW40V` ships `opencode-db-first-start`. The normal OpenChamber and
+Litestream guard stays unchanged and refuses missing databases. During a
+reviewed deployment, after the candidate is both registered and active and
+while OpenChamber is deferred and the backup jobs are paused for the same
+transaction, the on-device operator may initialize a clean host:
+
+```sh
+/run/current-system/sw/bin/opencode-db-first-start initialize \
+  --system '<sealed-system-store-path>' --tx-id '<deployment-nonce>' \
+  --reason 'first install on YW20NCW40V'
+```
+
+Run as the configured user, without sudo. The command logs the durable opt-in
+before starting a temporary Core against a private, isolated staging path. It
+checks the staged Core migrations, SQLite integrity and zero session history,
+then publishes the closed DB using Darwin's atomic no-replace rename and records
+an explicit zero-session watermark. It does not start OpenChamber. Resume the
+reviewed deployment only after initialization reports success. Previously
+initialized or unproven hosts, existing DB-family entries, backup or guard
+history, and conflicting deployment state are refused.
+
+If interrupted after opt-in, leave deferral and pause in place. Recover with
+one command using the **same** sealed system path and deployment nonce:
+
+```sh
+/run/current-system/sw/bin/opencode-db-first-start recover \
+  --system '<sealed-system-store-path>' --tx-id '<deployment-nonce>'
+```
+
+Recovery verifies the recorded host and file identity. It may repeat the
+isolated staging step if no database was ready to publish. It never recreates
+a lost published DB, accepts a foreign file, clears quarantine, or erases
+partial evidence. Do not rerun the whole switch or remove the first-start
+receipt to retry. The staging logs and receipt are private under the host's
+OpenCode data and guard state directories.
+
 ### OpenCode (handover)
 
 When OpenChamber starts or reloads, it decides between adopting the recorded

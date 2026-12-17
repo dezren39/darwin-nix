@@ -1,6 +1,31 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-{ lib, ... }:
 {
+  config,
+  inputs,
+  lib,
+  pkgs,
+  system,
+  ...
+}:
+let
+  home = config.users.users.${config.system.primaryUser}.home;
+  core = inputs.self.packages.${system}.opencode-unwrapped;
+  firstStart =
+    pkgs.runCommandLocal "opencode-db-first-start" { nativeBuildInputs = [ pkgs.makeWrapper ]; }
+      ''
+        mkdir -p "$out/bin" "$out/libexec"
+        cp ${../opencode-db-first-start.py} "$out/libexec/opencode-db-first-start.py"
+        makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/opencode-db-first-start" \
+          --add-flags "-I $out/libexec/opencode-db-first-start.py" \
+          --set _OPENCODE_FIRST_START_HOME ${lib.escapeShellArg home} \
+          --set _OPENCODE_FIRST_START_CORE ${core}/bin/opencode \
+          --set _OPENCODE_FIRST_START_OFFSITE ${lib.escapeShellArg config.services.opencode.backup.offsiteRoot}
+      '';
+in
+{
+  # Only this host needs initial setup. The ordinary guard gate is unchanged.
+  environment.systemPackages = [ firstStart ];
+
   # Remote Login stays on after a rebuild. The selected key has already been
   # verified over SSH; activation still belongs to Drewry at the keyboard.
   services.openssh = {

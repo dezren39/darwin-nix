@@ -1228,6 +1228,10 @@ rec {
               mkdir -p "$HOME"
               export HARNESS_CHECK=1
               bash ./opencode-db-guard.test.sh
+              ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+                cp $src/opencode-db-first-start.py $src/opencode-db-first-start.test.py ./
+                python3 -I -B opencode-db-first-start.test.py
+              ''}
               touch $out
             '';
         # Read-only SQLite online backup + fcntl.flock serialization +

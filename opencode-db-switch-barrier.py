@@ -407,17 +407,26 @@ def ps_single(cfg: dict[str, str], pid: int) -> dict[str, Any] | None:
         raise RuntimeError(
             f"ps inspection failed for pid {pid} (rc={res.returncode}): {res.stderr.strip()}"
         )
-    for line in res.stdout.splitlines():
-        m = PS_ROW_RE.match(line)
-        if m and int(m.group(1)) == pid:
-            return {
-                "pid": pid,
-                "ppid": int(m.group(2)),
-                "uid": int(m.group(3)),
-                "lstart": re.sub(r"\s+", " ", m.group(4).strip()),
-                "args": m.group(5).strip(),
-            }
-    return None
+    lines = res.stdout.splitlines()
+    matches = [PS_ROW_RE.match(line) for line in lines]
+    if len(lines) == 1 and matches[0] and int(matches[0].group(1)) == pid:
+        m = matches[0]
+        return {
+            "pid": pid,
+            "ppid": int(m.group(2)),
+            "uid": int(m.group(3)),
+            "lstart": re.sub(r"\s+", " ", m.group(4).strip()),
+            "args": m.group(5).strip(),
+        }
+    # ps exited 0 but did not produce exactly one parseable identity row for
+    # this pid (empty, malformed, a different pid, or extra output). That is an ambiguous
+    # inspection result, NOT proof the process is gone: the only "gone"
+    # verdict is the clean rc=1/no-output case above. Fail closed so a
+    # worker is never reported quiesced on ambiguous evidence (#2582).
+    raise RuntimeError(
+        f"ps inspection for pid {pid} succeeded (rc=0) without a matching identity row; "
+        "refusing to treat ambiguous output as proof the process is gone"
+    )
 
 
 def collect_descendants(procs: dict[int, dict[str, Any]], root_pid: int) -> list[dict[str, Any]]:

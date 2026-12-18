@@ -19,9 +19,11 @@
 #      credential rotation. Home Manager's `opencodeBackupBarrierResume` runs
 #      after `openchamberDeploy`: deferred activations leave jobs paused until
 #      explicit verified resume; ordinary switches resume ONLY after proving
-#      the selected expected Core build, PID/start birth/ancestry, sole DB
-#      ownership (+ owner.json sidecar when supported), and authenticated
-#      GET /api/info identity. Canonical 3 plist sources remain rooted in
+#      the selected expected Core build, PID/start birth/ancestry, the
+#      normal post-health DB-holder rule (the selected Core must hold the
+#      DB; an extra holder is permitted only for a verified draining store
+#      generation; unknown holders refuse; + owner.json sidecar when
+#      supported), and authenticated GET /api/info identity. Canonical 3 plist sources remain rooted in
 #      `canonicalPlistBundle` -> `barrierManager` even under legacy
 #      `environment.userLaunchAgents."<label>.plist".enable = false`.
 #   1. opencode-db-guard-watch (every 5 min): detects damage, writes QUARANTINE

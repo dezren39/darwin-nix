@@ -56,16 +56,6 @@ if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUES
 fi
 task_capitalized="${INPUT_TASK^}"
 title="Scheduled ${task_capitalized} — ${INPUT_REPO}"
-if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-  "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch")"; then
-  echo "::error::agents dispatch: OIDC token request failed or timed out (audience pm-dispatch)." >&2
-  exit 1
-fi
-oidc_token="$(printf '%s' "$oidc_response" | jq -r '.value // empty')"
-if [ -z "$oidc_token" ]; then
-  echo "::error::agents dispatch: failed to mint a GitHub Actions OIDC token (audience pm-dispatch)." >&2
-  exit 1
-fi
 payload="$(jq -n \
   --arg repo "$INPUT_REPO" \
   --arg title "$title" \
@@ -94,6 +84,18 @@ body=""
 attempt=1
 max_attempts=6
 while :; do
+  # GitHub Actions OIDC tokens are short-lived. The bounded retry backoff
+  # can outlast one token, so mint a fresh token for every POST attempt.
+  if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+    "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch")"; then
+    echo "::error::agents dispatch: OIDC token request failed or timed out (audience pm-dispatch)." >&2
+    exit 1
+  fi
+  oidc_token="$(printf '%s' "$oidc_response" | jq -r '.value // empty')"
+  if [ -z "$oidc_token" ]; then
+    echo "::error::agents dispatch: failed to mint a GitHub Actions OIDC token (audience pm-dispatch)." >&2
+    exit 1
+  fi
   curl_rc=0
   response="$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
     -H "Authorization: Bearer $oidc_token" \

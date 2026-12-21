@@ -92,7 +92,7 @@ body=""
 # per-attempt cap plus the backoff stays below this workflow's
 # 10-minute job timeout.
 attempt=1
-max_attempts=4
+max_attempts=6
 while :; do
   curl_rc=0
   response="$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
@@ -119,7 +119,9 @@ while :; do
   fi
   delay=5
   if [ "$attempt" -eq 2 ]; then delay=15; fi
-  if [ "$attempt" -ge 3 ]; then delay=30; fi
+  if [ "$attempt" -eq 3 ]; then delay=30; fi
+  if [ "$attempt" -eq 4 ]; then delay=60; fi
+  if [ "$attempt" -ge 5 ]; then delay=120; fi
   echo "::warning::agents dispatch: pm-dispatch POST /v1/sessions attempt $attempt/$max_attempts failed (HTTP $http_code); retrying in ${delay}s" >&2
   sleep "$delay"
   attempt=$(( attempt + 1 ))

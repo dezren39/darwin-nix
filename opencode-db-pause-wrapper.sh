@@ -35,7 +35,7 @@ barrier_parent="$(dirname "$barrier_dir")"
 marker="$barrier_dir/PAUSED"
 
 log_skip() {
-  echo "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) opencode-db-pause-wrapper: $1; skipping $2 without opening database" >&2
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) opencode-db-pause-wrapper: $1; skipping $2 without opening database" >&2
 }
 
 if [ -L "$barrier_parent" ]; then
@@ -48,7 +48,7 @@ if [ -e "$barrier_dir" ] || [ -L "$barrier_dir" ]; then
     log_skip "barrier dir $barrier_dir is invalid (symlink, non-dir, or wrong owner); failing closed" "$1"
     exit 0
   fi
-  ls_line="$(/bin/ls -ld -- "$barrier_dir" 2>/dev/null || true)"
+  ls_line="$(ls -ld -- "$barrier_dir" 2>/dev/null || true)"
   perms="${ls_line%"${ls_line#??????????}"}"
   if [ "$perms" != "drwx------" ]; then
     log_skip "barrier dir $barrier_dir has mode '$perms' (expected drwx------); failing closed" "$1"

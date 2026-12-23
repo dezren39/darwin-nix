@@ -34,8 +34,23 @@ barrier_dir="${OPENCODE_DB_BARRIER_STATE:-$HOME/.local/state/opencode-db-guard/d
 barrier_parent="$(dirname "$barrier_dir")"
 marker="$barrier_dir/PAUSED"
 
+# The checked-in script is also run directly by developers and its fixture
+# test. In the Nix package these paths are substituted to store paths; outside
+# that build, resolve the host tools from PATH instead of invoking a literal
+# @coreutils@ token (which used to silently break the permission probe).
+coreutils_date='@coreutils@/bin/date'
+coreutils_ls='@coreutils@/bin/ls'
+if [ ! -x "$coreutils_date" ] || [ ! -x "$coreutils_ls" ]; then
+  coreutils_date="$(command -v date || true)"
+  coreutils_ls="$(command -v ls || true)"
+  if [ -z "$coreutils_date" ] || [ -z "$coreutils_ls" ]; then
+    echo "opencode-db-pause-wrapper: @coreutils@ substitution is missing and date/ls are unavailable on PATH" >&2
+    exit 1
+  fi
+fi
+
 log_skip() {
-  echo "$(@coreutils@/bin/date -u +%Y-%m-%dT%H:%M:%SZ) opencode-db-pause-wrapper: $1; skipping $2 without opening database" >&2
+  echo "$("$coreutils_date" -u +%Y-%m-%dT%H:%M:%SZ) opencode-db-pause-wrapper: $1; skipping $2 without opening database" >&2
 }
 
 if [ -L "$barrier_parent" ]; then
@@ -48,7 +63,7 @@ if [ -e "$barrier_dir" ] || [ -L "$barrier_dir" ]; then
     log_skip "barrier dir $barrier_dir is invalid (symlink, non-dir, or wrong owner); failing closed" "$1"
     exit 0
   fi
-  ls_line="$(@coreutils@/bin/ls -ld -- "$barrier_dir" 2>/dev/null || true)"
+  ls_line="$("$coreutils_ls" -ld -- "$barrier_dir" 2>/dev/null || true)"
   perms="${ls_line%"${ls_line#??????????}"}"
   if [ "$perms" != "drwx------" ]; then
     log_skip "barrier dir $barrier_dir has mode '$perms' (expected drwx------); failing closed" "$1"

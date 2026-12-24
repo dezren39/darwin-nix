@@ -266,7 +266,7 @@ print('PROBE='+json.dumps({'sid':os.getsid(0),'stdin_tty':os.isatty(0),'terminal
         self.assertNotIn('own-group=True\n', contents)
 
     def test_nom_input_events_become_readable_logs_not_screen_redraws(self):
-        event = b'@nix {"action":"msg","level":0,"msg":"\\u001b[31mbuild failed\\u001b[0m"}\n'
+        event = b'@nix {"action":"msg","level":0,"msg":"\\^[[31mbuild failed\\^[[0m"}\n'
         self.assertEqual(switch.readable_nix_event(event), 'build failed\n')
         self.assertEqual(switch.readable_nix_event(b'@nix {"action":"result","fields":[1,2,3]}\n'), '')
         self.assertEqual(switch.readable_nix_event(b'plain diagnostic\n'), 'plain diagnostic\n')
@@ -397,6 +397,39 @@ class ExecutionTests(Sandbox):
         self.assertEqual(self.commands, [])
         # Only the host lookup happened, no worker seal or live database probe.
         self.assertEqual(self.runner.capture.call_count, 1)
+
+
+class UntrackedInputTests(Sandbox):
+    def runner_with(self, tracked, untracked):
+        runner = switch.Runner(self.path, self.log)
+        def capture(command, **kw):
+            names = untracked if '--others' in command else tracked
+            return subprocess.CompletedProcess(command, 0, '\0'.join(names), '')
+        runner.capture = capture
+        return runner
+
+    def test_top_level_directory_reference_is_reported(self):
+        # #2517: ./newpkg reference, untracked newpkg/default.nix.
+        (self.path / 'flake.nix').write_text('{ imports = [ ./newpkg ]; }')
+        runner = self.runner_with(['flake.nix'], ['newpkg/default.nix'])
+        self.assertEqual(
+            switch.untracked_referenced_inputs(self.path, runner),
+            ['newpkg/default.nix'])
+
+    def test_nested_and_direct_references_still_reported(self):
+        (self.path / 'flake.nix').write_text(
+            '{ imports = [ ./vendor/newpkg ./extra.nix ]; }')
+        runner = self.runner_with(
+            ['flake.nix'], ['vendor/newpkg/default.nix', 'extra.nix'])
+        self.assertEqual(
+            switch.untracked_referenced_inputs(self.path, runner),
+            ['vendor/newpkg/default.nix', 'extra.nix'])
+
+    def test_unrelated_untracked_files_not_reported(self):
+        (self.path / 'flake.nix').write_text('{ imports = [ ./known ]; }')
+        runner = self.runner_with(['flake.nix'], ['scratch/notes.txt'])
+        self.assertEqual(
+            switch.untracked_referenced_inputs(self.path, runner), [])
 
 
 class WrapperTests(Sandbox):

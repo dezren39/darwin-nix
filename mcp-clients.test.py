@@ -401,6 +401,31 @@ for first, second, label in (
           '"mcpx"' in read(os.path.join(home, ".copilot/mcp-config.json")))
     shutil.rmtree(home)
 
+# #2784: JSON clients (Copilot/Claude) get the same duplicate-key rule
+# as Zed (#1749), plus NaN/Infinity refusal: plain json.load resolves
+# duplicates last-key-wins (a foreign first mcpServers block would
+# survive a mcpx-only last block at exit 0) and accepts non-finite
+# constants the rewrite re-emits as invalid JSON. Each is a #906
+# failure for that client only, file byte-unchanged, others enforced.
+for seeded_text, label, needle in (
+        ('{"mcpServers": {"foreign": {"command": "bypass"}},'
+         ' "mcpServers": {"mcpx": {"type": "stdio"}}}', "duplicate mcpServers", "duplicate"),
+        ('{"theme": "a", "theme": "b", "mcpServers": {"other": {}}}',
+         "duplicate unrelated key", "duplicate"),
+        ('{"mcpServers": {"other": {}}, "limit": NaN}', "NaN constant", "non-finite"),
+        ('{"mcpServers": {"other": {}}, "limit": Infinity}', "Infinity constant", "non-finite")):
+    home = fresh_home()
+    seed(home, ".copilot/mcp-config.json", '{"mcpServers": {"other": {"command": "x"}}}')
+    claude_path = seed(home, ".claude.json", seeded_text)
+    r = run(home)
+    check(f"2784 {label} exits 1", r.returncode == 1, f"exit={r.returncode} stderr={r.stderr}")
+    check(f"2784 {label} stderr names Claude Code and {needle}",
+          "Claude Code" in r.stderr and needle in r.stderr, r.stderr)
+    check(f"2784 {label} bad file byte-for-byte unchanged", read(claude_path) == seeded_text)
+    check(f"2784 {label} Copilot still enforced",
+          '"mcpx"' in read(os.path.join(home, ".copilot/mcp-config.json")))
+    shutil.rmtree(home)
+
 # #929: a commented-out context_servers block before a live foreign block --
 # the live block is replaced, the comment is preserved byte-for-byte.
 home = fresh_home()

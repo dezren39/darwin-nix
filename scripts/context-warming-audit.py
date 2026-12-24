@@ -53,7 +53,7 @@ for session,rs in by_session.items():
         if ix>=0 and r['time_started']-ts[ix] <= 300000 and (r['tokens_cache_read'] or 0)>0:
             followups.append(r)
             # Candidate only, assuming five minutes: other sessions or a longer TTL can explain the hit.
-            if previous is not None and r['time_started']-previous['time_ended']>300000: beyond_natural.append(r)
+            if previous is not None and previous['time_ended'] is not None and r['time_started']-previous['time_ended']>300000: beyond_natural.append(r)
         previous=r
 nullable=[r for r in rows if r['assistant_message_id'] is None]
 usage_rows=c.execute("SELECT count(*) FROM event WHERE type LIKE 'session.usage.recorded%' AND created>=? AND created<?",(start,end)).fetchone()[0]

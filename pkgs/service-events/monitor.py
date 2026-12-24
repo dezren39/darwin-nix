@@ -70,7 +70,7 @@ ROTATE_BYTES = 20 * 1024 * 1024
 ROTATE_KEEP = 3
 
 
-def run(argv):
+def run(argv, clean_no_match=False):
     """Stdout of argv, or None if the sampler failed.
 
     #1380: a sampler that fails to run (missing binary), times out, or
@@ -79,12 +79,22 @@ def run(argv):
     failed launchctl/ps/lsof sample read as "everything is gone" and
     tick() fabricated service.exit/process.exit/conn.drop/conn.close
     events for still-running services.
+
+    #2537: with clean_no_match, exactly one nonzero shape is instead a
+    successful empty sample: exit 1 with empty stdout AND empty stderr.
+    That is lsof's documented no-match result (an empty search exits
+    nonzero; see the -Q description in lsof(8)) when the watched
+    processes simply have no TCP sockets. Any diagnostic output, any
+    other exit code, and every other sampler keep the #1380 failure
+    behaviour — the flag is only passed for the lsof call.
     """
     try:
         out = subprocess.run(argv, capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
+        if clean_no_match and out.returncode == 1 and not out.stdout and not out.stderr:
+            return out.stdout
         return None
     return out.stdout
 
@@ -170,7 +180,10 @@ def sockets(pids):
     result = {pid: (set(), set()) for pid in pids}
     if not pids:
         return result
-    out = run(["lsof", "-nP", "-a", "-p", ",".join(map(str, pids)), "-iTCP", "-F", "pnT"])
+    out = run(
+        ["lsof", "-nP", "-a", "-p", ",".join(map(str, pids)), "-iTCP", "-F", "pnT"],
+        clean_no_match=True,
+    )
     if out is None:
         return None
     pid = None

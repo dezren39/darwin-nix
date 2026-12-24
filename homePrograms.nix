@@ -7,6 +7,16 @@
 let
   homeDir = "/Users/drewry.pope";
 
+  # Keep the existing Darwin PTY-test override shared by the package and init.
+  # Drop it once cache.nixos.org has a usable Darwin build (see atuin below).
+  atuinPackage = pkgs.atuin.overrideAttrs { doCheck = false; };
+  atuinFlags = [ "--disable-up-arrow" ];
+  atuinZshInit = import ./atuin-zsh-init.nix {
+    inherit (pkgs) lib;
+    package = atuinPackage;
+    flags = atuinFlags;
+  };
+
   # opencode's shell completion scripts, generated once at build time from the
   # same opencode package, so no shell starts the 190 MB binary at start-up or
   # on Tab. v2's flag is `--completions <shell>`. It has no `completion`
@@ -193,6 +203,8 @@ in
       initContent = ''
         ${sharedShellInit}
 
+        ${atuinZshInit}
+
         # opencode: shell completions, generated at build time (opencodeCompletions).
         source ${opencodeCompletions "zsh"}
       '';
@@ -229,13 +241,12 @@ in
       # output", with a different subset failing each run -- and neither
       # nixpkgs-unstable nor nixos-unstable has a cached darwin build, so the
       # local build fails. Drop this override once cache.nixos.org has one.
-      package = pkgs.atuin.overrideAttrs { doCheck = false; };
-      enableZshIntegration = true;
+      package = atuinPackage;
+      # Use the guarded fragment above: HM's generated script calls bare atuin.
+      enableZshIntegration = false;
       enableBashIntegration = true;
       enableFishIntegration = true;
-      flags = [
-        "--disable-up-arrow" # up arrow = normal previous command, Ctrl+R = atuin search
-      ];
+      flags = atuinFlags; # up arrow = normal previous command, Ctrl+R = atuin search
       settings = {
         auto_sync = false;
         update_check = false;

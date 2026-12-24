@@ -592,9 +592,12 @@ if [ -n "$discover_out" ]; then
   # Read into the array with a Bash 3.2-compatible loop. `mapfile` was
   # added in Bash 4, while macOS's system `/usr/bin/env bash` is 3.2
   # (#1834; the search.sh fix for #1825 is the precedent).
-  while IFS= read -r _discovered_repo; do
-    repos+=("$_discovered_repo")
-  done < <(printf '%s\n' "$discover_out" | cut -f2)
+  # Strip only the kind field (#2490): the path is the remainder of
+  # the record, so a path containing a tab survives byte-for-byte
+  # (cut -f2 truncated it at the embedded tab, #1921's guarantee).
+  while IFS= read -r _record; do
+    repos+=("${_record#*$'\t'}")
+  done < <(printf '%s\n' "$discover_out")
 fi
 
 echo "git-maintain-repos: $ROOT — ${#repos[@]} repos, scope=$SCOPE, depth=$DEPTH, jobs=$JOBS, reflog=$REFLOG_EXPIRE"

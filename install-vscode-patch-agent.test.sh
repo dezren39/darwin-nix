@@ -263,6 +263,39 @@ grep -q "Installed and loaded" "$work/out9"; [ $? -ne 0 ]; check "2151 failed sw
 cmp -s "$home9/$PLIST_REL" "$work/old9.plist"; check "2151 failed swap leaves the previous plist in place" $?
 grep -q "^load " "$work/calls9"; check "2151 failed swap reloads the old agent" $?
 
+# --- #2522: XML metacharacters in paths are escaped -------------------
+# A fixture HOME containing & and < used to produce a malformed plist
+# that the staged checks (non-empty + label) passed and, without
+# plutil, the installer reported as success. Oracle: the install
+# succeeds, the written plist parses as XML/plist, the parsed values
+# equal the raw paths, and no raw "&" from the path survives.
+home11="$work/ho&me<11>"
+make_home "$home11"
+rc=$(run_installer "$home11" "$stub" 0 "$work/out11")
+[ "$rc" -eq 0 ]; check "2522 metachar HOME exits 0" $?
+[ -f "$home11/$PLIST_REL" ]; check "2522 metachar HOME plist written" $?
+grep -q "Installed and loaded" "$work/out11"; check "2522 metachar HOME banner printed" $?
+grep -qF "ho&amp;me&lt;11&gt;" "$home11/$PLIST_REL" 2>/dev/null
+check "2522 plist carries the escaped path" $?
+if command -v python3 >/dev/null 2>&1; then
+  HOME11="$home11" python3 - <<'PYEOF'
+import os, plistlib, sys
+home = os.environ["HOME11"]
+with open(os.path.join(
+        home, "Library/LaunchAgents",
+        "com.drewry.patch-vscode-insiders.plist"), "rb") as fh:
+    plist = plistlib.load(fh)
+assert plist["ProgramArguments"][1] == \
+    os.path.join(home, "nix", "patch-vscode-insiders.sh"), plist
+log = os.path.join(home, "Library", "Logs", "patch-vscode-insiders.log")
+assert plist["StandardOutPath"] == log, plist
+assert plist["StandardErrorPath"] == log, plist
+PYEOF
+  check "2522 generated plist parses and round-trips the raw paths" $?
+else
+  echo "SKIP: 2522 parse check needs python3"
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "FAILURES: $failures"
   exit 1

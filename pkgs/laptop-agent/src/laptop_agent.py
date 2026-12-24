@@ -24,12 +24,14 @@ after 24h, spool directory included.
 """
 import base64
 import binascii
+import codecs
 import hashlib
 import hmac
 import json
 import math
 import os
 import secrets
+import stat as statmod
 import shutil
 import signal
 import subprocess
@@ -100,6 +102,9 @@ MAX_EXEC_COMMANDS = 100
 JOB_TTL_S = 24 * 3600
 REAP_INTERVAL_S = 3600       # background reaper cadence (#1504)
 KILL_GRACE_S = 5
+# After an /exec leader exits, its process group gets this long to drain
+# on its own before the survivors are terminated (#2525).
+GROUP_DRAIN_GRACE_S = 1
 # Slot semantics (#1545): LAPTOP_AGENT_SLOTS is ONE shared pool for all
 # work the daemon runs, not a per-route cap. POST /exec acquires a slot
 # for the duration of the call; POST /jobs acquires a slot before
@@ -325,6 +330,7 @@ def run_one(spec, timeout_s):
                         "duration_ms": int((time.time() - t0) * 1000),
                         "truncated": False}
             timed_out = False
+            descendants_terminated = False
             try:
                 p.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -334,15 +340,34 @@ def run_one(spec, timeout_s):
                     p.wait(timeout=KILL_GRACE_S)
                 except subprocess.TimeoutExpired:
                     pass
+            if not timed_out and _group_alive(p.pid):
+                # Issue #2525: the leader exited but background
+                # descendants still hold the process group. Completion
+                # is a whole-group property: give the group a brief
+                # drain grace, then terminate whatever survives and
+                # report the cleanup instead of an ordinary success, so
+                # no descendant outlives a completed /exec. (Long-running
+                # work belongs on /jobs; there is no detached opt-in.)
+                drain_deadline = time.time() + GROUP_DRAIN_GRACE_S
+                while time.time() < drain_deadline and _group_alive(p.pid):
+                    time.sleep(0.05)
+                if _group_alive(p.pid):
+                    descendants_terminated = True
+                    terminate_group(p.pid)
         out, out_tr = tail_file(out_path)
         err, err_tr = tail_file(err_path)
-        result = {"exit": None if timed_out else p.returncode,
+        result = {"exit": None if (timed_out or descendants_terminated)
+                  else p.returncode,
                   "stdout": out.decode("utf-8", "replace"),
                   "stderr": err.decode("utf-8", "replace"),
                   "duration_ms": int((time.time() - t0) * 1000),
                   "truncated": out_tr or err_tr}
         if timed_out:
             result["timeout"] = True
+        if descendants_terminated:
+            result["descendants_terminated"] = True
+            result["error"] = ("process group still running after leader "
+                               "exit; descendants terminated")
         return result
     except OSError as e:  # spool-file setup failed after mkdtemp (#1923)
         return {"exit": None, "error": f"{type(e).__name__}: {e}",
@@ -689,6 +714,26 @@ def job_state(job):
     return job["state"]
 
 
+def decode_output_page(data, final):
+    """Decode one job-output page without splitting a UTF-8 code point.
+
+    Returns (text, consumed): consumed counts only the bytes fully
+    decoded into text. A trailing incomplete sequence is withheld
+    (consumed < len(data)) unless final, so the caller's byte cursor
+    re-reads those bytes once their continuation lands in the spool;
+    decoding each page independently with errors="replace" instead
+    destroyed any character straddling a page boundary (#2542). When
+    final (the job is done and the spool is at EOF) the remainder is
+    flushed, so a truncated trailing sequence still decodes — with
+    replacement characters — and the cursor reaches EOF.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text = decoder.decode(data, final)
+    if final:
+        return text, len(data)
+    return text, len(data) - len(decoder.buffer)
+
+
 def job_public(job, out_off=0, err_off=0):
     state = job_state(job)
     try:
@@ -702,19 +747,31 @@ def job_public(job, out_off=0, err_off=0):
         d = None
     out = b""
     err = b""
+    out_eof = err_eof = False
     if d is not None:
         try:
             with open(d / "stdout", "rb") as f:
+                size = os.fstat(f.fileno()).st_size
                 f.seek(out_off)
                 out = f.read(MAX_OUT)
+                out_eof = out_off + len(out) >= size
         except OSError:
             pass
         try:
             with open(d / "stderr", "rb") as f:
+                size = os.fstat(f.fileno()).st_size
                 f.seek(err_off)
                 err = f.read(MAX_OUT)
+                err_eof = err_off + len(err) >= size
         except OSError:
             pass
+    # A page is final only when the job is done and the read reached
+    # the end of the spool: no continuation bytes can ever arrive, so
+    # decode_output_page flushes instead of withholding (#2542).
+    out_text, out_consumed = decode_output_page(
+        out, state == "done" and out_eof)
+    err_text, err_consumed = decode_output_page(
+        err, state == "done" and err_eof)
     return {"job_id": job["id"], "state": state,
             "exit": job["exit"] if state == "done" else None,
             "cwd": job["cwd"], "cmd": job["cmd_repr"],
@@ -722,9 +779,10 @@ def job_public(job, out_off=0, err_off=0):
             "interrupted": job.get("interrupted", False),
             "duration_ms": int(((job["ended_at"] or time.time())
                                 - job["started_at"]) * 1000),
-            "stdout": out.decode("utf-8", "replace"),
-            "stderr": err.decode("utf-8", "replace"),
-            "out_next": out_off + len(out), "err_next": err_off + len(err)}
+            "stdout": out_text,
+            "stderr": err_text,
+            "out_next": out_off + out_consumed,
+            "err_next": err_off + err_consumed}
 
 
 def job_summary(job):
@@ -1232,20 +1290,48 @@ class Handler(BaseHTTPRequestHandler):
             want_sha = body.get("sha256", False)
             if not isinstance(want_sha, bool):
                 raise ValueError("sha256 must be a boolean")
+            # Same path policy as /files/read (#2526): a symlink is
+            # reported as missing, never followed -- otherwise stat/hash
+            # would bless metadata and a digest for a path the read
+            # route refuses to serve.
+            if target.is_symlink():
+                return self._send(200, {"exists": False, "type": "missing",
+                                        "size": 0})
             try:
                 info = target.stat()
             except FileNotFoundError:
                 return self._send(200, {"exists": False, "type": "missing",
                                         "size": 0})
-            kind = "dir" if target.is_dir() else "file"
+            # Response contract (#2534): type is "dir", "file", or
+            # "special". A special file (FIFO, socket, device) is
+            # reported from its stat metadata only and is NEVER opened:
+            # opening a FIFO for reading blocks until a writer connects,
+            # which would pin this handler indefinitely. Only regular
+            # files are hashed, mirroring /files/read's is_file() gate.
+            if statmod.S_ISDIR(info.st_mode):
+                kind = "dir"
+            elif statmod.S_ISREG(info.st_mode):
+                kind = "file"
+            else:
+                kind = "special"
             result = {"exists": True, "type": kind,
                       "size": info.st_size, "mtime": int(info.st_mtime)}
             if want_sha and kind == "file":
                 # Metadata and hash must describe the same file: read
                 # both from the opened descriptor, not stat-then-open.
+                # O_NONBLOCK plus the fstat re-check close the swap
+                # race: if the path was replaced by a special file
+                # after the stat above, the open cannot block and the
+                # descriptor's mode is reported instead of hashed.
                 digest = hashlib.sha256()
-                with target.open("rb") as f:
+                with os.fdopen(os.open(target, os.O_RDONLY | os.O_NONBLOCK),
+                               "rb") as f:
                     info = os.fstat(f.fileno())
+                    if not statmod.S_ISREG(info.st_mode):
+                        return self._send(200, {
+                            "exists": True, "type": "special",
+                            "size": info.st_size,
+                            "mtime": int(info.st_mtime)})
                     result["size"] = info.st_size
                     result["mtime"] = int(info.st_mtime)
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):

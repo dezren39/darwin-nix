@@ -14,6 +14,8 @@ import re
 import sqlite3
 import subprocess
 import time
+from bisect import bisect_left
+from collections import defaultdict
 
 
 def load_policy(paths):
@@ -53,18 +55,26 @@ def warming_allowed(policy, provider, model):
 
 
 def evaluate_warming(markers, generations, first_completed, policy):
+    # Index once instead of scanning every generation for each warm marker.
+    # Stable sorting preserves the original first-event tie break at equal times.
+    by_run = defaultdict(list)
+    for event in generations:
+        by_run[event['session'], event['run']].append(event)
+    for key, events in by_run.items():
+        events.sort(key=lambda event: event['at'])
+        by_run[key] = ([event['at'] for event in events], events)
     checked = []
     unmatched = 0
     for marker in markers:
         session, at, run = marker
         if session not in first_completed or at < first_completed[session]:
             continue
-        matches = [event for event in generations if event['session'] == session
-                   and event['run'] == run and 0 <= event['at'] - at <= 3000]
-        if not matches:
+        times, events = by_run.get((session, run), ((), ()))
+        index = bisect_left(times, at)
+        if index == len(events) or times[index] > at + 3000:
             unmatched += 1
             continue
-        event = min(matches, key=lambda event: event['at'])
+        event = events[index]
         allowed = warming_allowed(policy, event['provider'], event['model'])
         checked.append({'sessionID': session, 'at': at, 'provider': event['provider'],
                         'model': event['model'], 'allowed': allowed})

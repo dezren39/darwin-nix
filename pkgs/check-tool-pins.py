@@ -24,6 +24,12 @@ from pathlib import Path
 INSTALLER_URL = "https://teamwork-graph.atlassian.com/cli/install"
 CODEDB_REPO = "justrach/codedb"
 GH_TIMEOUT_S = 30
+# Only the DEFAULT_VERSION line of the twg installer is needed, so the
+# response is read with an explicit bound (#2543): the urlopen timeout
+# limits a single blocking read, not the total bytes accepted. One extra
+# byte is read so an oversized body is detected and rejected instead of
+# being silently truncated and parsed.
+INSTALLER_MAX_BYTES = 1024 * 1024
 PINS = {
     "twg-cli": Path("pkgs/twg-cli/hashes.json"),
     "codedb": Path("pkgs/codedb/hashes.json"),
@@ -55,9 +61,15 @@ def pinned_version(root: Path, rel: Path) -> str:
 def twg_upstream() -> str:
     try:
         with urllib.request.urlopen(INSTALLER_URL, timeout=30) as resp:
-            text = resp.read().decode("utf-8", "replace")
+            body = resp.read(INSTALLER_MAX_BYTES + 1)
     except OSError as exc:
         raise InvocationError(f"cannot read twg installer: {exc}")
+    if len(body) > INSTALLER_MAX_BYTES:
+        raise InvocationError(
+            f"twg installer response exceeds {INSTALLER_MAX_BYTES} bytes; "
+            "refusing to parse an oversized response"
+        )
+    text = body.decode("utf-8", "replace")
     match = re.search(r'^DEFAULT_VERSION="([^"]+)"', text, re.MULTILINE)
     if match is None:
         raise InvocationError("twg installer has no DEFAULT_VERSION")

@@ -56,16 +56,6 @@ if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUES
 fi
 task_capitalized="${INPUT_TASK^}"
 title="Scheduled ${task_capitalized} — ${INPUT_REPO}"
-if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-  "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch")"; then
-  echo "::error::agents dispatch: OIDC token request failed or timed out (audience pm-dispatch)." >&2
-  exit 1
-fi
-oidc_token="$(printf '%s' "$oidc_response" | jq -r '.value // empty')"
-if [ -z "$oidc_token" ]; then
-  echo "::error::agents dispatch: failed to mint a GitHub Actions OIDC token (audience pm-dispatch)." >&2
-  exit 1
-fi
 payload="$(jq -n \
   --arg repo "$INPUT_REPO" \
   --arg title "$title" \
@@ -83,12 +73,29 @@ http_code=""
 body=""
 # The dispatch gateway intermittently returns 502/503/504 for a healthy
 # service (#6992; this workflow also failed on three consecutive daily runs
-# with 502). Retry only transient responses/transport failures, matching
-# pm-dispatch-start's bounded policy. A 60-second per-attempt cap plus the
-# backoff stays below this workflow's 10-minute job timeout.
+# with 502). HTTP 530 is the same class through Cloudflare: run
+# 49540089596 failed on `530` with body `error code: 1033` (Cloudflare
+# Tunnel error — the origin tunnel was momentarily unreachable), which
+# the 502-family retry set did not cover, so the run failed on the
+# first attempt (#2580). Retry only transient responses/transport
+# failures, matching pm-dispatch-start's bounded policy. A 60-second
+# per-attempt cap plus the backoff stays below this workflow's
+# 10-minute job timeout.
 attempt=1
-max_attempts=4
+max_attempts=6
 while :; do
+  # GitHub Actions OIDC tokens are short-lived. The bounded retry backoff
+  # can outlast one token, so mint a fresh token for every POST attempt.
+  if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+    "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch")"; then
+    echo "::error::agents dispatch: OIDC token request failed or timed out (audience pm-dispatch)." >&2
+    exit 1
+  fi
+  oidc_token="$(printf '%s' "$oidc_response" | jq -r '.value // empty')"
+  if [ -z "$oidc_token" ]; then
+    echo "::error::agents dispatch: failed to mint a GitHub Actions OIDC token (audience pm-dispatch)." >&2
+    exit 1
+  fi
   curl_rc=0
   response="$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
     -H "Authorization: Bearer $oidc_token" \
@@ -106,7 +113,7 @@ while :; do
     break
   fi
   case "$http_code" in
-    000|429|502|503|504) ;;
+    000|429|502|503|504|530) ;;
     *) break ;;
   esac
   if [ "$attempt" -ge "$max_attempts" ]; then
@@ -114,7 +121,9 @@ while :; do
   fi
   delay=5
   if [ "$attempt" -eq 2 ]; then delay=15; fi
-  if [ "$attempt" -ge 3 ]; then delay=30; fi
+  if [ "$attempt" -eq 3 ]; then delay=30; fi
+  if [ "$attempt" -eq 4 ]; then delay=60; fi
+  if [ "$attempt" -ge 5 ]; then delay=120; fi
   echo "::warning::agents dispatch: pm-dispatch POST /v1/sessions attempt $attempt/$max_attempts failed (HTTP $http_code); retrying in ${delay}s" >&2
   sleep "$delay"
   attempt=$(( attempt + 1 ))

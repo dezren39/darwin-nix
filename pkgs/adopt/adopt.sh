@@ -179,6 +179,35 @@ list_hosts() {
   ' "$flake"
 }
 
+# Serialize the check/read/insert/replace transaction (#2535): the
+# rename below is atomic, but without a lock two concurrent invocations
+# for different hosts both snapshot the same original flake and the
+# later rename silently drops the other host while both report success.
+# mkdir is the portable lock primitive (no flock on macOS); the lock
+# lives beside the write target so symlinked --flake invocations
+# contend on the same lock. Dry-run never writes, so it never locks.
+lockdir=""
+release_lock() {
+  if [[ -n "$lockdir" ]]; then
+    rm -rf "$lockdir"
+    lockdir=""
+  fi
+}
+if (( ! dry_run )); then
+  lockdir="${write_flake}.adopt.lock"
+  lock_tries=0
+  until mkdir "$lockdir" 2>/dev/null; do
+    lock_tries=$((lock_tries + 1))
+    if (( lock_tries > 300 )); then
+      echo "adopt: timed out waiting for the adopt lock at $lockdir (another adopt still running? remove the directory if it is stale)" >&2
+      lockdir=""
+      exit 1
+    fi
+    sleep 0.1
+  done
+  trap release_lock EXIT
+fi
+
 for existing in $(list_hosts); do
   if [[ "$existing" == "$host" ]]; then
     echo "adopt: $host is already a host in $flake; nothing to do"
@@ -196,7 +225,7 @@ fi
 
 tmp="$(mktemp "${write_flake}.adopt.XXXXXX")"
 blockfile="$(mktemp "${write_flake}.adopt-block.XXXXXX")"
-trap 'rm -f "$tmp" "$blockfile"' EXIT
+trap 'rm -f "$tmp" "$blockfile"; release_lock' EXIT
 printf '%s\n' "$block" >"$blockfile"
 # The block reaches awk through a file, never a -v assignment: macOS awk
 # (BWK) rejects a literal newline in a -v value ("newline in string"), so
@@ -217,6 +246,7 @@ awk -v blockfile="$blockfile" '
 chmod "$orig_mode" "$tmp"
 mv "$tmp" "$write_flake"
 trap - EXIT
+release_lock
 rm -f "$blockfile"
 
 # No nixfmt pass: the inserted block is written in nixfmt style already, and

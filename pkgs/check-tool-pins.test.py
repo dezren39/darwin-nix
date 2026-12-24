@@ -141,10 +141,67 @@ def timeout_probes():
         mod.codedb_upstream = REAL_CODEDB_UPSTREAM
 
 
+class StubResponse:
+    """Minimal urlopen response recording how it was read (#2543)."""
+
+    def __init__(self, body):
+        self.body = body
+        self.read_args = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, size=-1):
+        self.read_args.append(size)
+        if size is None or size < 0:
+            return self.body
+        return self.body[:size]
+
+
+def installer_probes():
+    real_urlopen = mod.urllib.request.urlopen
+    try:
+        # A small valid installer body parses, and the read is bounded.
+        small = StubResponse(b'#!/bin/sh\nDEFAULT_VERSION="9.9.9"\n')
+        mod.urllib.request.urlopen = lambda url, timeout=None: small
+        version = REAL_TWG_UPSTREAM()
+        check("small installer body returns its version", version == "9.9.9", version)
+        check(
+            "installer read passes an explicit bound",
+            small.read_args == [mod.INSTALLER_MAX_BYTES + 1],
+            str(small.read_args),
+        )
+
+        # An oversized body is an InvocationError, not a parsed prefix:
+        # the valid version line sits at the front, so a truncated read
+        # would wrongly succeed without the size check.
+        oversized = StubResponse(
+            b'DEFAULT_VERSION="9.9.9"\n' + b"x" * (mod.INSTALLER_MAX_BYTES + 1)
+        )
+        mod.urllib.request.urlopen = lambda url, timeout=None: oversized
+        try:
+            REAL_TWG_UPSTREAM()
+            raised = None
+        except mod.InvocationError as exc:
+            raised = exc
+        check("oversized installer body raises InvocationError", raised is not None)
+        check(
+            "oversized error names the installer limit",
+            raised is not None and "exceeds" in str(raised),
+            str(raised),
+        )
+    finally:
+        mod.urllib.request.urlopen = real_urlopen
+
+
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     main_probes()
     timeout_probes()
+    installer_probes()
     if FAILURES:
         print(f"{len(FAILURES)} probe(s) failed")
         sys.exit(1)

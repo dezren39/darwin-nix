@@ -270,6 +270,13 @@ print('PROBE='+json.dumps({'sid':os.getsid(0),'stdin_tty':os.isatty(0),'terminal
         self.assertEqual(switch.readable_nix_event(event), 'build failed\n')
         self.assertEqual(switch.readable_nix_event(b'@nix {"action":"result","fields":[1,2,3]}\n'), '')
         self.assertEqual(switch.readable_nix_event(b'plain diagnostic\n'), 'plain diagnostic\n')
+        # Malformed fields fabricates nothing: a string is not one log
+        # line per character, a dict is not its keys (#2805).
+        self.assertEqual(switch.readable_nix_event(b'@nix {"action":"result","fields":"abc"}\n'), '')
+        self.assertEqual(switch.readable_nix_event(b'@nix {"action":"result","fields":{"a":1}}\n'), '')
+        # OSC hyperlinks and CR spoofing do not reach the durable log.
+        osc = b'@nix {"action":"msg","msg":"\\u001b]8;;https://example.invalid\\u0007click\\u001b]8;;\\u0007\\rforged"}\n'
+        self.assertEqual(switch.readable_nix_event(osc), 'clickforged\n')
 
     def test_monitor_pipeline_logs_input_diagnostics_not_formatter_frames(self):
         runner = switch.Runner(self.path, self.log)
@@ -283,6 +290,22 @@ print('PROBE='+json.dumps({'sid':os.getsid(0),'stdin_tty':os.isatty(0),'terminal
         self.assertIn('useful build diagnostic\n', contents)
         self.assertNotIn('\x1b', contents)
         self.assertNotIn('formatter-screen-frame', contents)
+
+    def test_multiple_distinct_brewfiles_refuse_instead_of_first_match(self):
+        target = self.path / 'target'
+        target.mkdir()
+        one = '/nix/store/' + 'a' * 32 + '-Brewfile'
+        two = '/nix/store/' + 'b' * 32 + '-Brewfile'
+        (target / 'activate').write_text(f'brew bundle --file={one}\nbrew bundle --file={two}\n')
+        with self.assertRaisesRegex(switch.Refused, 'multiple distinct Brewfiles'):
+            switch.brewfile_path(target)
+        with self.assertRaisesRegex(switch.Refused, 'multiple distinct Brewfiles'):
+            switch.macfuse_needed(target)
+        # The same Brewfile named twice is one Brewfile, not ambiguity.
+        (target / 'activate').write_text(f'{one}\n{one}\n')
+        self.assertEqual(switch.brewfile_path(target), one)
+        (target / 'activate').write_text('no bundle here\n')
+        self.assertIsNone(switch.brewfile_path(target))
 
     def test_native_brew_prefix_on_both_mac_architectures(self):
         with patch.object(switch.os, 'access', return_value=True), patch.object(Path, 'is_file', return_value=True):

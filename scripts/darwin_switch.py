@@ -299,13 +299,22 @@ def readable_nix_event(data):
             # Progress counters are numeric; textual messages/build log fields
             # are useful durable evidence, unlike nom's repeatedly drawn frame.
             values = [event.get('msg'), event.get('text')]
-            values += [value for value in event.get('fields', []) if isinstance(value, str)]
+            # fields is a list or it is malformed: iterating a string
+            # would fabricate one log line per character, a dict its keys.
+            fields = event.get('fields', [])
+            if isinstance(fields, list):
+                values += [value for value in fields if isinstance(value, str)]
             text = '\n'.join(value for value in values if isinstance(value, str) and value)
             if text:
                 text += '\n'
         except (ValueError, TypeError, AttributeError):
             pass  # Preserve an unrecognized line rather than silently lose it.
-    return re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    # Strip CSI and OSC (hyperlinks, title sets) sequences plus any
+    # remaining control characters except newline/tab, so build output
+    # cannot spoof or overwrite lines in the durable log.
+    text = re.sub(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)', '', text)
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    return re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', text)
 
 
 def refresh_token(runner, home):
@@ -379,15 +388,25 @@ def brew_binary():
     return None
 
 
+def brewfile_path(target):
+    # One distinct Brewfile or none: activate naming two different
+    # Brewfiles is ambiguous, and silently using the first would install
+    # from (and read the macFUSE requirement from) an arbitrary file.
+    matches = set(re.findall(r'/nix/store/[a-z0-9]{32}-Brewfile', (target / 'activate').read_text()))
+    if len(matches) > 1:
+        raise Refused('target activate names multiple distinct Brewfiles; refusing to guess which one governs')
+    return matches.pop() if matches else None
+
+
 def brew_upgrade(runner, target):
     brew = brew_binary()
-    matches = re.findall(r'/nix/store/[a-z0-9]+-Brewfile', (target / 'activate').read_text())
-    if not matches or brew is None:
+    brewfile = brewfile_path(target)
+    if brewfile is None or brew is None:
         runner.log.emit('no Brewfile or Homebrew; skipping upgrade')
         return
     runner.run(['/usr/bin/sudo', '-v'])
     env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE='1')
-    command = [brew, 'bundle', 'install', '--file=' + matches[0], '--upgrade', '--verbose']
+    command = [brew, 'bundle', 'install', '--file=' + brewfile, '--upgrade', '--verbose']
     try:
         runner.run(command, env=env)
     except Refused:
@@ -396,8 +415,8 @@ def brew_upgrade(runner, target):
 
 
 def macfuse_needed(target):
-    matches = re.findall(r'/nix/store/[a-z0-9]+-Brewfile', (target / 'activate').read_text())
-    return bool(matches and 'bindfs-mac' in Path(matches[0]).read_text())
+    brewfile = brewfile_path(target)
+    return bool(brewfile and 'bindfs-mac' in Path(brewfile).read_text())
 
 
 def ensure_macfuse(runner, target):

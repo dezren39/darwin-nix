@@ -209,9 +209,22 @@ def is_valid_proven_backup_dir(entry: Path) -> bool:
         return False
     if db_size <= 0:
         return False
+    def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        # Duplicate keys are ambiguous proof, not last-value-wins: a
+        # proof carrying "quick_check":"corrupt" before "quick_check":"ok"
+        # must not validate on position (#2803).
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate proof key: {key}")
+            obj[key] = value
+        return obj
+
     try:
-        data = json.loads(proof_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        data = json.loads(
+            proof_file.read_text(encoding="utf-8"), object_pairs_hook=_unique_object
+        )
+    except (OSError, ValueError, UnicodeDecodeError):
         return False
     if not isinstance(data, dict):
         return False

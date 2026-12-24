@@ -350,15 +350,23 @@ make_proven "20261215T052000Z"; mutate_proof 20261215T052000Z 'p["schema_version
 make_proven "20261215T053000Z"; mutate_proof 20261215T053000Z 'p["output_counts"]["session_v2"] = 2'     # mismatched counts
 make_proven "20261215T054000Z"; mutate_proof 20261215T054000Z 'p["source_counts"]["session_v2"] = 0; p["output_counts"]["session_v2"] = 0'  # 0 sessions
 make_proven "20261215T055000Z"; mutate_proof 20261215T055000Z 'p["quick_check"] = "corrupt"'
+make_proven "20261215T056000Z"
+"$PYTHON3" -I - "$D/backup/20261215T056000Z/proof.json" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+# Duplicate key: corrupt first, ok last — last-value-wins must not validate.
+open(path, "w", encoding="utf-8").write('{"quick_check": "corrupt", ' + text.lstrip("{ \n"))
+PY
 mkdir -p "$D/backup/20261215T060000"; cp "$pub/opencode.db" "$D/backup/20261215T060000/opencode.db"     # legacy local
 ln -s "$D/backup/20261215T030000Z" "$D/backup/20261215T070000Z"                                         # symlink
 
 invalid_ok=1
-for bad in 20261215T040000Z 20261215T050000Z 20261215T051000Z 20261215T052000Z 20261215T053000Z 20261215T054000Z 20261215T055000Z 20261215T060000 20261215T070000Z; do
+for bad in 20261215T040000Z 20261215T050000Z 20261215T051000Z 20261215T052000Z 20261215T053000Z 20261215T054000Z 20261215T055000Z 20261215T056000Z 20261215T060000 20261215T070000Z; do
   run_snap validate-proof "$D/backup/$bad"
   if [ "$rc" -eq 0 ]; then invalid_ok=0; echo "validator wrongly accepted $bad" >&2; fi
 done
-[ "$invalid_ok" -eq 1 ] && ok "shared validator rejects no-proof, 0-byte, size-mismatch, schema 12, count-mismatch, 0-session, bad quick_check, legacy, symlink" || fail "validator accepted an invalid backup"
+[ "$invalid_ok" -eq 1 ] && ok "shared validator rejects no-proof, 0-byte, size-mismatch, schema 12, count-mismatch, 0-session, bad quick_check, duplicate proof key, legacy, symlink" || fail "validator accepted an invalid backup"
 
 run_snap prune --dir "$D/backup" --keep 2 --apply
 [ "$rc" -eq 0 ] \

@@ -157,6 +157,55 @@ check("1613 dash pid stays None for prefix label",
 check("1613 unwatched label still skipped",
       jobs is not None and "com.example.unwatched" not in jobs, repr(jobs))
 
+# #2777: oversized pid fields (past the int digit cap, >2^31-1, or 0)
+# read as no pid / are skipped in all three samplers, never a ValueError
+# tick abort; ordinary and leading-zero pids still convert, ppid 0 stays.
+_huge = "9" * 5000
+monitor.run = lambda argv, **_kw: (
+    HEADER
+    + _huge + "\t0\torg.nixos.openchamber\n"
+    + "2147483648\t0\torg.nixos.mcpx\n"
+    + "000123\t0\tapplication.dev.openchamber.desktop.42\n"
+)
+try:
+    jobs = monitor.launchd_jobs()
+    raised = ""
+except ValueError as exc:
+    jobs, raised = None, str(exc)
+check("2777 oversized launchd pid does not raise", jobs is not None, raised)
+check("2777 oversized launchd pid reads as no pid",
+      jobs is not None and jobs.get("org.nixos.openchamber") == (None, "0")
+      and jobs.get("org.nixos.mcpx") == (None, "0"), repr(jobs))
+check("2777 leading-zero launchd pid still converts",
+      jobs is not None and jobs.get("application.dev.openchamber.desktop.42") == (123, "0"),
+      repr(jobs))
+monitor.run = lambda argv, **_kw: (
+    _huge + " 1 /bin/opencode serve\n"
+    "0 1 /bin/opencode serve\n"
+    "321 0 /bin/opencode serve\n"
+    "654 " + _huge + " /bin/opencode serve\n"
+)
+try:
+    procs = monitor.processes()
+    raised = ""
+except ValueError as exc:
+    procs, raised = None, str(exc)
+check("2777 oversized ps pid/ppid do not raise", procs is not None, raised)
+check("2777 oversized ps rows skipped, ppid 0 kept",
+      procs is not None and set(procs) == {321} and procs[321][1] == 0, repr(procs))
+monitor.run = lambda argv, **_kw: (
+    "p123\nn*:8000\nTST=LISTEN\n"
+    "p" + _huge + "\nn*:9999\nTST=LISTEN\n"
+)
+try:
+    socks = monitor.sockets({123})
+    raised = ""
+except ValueError as exc:
+    socks, raised = None, str(exc)
+check("2777 oversized lsof p-field does not raise", socks is not None, raised)
+check("2777 oversized lsof record does not attach to preceding pid",
+      socks is not None and socks[123] == ({"8000"}, set()), repr(socks))
+
 # A failed sampler (run() -> None) still reads as a failed sample
 # (#1380), not as an empty job set.
 monitor.run = lambda argv, **_kw: None

@@ -601,5 +601,29 @@ def _append_serialize_probes():
 
 _append_serialize_probes()
 
+
+def _interval_probes():
+    # #2819: parse_interval bounds both ends -- tiny values busy-loop
+    # the samplers, huge finite values overflow time.sleep().
+    for raw, want in (("1", 1.0), ("5", 5.0), ("86400", 86400.0)):
+        check(f"2819 interval {raw} accepted", monitor.parse_interval(raw) == want)
+    for raw in ("0", "0.001", "86401", "1e100", "nan", "inf", "abc"):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                monitor.parse_interval(raw)
+            raised = None
+        except SystemExit as exc:
+            raised = exc.code
+        check(f"2819 interval {raw} refused at startup", raised == 2, repr(raised))
+        check(
+            f"2819 interval {raw} named on stderr",
+            "SERVICE_EVENTS_INTERVAL" in err.getvalue(),
+            err.getvalue(),
+        )
+
+
+_interval_probes()
+
 print(f"\n{'ALL PASS' if not FAILURES else 'FAILURES: ' + ', '.join(FAILURES)}")
 sys.exit(1 if FAILURES else 0)

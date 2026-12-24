@@ -56,6 +56,8 @@ check 61G+ kick
 check 2G- skip
 check 4194305K kick
 check 1T kick
+check 8388608T kick # 2^63 bytes: uncapped, bash arithmetic wraps negative (#2818)
+check 16777216T kick # 2^64 bytes: uncapped, wraps to zero
 check garbage skip
 check 5X skip
 

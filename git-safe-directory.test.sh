@@ -117,6 +117,22 @@ done
 grep -q 'outside trusted roots' "$WARN_LOG" || fail "outside repair scope did not warn"
 [ "$(wc -l < "$CHOWN_LOG" | tr -d ' ')" -eq 4 ] || fail "unexpected chown calls: $(cat "$CHOWN_LOG")"
 
+# #2821: a relative home emits no trust entries (only the inherited
+# reset) and repair policy fails closed; a trailing-slash home joins
+# leaves without double slashes.
+SCAN_HOME=relative/home git_trusted_c_args
+[ "${#GIT_TRUSTED_C_ARGS[@]}" -eq 2 ] && [ "${GIT_TRUSTED_C_ARGS[1]}" = "safe.directory=" ] \
+  || fail "relative home emitted trust entries: ${GIT_TRUSTED_C_ARGS[*]}"
+SCAN_HOME=relative/home git_trusted_path "$HOME/git/deep/repo" \
+  && fail "repair policy accepts a relative home"
+SCAN_HOME="$HOME/" git_trusted_c_args
+case " ${GIT_TRUSTED_C_ARGS[*]} " in
+  *"//"*) fail "trailing-slash home emitted double-slash entries: ${GIT_TRUSTED_C_ARGS[*]}" ;;
+esac
+expect_allowed "$HOME/git/deep/repo"
+unset SCAN_HOME
+git_trusted_c_args
+
 # Missing policy must fail closed even for ordinary/bare Git directories.
 saved_self="$SELF_DIR"
 SELF_DIR="$TMP_ROOT/missing-policy"

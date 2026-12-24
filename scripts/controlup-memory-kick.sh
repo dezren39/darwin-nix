@@ -45,7 +45,10 @@ to_bytes() {
     T) scale=1099511627776 ;;
     *) return 1 ;;
   esac
-  awk -v n="$number" -v s="$scale" 'BEGIN { printf "%.0f\n", n * s }'
+  # Cap below 2^63 (#2818): an uncapped conversion of an absurd
+  # reading (8388608T is exactly 2^63 bytes) wraps negative/zero in
+  # the bash arithmetic comparison below and the kick is skipped.
+  awk -v n="$number" -v s="$scale" 'BEGIN { b = n * s; if (b > 9000000000000000000) b = 9000000000000000000; printf "%.0f\n", b }'
 }
 
 if [[ -n ${CONTROLUP_KICK_READING:-} ]]; then

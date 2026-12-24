@@ -30,15 +30,21 @@ def parse_interval(raw):
     and busy-looped the samplers at 0. Fail at startup instead, naming the
     variable and the offending value, so a typo is visible in the agent's
     stderr log rather than a silent crash-loop.
+
+    #2819: the bounds matter at both ends, not just finiteness: a tiny
+    positive value busy-loops the samplers exactly like 0 did, and a huge
+    finite value (1e100) raises OverflowError in the unprotected
+    time.sleep() in main(). Sampling faster than once a second or slower
+    than once a day is a typo, not a configuration.
     """
     try:
         value = float(raw)
     except (TypeError, ValueError):
         value = math.nan
-    if not math.isfinite(value) or value <= 0:
+    if not math.isfinite(value) or not 1 <= value <= 86400:
         print(
             f"service-monitor: invalid SERVICE_EVENTS_INTERVAL={raw!r}: "
-            "must be a positive finite number of seconds",
+            "must be a number of seconds between 1 and 86400",
             file=sys.stderr,
         )
         raise SystemExit(2)

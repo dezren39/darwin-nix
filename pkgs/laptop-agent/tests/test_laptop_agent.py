@@ -251,6 +251,21 @@ class StartupEnvValidationTest(unittest.TestCase):
                 self.assertIn(repr(value), p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
 
+    def test_oversized_slots_and_timeouts_refuse_to_start(self):
+        # #2820: maxima too -- oversized values remove the pool bound /
+        # overflow or effectively disable the handler deadlines.
+        for name, value in (
+            ("LAPTOP_AGENT_SLOTS", "1025"),
+            ("LAPTOP_AGENT_HEADER_TIMEOUT_S", "3601"),
+            ("LAPTOP_AGENT_WRITE_TIMEOUT_S", "3601"),
+            ("LAPTOP_AGENT_BODY_TIMEOUT_S", "3601"),
+        ):
+            with self.subTest(**{name: value}):
+                p = self._run_with_env({name: value})
+                self.assertEqual(p.returncode, 3, p.stderr)
+                self.assertIn(f"invalid {name}=", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+
     def test_invalid_header_timeout_refuses_to_start(self):
         for value in ("abc", "0", "-1"):
             with self.subTest(LAPTOP_AGENT_HEADER_TIMEOUT_S=value):

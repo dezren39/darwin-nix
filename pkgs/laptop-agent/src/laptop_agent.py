@@ -112,9 +112,14 @@ GROUP_DRAIN_GRACE_S = 1
 # releases it when the process exits, including after a kill). Both
 # routes wait up to 5s for a slot and then return 503 {"error": "busy"}:
 # submissions are never queued indefinitely and never spawn past the cap.
+# #2820: maxima as well as minima. An oversized SLOTS value removes the
+# shared-pool bound, and an oversized timeout either overflows
+# socket.settimeout() or pins handler threads effectively forever --
+# the failures the deadlines exist to prevent. 1024 slots / 1h deadlines
+# are far past any real configuration.
 SEMA = threading.Semaphore(_parse_startup_int(
     "LAPTOP_AGENT_SLOTS", os.environ.get("LAPTOP_AGENT_SLOTS", "32"),
-    "must be an integer >= 1", 1))
+    "must be an integer 1-1024", 1, 1024))
 STARTED = time.time()
 # Header-read deadline (#2067): ThreadingHTTPServer hands each
 # accepted connection to a handler thread, and BaseHTTPRequestHandler
@@ -134,7 +139,7 @@ STARTED = time.time()
 HEADER_TIMEOUT_S = _parse_startup_int(
     "LAPTOP_AGENT_HEADER_TIMEOUT_S",
     os.environ.get("LAPTOP_AGENT_HEADER_TIMEOUT_S", "30"),
-    "must be an integer >= 1", 1)
+    "must be an integer 1-3600", 1, 3600)
 
 # Response-write deadline (#2309): parse_request restores a blocking
 # socket once the headers are in, and _send then wrote the whole body
@@ -150,7 +155,7 @@ HEADER_TIMEOUT_S = _parse_startup_int(
 WRITE_TIMEOUT_S = _parse_startup_int(
     "LAPTOP_AGENT_WRITE_TIMEOUT_S",
     os.environ.get("LAPTOP_AGENT_WRITE_TIMEOUT_S", "30"),
-    "must be an integer >= 1", 1)
+    "must be an integer 1-3600", 1, 3600)
 
 # Body-read deadline (#2291): the header deadline above stops at the
 # headers, so a client that sends complete headers fast and then
@@ -166,7 +171,7 @@ WRITE_TIMEOUT_S = _parse_startup_int(
 BODY_TIMEOUT_S = _parse_startup_int(
     "LAPTOP_AGENT_BODY_TIMEOUT_S",
     os.environ.get("LAPTOP_AGENT_BODY_TIMEOUT_S", "30"),
-    "must be an integer >= 1", 1)
+    "must be an integer 1-3600", 1, 3600)
 
 JOBS = {}                    # job_id -> dict
 JOBS_LOCK = threading.Lock()

@@ -338,7 +338,7 @@ def test_bad_numeric_arguments_rejected_before_device():
         (["--gain", "1"], "--gain"),
         (["--gain", "1,2,3"], "--gain"),
         (["--gain", "nan,1"], "--gain"),
-        (["--gain", "-1,1"], "--gain"),
+        (["--gain=-1,1"], "--gain"),
         (["--channel-gain", "1,2:3"], "--channel-gain"),
         (["--channel-gain", "1,1,1"], "--channel-gain"),
         (["--channel-gain", "1,inf,1:1,1,1"], "--channel-gain"),

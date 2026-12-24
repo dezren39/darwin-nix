@@ -147,7 +147,13 @@ for c in casks:
             if targets:
                 found = targets
             else:
-                found = [e for e in elements if isinstance(e, str)]
+                # A plain app string is a staged source path
+                # ("Nested/Foo.app"); Homebrew installs its
+                # basename, so check that -- the verbatim path
+                # under /Applications never exists (#2753), and a
+                # "../" source would escape the checked roots.
+                found = [os.path.basename(e) for e in elements
+                         if isinstance(e, str)]
             # An app artifact with no usable name (#2716) -- an empty
             # string element, an empty target basename, or no string
             # elements at all -- must fail the scan, not verify zero

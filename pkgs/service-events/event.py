@@ -137,7 +137,11 @@ def append_event(source, event, **fields):
         # A non-JSON-serializable field value (set, object, circular)
         # used to raise TypeError/ValueError out of append_event,
         # breaking the never-raise contract monitor.py relies on.
-        line = json.dumps(record, sort_keys=False) + "\n"
+        # allow_nan=False (#2755): a NaN/Infinity field would
+        # otherwise be written as a bare token -- invalid JSON that
+        # strict JSONL readers reject. It raises ValueError here,
+        # taking the same return-False path as #2729.
+        line = json.dumps(record, sort_keys=False, allow_nan=False) + "\n"
     except (TypeError, ValueError) as exc:
         print(f"service-event: cannot serialize event for {LOG}: {exc}", file=sys.stderr)
         return False

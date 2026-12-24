@@ -240,7 +240,10 @@ printf '%s\n' "$block" >"$blockfile"
 # then misreported that as a missing hosts map (#1074). GNU awk and mawk
 # accept multiline -v, which is why Linux testing missed it.
 awk -v blockfile="$blockfile" '
-  /^    hosts = [{]$/ {
+  # First hosts map only (#2754): list_hosts reads the first map, so
+  # inserting after every same-indent "hosts = {" added the host to
+  # maps adopt never inspected.
+  !done && /^    hosts = [{]$/ {
     print
     while ((getline line < blockfile) > 0) print line
     close(blockfile)

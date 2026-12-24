@@ -21,7 +21,7 @@ It switches to the picker's workspace if needed, clicks the monitor row
 and the Share button with ydotool (calibrating ydotool's absolute-move
 scale against hyprctl cursorpos each grant), then switches back.
 """
-import json, os, subprocess, sys, time
+import json, math, os, subprocess, sys, time
 
 UID = os.getuid()
 RT = f"/run/user/{UID}"
@@ -170,6 +170,9 @@ def grant(picker):
     # was stamped, so main() retried it every 1.2s tick forever; a
     # zero/negative size puts the click coordinates outside the
     # picker window -- blind clicks, the class #2092 prevents.
+    # Non-finite components (#2752) are the same class: NaN at
+    # raised in click()'s round() before handled[pid] was stamped
+    # (retry every tick), and an infinite size passed size > 0.
     # Malformed geometry is a plain failed attempt (backoff applies),
     # with zero input sent.
     at, size = picker.get("at"), picker.get("size")
@@ -177,6 +180,7 @@ def grant(picker):
             and isinstance(size, (list, tuple)) and len(size) == 2
             and all(isinstance(v, (int, float))
                     and not isinstance(v, bool)
+                    and math.isfinite(v)
                     for v in (*at, *size))
             and size[0] > 0 and size[1] > 0):
         log(f"grant ABORT - malformed picker geometry at={at!r} "

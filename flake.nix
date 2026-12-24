@@ -3210,11 +3210,20 @@ rec {
         laptop-agent-tests =
           pkgs.runCommandLocal "laptop-agent-tests"
             {
-              nativeBuildInputs = [ pkgs.python3 ];
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.python3
+              ];
             }
             ''
               cp -r ${./pkgs/laptop-agent/src} src
               cp -r ${./pkgs/laptop-agent/tests} tests
+              # run_one's shell route execs $LAPTOP_AGENT_BASH (default
+              # /bin/bash, absent in the sandbox — run 51592984908:
+              # child.pid never appeared). Point it at the store bash,
+              # exactly as the package wrapper does.
+              export LAPTOP_AGENT_BASH=${pkgs.bash}/bin/bash
               # The suite exercises real subprocess execs whose default cwd
               # is the server's home directory (str(Path.home()), the
               # documented restore-tail default), so HOME must exist. In

@@ -1232,6 +1232,13 @@ class Handler(BaseHTTPRequestHandler):
             want_sha = body.get("sha256", False)
             if not isinstance(want_sha, bool):
                 raise ValueError("sha256 must be a boolean")
+            # Same path policy as /files/read (#2526): a symlink is
+            # reported as missing, never followed -- otherwise stat/hash
+            # would bless metadata and a digest for a path the read
+            # route refuses to serve.
+            if target.is_symlink():
+                return self._send(200, {"exists": False, "type": "missing",
+                                        "size": 0})
             try:
                 info = target.stat()
             except FileNotFoundError:

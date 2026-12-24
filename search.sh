@@ -91,8 +91,14 @@ try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-casks = data.get('casks')
+casks = data.get('casks') if isinstance(data, dict) else None
 if not isinstance(casks, list) or not casks:
+    sys.exit(2)
+# Partial output is not a complete inventory (#2720): every requested
+# token must be accounted for, or its apps would be falsely reported
+# as not brew-installed. Duplicate requested tokens collapse in the set.
+returned = [c.get('token') if isinstance(c, dict) else None for c in casks]
+if set(returned) != set(sys.argv[1:]):
     sys.exit(2)
 for c in casks:
     for a in c.get('artifacts', []):
@@ -107,7 +113,7 @@ for c in casks:
                     base = base[:-4]
                 lower = base.lower()
                 print(lower)
-"); then
+" "${TOKENS[@]}"); then
         echo "search: error: could not parse 'brew info --cask' output -- installed cask artifacts could not be enumerated" >&2
         exit 1
     fi

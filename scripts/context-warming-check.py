@@ -13,6 +13,7 @@ import pathlib
 import re
 import sqlite3
 import subprocess
+import urllib.parse
 import time
 from bisect import bisect_left
 from collections import defaultdict
@@ -41,6 +42,12 @@ console.log(JSON.stringify(out));'''
     if result.returncode:
         raise ValueError(f'Cannot resolve warming config (node exit {result.returncode}); not a zero policy')
     return json.loads(result.stdout)
+
+
+def readonly_db_uri(path):
+    # Percent-encode (#2723): interpolating the raw path let a '?mode=rwc'
+    # or '#' in --db change URI parsing and break the read-only open.
+    return 'file:' + urllib.parse.quote(path) + '?mode=ro'
 
 
 def warming_allowed(policy, provider, model):
@@ -101,7 +108,7 @@ def main():
         raise SystemExit('--all-off and --config are alternatives')
     paths = args.config or [str(pathlib.Path.home() / '.config/opencode/opencode.jsonc')]
     policy = {'global': False} if args.all_off else load_policy(paths)
-    database = sqlite3.connect('file:' + args.db + '?mode=ro', uri=True)
+    database = sqlite3.connect(readonly_db_uri(args.db), uri=True)
     first = {}
     requests = 0
     for session, text in database.execute(

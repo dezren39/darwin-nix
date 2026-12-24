@@ -64,6 +64,11 @@ class WarmingPolicyTests(unittest.TestCase):
         self.assertEqual(result['forbidden_warm_requests'], [])
         self.assertTrue(result['pass'])
 
+    def test_readonly_db_uri_encodes_query_and_fragment(self):
+        # #2723: ?/# in the path must not become URI parameters.
+        uri = check.readonly_db_uri('/tmp/a?mode=rwc#b.db')
+        self.assertEqual(uri, 'file:/tmp/a%3Fmode%3Drwc%23b.db?mode=ro')
+
     def test_jsonc_layers_keep_model_override_without_mutating_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory) / 'base.jsonc'

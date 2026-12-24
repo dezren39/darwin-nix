@@ -250,6 +250,22 @@ def test_running_skip_and_stale_lock_recovery(root):
     )
 
 
+def test_oversized_singleton_lock_pid_skips(root):
+    # #2722: huge numeric pid must be an unrecognized-lock SKIP at
+    # exit 0, not a FAILED browser from OverflowError/ValueError.
+    home = os.path.join(root, "bigpid")
+    chrome_ls = seed_local_state(home, CHROME_REL, '{"browser":{}}')
+    os.symlink(
+        f"{socket.gethostname()}-99999999999999999999",
+        os.path.join(home, CHROME_REL, "SingletonLock"),
+    )
+    res = run_script(home)
+    check("oversized SingletonLock pid exits 0", res.returncode == 0, res.stderr)
+    check("oversized SingletonLock pid skips Chrome", "Google Chrome: SKIP" in res.stdout, res.stdout)
+    check("oversized SingletonLock pid leaves Local State untouched",
+          open(chrome_ls).read() == '{"browser":{}}')
+
+
 def test_failure_isolation_and_symlinks(root):
     home = os.path.join(root, "failures")
     # Chrome: malformed JSON containing a secret string that must not leak.
@@ -389,6 +405,7 @@ def main():
         test_cli_contract(root)
         test_happy_idempotent_and_dry_run(root)
         test_running_skip_and_stale_lock_recovery(root)
+        test_oversized_singleton_lock_pid_skips(root)
         test_failure_isolation_and_symlinks(root)
         test_concurrent_writes(root)
         test_browser_starts_during_write_preparation(root)

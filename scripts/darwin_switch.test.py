@@ -266,7 +266,7 @@ print('PROBE='+json.dumps({'sid':os.getsid(0),'stdin_tty':os.isatty(0),'terminal
         self.assertNotIn('own-group=True\n', contents)
 
     def test_nom_input_events_become_readable_logs_not_screen_redraws(self):
-        event = b'@nix {"action":"msg","level":0,"msg":"\\^[[31mbuild failed\\^[[0m"}\n'
+        event = b'@nix {"action":"msg","level":0,"msg":"\\u001b[31mbuild failed\\u001b[0m"}\n'
         self.assertEqual(switch.readable_nix_event(event), 'build failed\n')
         self.assertEqual(switch.readable_nix_event(b'@nix {"action":"result","fields":[1,2,3]}\n'), '')
         self.assertEqual(switch.readable_nix_event(b'plain diagnostic\n'), 'plain diagnostic\n')

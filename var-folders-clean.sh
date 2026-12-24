@@ -103,8 +103,12 @@ if [ -d "$folders" ]; then
       # A symlinked zz is not the zz directory (#2712): keeping it
       # and emptying through it would delete the target's contents,
       # outside the named root. Remove the link itself (rm -rf on a
-      # symlink never follows it); only a real zz dir is kept.
-      if { [ "$(basename "$i")" != "zz" ] || [ -L "$i" ]; } && ! rm -rf "$i" 2>/dev/null; then
+      # symlink never follows it); only a real zz dir is kept. A zz
+      # that is not a directory at all -- a regular file, fifo, or
+      # socket -- is likewise not the zz directory (#2837): the
+      # second pass cannot empty it, so keeping it would leave it
+      # in place forever behind an exit-0 sweep.
+      if { [ "$(basename "$i")" != "zz" ] || [ -L "$i" ] || [ ! -d "$i" ]; } && ! rm -rf "$i" 2>/dev/null; then
         failed=$((failed + 1))
         echo "var-folders-clean.sh: failed to delete: $i" >&2
       fi

@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -119,4 +119,28 @@ test('real repository: automatic index, RPC symbol retrieval, disk reuse after w
     const second = await pool.use(root, worker => worker.call('tools/call', { name: 'codedb_explain', arguments: { name: 'retrievalOracle' } }));
     assert.match(JSON.stringify(second), /hello\.ts/);
   } finally { pool.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('a JSON null line is refused -32600 and the gateway keeps serving (#2838)', async () => {
+  const child = spawn(process.execPath, [new URL('./auto-mcp.mjs', import.meta.url).pathname], { env: { ...process.env, CODEDB_BIN: '/bin/false' }, stdio: ['pipe', 'pipe', 'pipe'] });
+  try {
+    const lines = [];
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    const gotTwo = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for two responses, got: ${buffer}`)), 5000);
+      child.stdout.on('data', chunk => {
+        buffer += chunk;
+        while (buffer.includes('\n')) { const [line, ...rest] = buffer.split('\n'); buffer = rest.join('\n'); if (line) lines.push(JSON.parse(line)); }
+        if (lines.length >= 2) { clearTimeout(timer); resolve(); }
+      });
+      child.on('exit', code => { clearTimeout(timer); reject(new Error(`gateway exited (${code}) after ${lines.length} response(s)`)); });
+    });
+    child.stdin.write('null\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' }) + '\n');
+    await gotTwo;
+    assert.equal(lines[0].id, null);
+    assert.equal(lines[0].error.code, -32600);
+    assert.deepEqual(lines[1], { jsonrpc: '2.0', id: 7, result: {} });
+  } finally { child.kill('SIGTERM'); }
 });

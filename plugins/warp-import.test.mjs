@@ -194,6 +194,15 @@ await test("ambiguous selector over the cap reports the total and the truncation
   assert.equal(calls.length, 0, "must not create a workspace or select a session")
 })
 
+await test("title match without a usable id aborts before creating a workspace (#2839)", async () => {
+  const orphan = [{ title: "Orphan session", updated: 1_700_000_000_000, directory: "/repo" }]
+  const { env, calls } = makeEnv({ sessions: orphan })
+  const out = await buildTool(env).execute({ session: "orphan" }, ctx)
+  assert.match(out, /no usable id/)
+  assert.match(out, /Nothing was changed/)
+  assert.equal(calls.length, 0, "must not create a workspace for a session that cannot be moved")
+})
+
 await test("denied permission aborts with no side effects", async () => {
   const { env, calls } = makeEnv()
   const denied = { ...ctx, ask: async () => { throw new Error("denied by user") } }

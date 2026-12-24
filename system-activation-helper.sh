@@ -19,6 +19,23 @@ case "$scope" in
     ;;
 esac
 
+# The helper name lands verbatim in the space-separated service-events
+# record (helper=$helper scope=$scope ...), so it must be a single
+# token (#2735): an empty name or one carrying spaces/newlines would
+# corrupt the very record whose durability justifies continuing past
+# a helper failure. The event command likewise must be named now,
+# not discovered missing after a helper has already failed.
+case "$helper" in
+  '' | *[!A-Za-z0-9._-]*)
+    echo "system-activation-helper: HELPER must match [A-Za-z0-9._-]+" >&2
+    exit 2
+    ;;
+esac
+if [ -z "$service_event" ]; then
+  echo "system-activation-helper: SERVICE_EVENT must not be empty" >&2
+  exit 2
+fi
+
 if [ "$1" != "--" ]; then
   echo "system-activation-helper: expected -- before helper command" >&2
   exit 2

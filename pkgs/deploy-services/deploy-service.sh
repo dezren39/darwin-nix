@@ -104,6 +104,18 @@ fail() {
 # /tmp/deploy-services-test.* fixture that was then deleted,
 # leaving the service unable to start. The deploy-services test
 # harness sets DEPLOY_ALLOW_NON_STORE_TARGET=1 for its fixtures.
+# A bare prefix match is not a store check (#2732): a target spelled
+# /nix/store/../../tmp/evil/bin starts with /nix/store/ and resolves
+# outside it, repointing the entrypoint at a non-store binary with no
+# opt-in -- the exact #2352 accident. Reject any `..` component when
+# the opt-in is absent; real store paths never contain one.
+if [[ "${DEPLOY_ALLOW_NON_STORE_TARGET:-0}" != "1" ]]; then
+  case "/$target/" in
+    */../*)
+      fail "refusing DEPLOY_TARGET with a '..' component: '$target' (it resolves outside /nix/store; set DEPLOY_ALLOW_NON_STORE_TARGET=1 to override)"
+      ;;
+  esac
+fi
 [[ "$target" == /nix/store/* || "${DEPLOY_ALLOW_NON_STORE_TARGET:-0}" == "1" ]] ||
   fail "refusing non-store DEPLOY_TARGET: '$target' (the deploy apps only deploy /nix/store targets; set DEPLOY_ALLOW_NON_STORE_TARGET=1 to override)"
 

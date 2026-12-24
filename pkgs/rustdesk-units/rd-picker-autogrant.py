@@ -165,7 +165,24 @@ def picker_gone(pid):
 
 def grant(picker):
     pid = picker.get("pid")
-    x, y = picker["at"]; w, h = picker["size"]
+    # Validate geometry before anything else (#2733): a picker with
+    # missing/short at/size used to raise here, before handled[pid]
+    # was stamped, so main() retried it every 1.2s tick forever; a
+    # zero/negative size puts the click coordinates outside the
+    # picker window -- blind clicks, the class #2092 prevents.
+    # Malformed geometry is a plain failed attempt (backoff applies),
+    # with zero input sent.
+    at, size = picker.get("at"), picker.get("size")
+    if not (isinstance(at, (list, tuple)) and len(at) == 2
+            and isinstance(size, (list, tuple)) and len(size) == 2
+            and all(isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    for v in (*at, *size))
+            and size[0] > 0 and size[1] > 0):
+        log(f"grant ABORT - malformed picker geometry at={at!r} "
+            f"size={size!r}; not clicking")
+        return False
+    x, y = at; w, h = size
     ws = picker.get("workspace", {}).get("id")
     log(f"picker pid={pid} rect=({x},{y},{w}x{h}) ws={ws} - granting")
     # Never click blind (#2092): the click coordinates only make sense

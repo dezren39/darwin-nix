@@ -1,6 +1,11 @@
 // JSONC used by OpenCode: comments and trailing commas, but never inside a
 // string. A regex-only comma pass corrupts e.g. "literal,}" in a config value.
 export function parseJsonc(source) {
+  // One leading UTF-8 BOM (#2779): editors that save config with a BOM
+  // produce a file OpenCode/VS Code JSONC readers tolerate, but JSON.parse
+  // rejects U+FEFF, so strip exactly one before scanning. A second BOM
+  // stays and remains a SyntaxError.
+  if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
   let clean = "";
   let quoted = false;
   for (let i = 0; i < source.length; i++) {

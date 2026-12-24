@@ -44,6 +44,11 @@ test("JSONC removes syntax, never comment or trailing-comma lookalikes in string
   }
 });
 
+test("JSONC tolerates exactly one leading UTF-8 BOM (#2779)", () => {
+  assert.deepEqual(parseJsonc("\ufeff{\"a\":1}"), { a: 1 });
+  assert.throws(() => parseJsonc("\ufeff\ufeff{\"a\":1}"), SyntaxError);
+});
+
 test("JSONC refuses unterminated comments and comments that join invalid tokens", () => {
   assert.throws(() => parseJsonc('{"a":1} /* unfinished'), /Unterminated/);
   assert.throws(() => parseJsonc('{"a":1/* separator */2}'), SyntaxError);

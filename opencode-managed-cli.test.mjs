@@ -270,6 +270,20 @@ test("flags after -- separator in prompt text never bypass managed attach", (t) 
       ["--", "--standalone"],
       ["--server", url, "--", "--standalone"],
     ],
+    // Flag-shaped values of known value flags are data, not flags
+    // (#2782): they must not classify as meta/explicit passthrough.
+    [
+      ["--prompt", "--standalone"],
+      ["--server", url, "--prompt", "--standalone"],
+    ],
+    [
+      ["--session", "--help"],
+      ["--server", url, "--session", "--help"],
+    ],
+    [
+      ["models", "--log-level", "--server"],
+      ["models", "--server", url, "--log-level", "--server"],
+    ],
   ];
 
   for (const [inputArgs, expectedArgs] of promptBypassAttempts) {

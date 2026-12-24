@@ -150,6 +150,14 @@ export function classifyCommand(argv) {
     if (tok === "--standalone") {
       return { action: "passthrough", reason: "explicit-standalone" };
     }
+    // A flag-shaped value of a known value flag is data, not a flag
+    // (#2782): `--prompt --standalone` must still attach, not pass
+    // through as explicit-standalone and spawn an unmanaged server.
+    // --server/--completions already classified above, so only the
+    // remaining value flags need their value skipped here.
+    if (ROOT_VALUE_FLAGS.has(tok) || GROUP_VALUE_FLAGS.has(tok)) {
+      i += 1;
+    }
   }
 
   let cmd1 = null;

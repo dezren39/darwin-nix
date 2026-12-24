@@ -430,7 +430,7 @@ class UntrackedInputTests(Sandbox):
         # prefix) must not make an unrelated untracked file under
         # pkgs/ look referenced.
         (self.path / 'README.md').write_text(
-            'packages live under pkgs; see ./pkgs/known and pkgs/known.nix')
+            'packages live under pkgs; see pkgs/known.nix and ./pkgs/known-foo')
         runner = self.runner_with(
             ['README.md'], ['pkgs/false-positive-probe/default.nix',
                             'pkgs/known/default.nix'])

@@ -67,6 +67,13 @@ if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 32)
   usage("--concurrency must be an integer from 1 to 32");
 
 const evals = JSON.parse(readFileSync(argv[0], "utf8"));
+// Shape-check before dereferencing (#2794): a JSON null/scalar/array
+// triggers file, or a null/scalar should_not_load entry, used to throw
+// a TypeError stack trace at exit 1 — indistinguishable from an eval
+// failure — instead of the usage + exit 2 every other invalid input
+// gets. load_instead, when present, must be a nonempty string too.
+if (!evals || typeof evals !== "object" || Array.isArray(evals))
+  usage("triggers file must contain a JSON object");
 const skill = evals.skill;
 if (
   typeof skill !== "string" ||
@@ -84,7 +91,13 @@ if (
   !Array.isArray(evals.should_not_load) ||
   evals.should_not_load.length === 0 ||
   !evals.should_not_load.every(
-    (c) => typeof c.request === "string" && c.request.trim(),
+    (c) =>
+      c &&
+      typeof c === "object" &&
+      typeof c.request === "string" &&
+      c.request.trim() &&
+      (c.load_instead === undefined ||
+        (typeof c.load_instead === "string" && c.load_instead.trim())),
   )
 )
   usage("should_not_load must contain nonempty request strings");

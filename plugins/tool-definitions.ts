@@ -131,7 +131,11 @@ export default {
     const reapply = (event: any) => {
       for (const [id, body] of overrides) {
         const tool = event.tools?.[id]
-        if (tool && !tool.description.startsWith(body)) tool.description = body
+        // A missing/non-string description is not-yet-applied, not a
+        // crash (#2795): startsWith on it threw inside the session
+        // hook, breaking context generation instead of restoring the
+        // override body.
+        if (tool && !(typeof tool.description === "string" && tool.description.startsWith(body))) tool.description = body
       }
     }
     await ctx.session.hook("context", reapply)

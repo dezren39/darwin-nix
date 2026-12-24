@@ -121,7 +121,10 @@ export function argumentsForRepo(params) {
   delete args.project;
   // Local-only is the default: upstream hybrid may send source snippets off-device.
   // A caller must explicitly choose hybrid to opt into that privacy boundary.
-  if (params.name === 'codedb_context' && args.semantic === undefined) args.semantic = 'local';
+  // Only the exact enum values pass through (#2792): semantic null/""/garbage
+  // used to forward verbatim, and upstream reads an unrecognized mode as its
+  // hybrid default — a privacy-boundary bypass, not an explicit opt-in.
+  if (params.name === 'codedb_context' && args.semantic !== 'local' && args.semantic !== 'hybrid') args.semantic = 'local';
   return args;
 }
 

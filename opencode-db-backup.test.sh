@@ -11,12 +11,20 @@
 #   opencode-db-backup-prune.sh sees nothing to keep or delete;
 # - a final re-read that fails (#2032): the run exits non-zero, prints
 #   no success line, and publishes no timestamp-named directory;
+# - a locked session whose sqlite3 never starts (#2496): the run fails
+#   promptly with the locked-session diagnostic instead of blocking
+#   forever on the FIFO open, and publishes nothing;
 # - a clone cp that silently drops the WAL copy: the content check
 #   (live counts recorded under the write lock vs the staged copy)
 #   fails the run and nothing is published;
 # - same-second/overlapping runs (#2065): a run whose start second's
 #   backup name is already taken retries under a free timestamp, and
 #   two concurrent runs stage privately and both publish.
+# - a database parent directory whose name contains SQLite URI
+#   metacharacters (?, #, %) (#2485): the staged copy is re-read with
+#   -readonly instead of a file: URI, so the backup still publishes
+#   and verifies; the test's own content check likewise avoids a
+#   file: URI for these paths.
 #
 # Run: ./opencode-db-backup.test.sh
 # It is run by the flake check `opencode-db-backup-tests`.
@@ -226,6 +234,64 @@ printf '%s' "$out" | grep -q '^backup:' && fail "failing final re-read still pri
 [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "failing final re-read left a staging dir behind"
 [ "$failures" -eq "$before" ] && ok "a failing final re-read exits non-zero, publishes nothing, and prints no success line"
 
+# --- locked session never starts (#2496) -------------------------------
+# The locked session is driven over a FIFO. If its sqlite3 exits before
+# opening the FIFO (here: a stub that exits immediately, and a binary
+# path that does not exist), a write-only `exec 9>fifo` in the backup
+# script would block forever waiting for a reader. The run must instead
+# fail promptly — bounded by this helper, which kills and reports 124
+# if the bound is exceeded — with the locked-session diagnostic, no
+# success line, and nothing published or staged.
+{
+  printf '#!%s\n' "$BASH_BIN"
+  echo 'echo "stub sqlite3: exiting before opening the FIFO" >&2'
+  echo 'exit 127'
+} >"$WORK/sqlite3-never-starts"
+chmod +x "$WORK/sqlite3-never-starts"
+
+run_backup_bounded() {
+  # $1 = fixture dir, $2 = sqlite3 seam. Sets BOUNDED_RC (124 if the
+  # 15s bound was exceeded and the run had to be killed) and prints the
+  # run's combined output.
+  local pid waited=0
+  OPENCODE_DB_PATH="$1/opencode.db" \
+    OPENCODE_DB_SQLITE3="$2" \
+    OPENCODE_DB_CLONE_CP="$WORK/cp-ok" \
+    bash "$BACKUP" >"$WORK/bounded-out" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge 150 ]; then
+      kill -9 "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null
+      BOUNDED_RC=124
+      cat "$WORK/bounded-out"
+      return
+    fi
+    waited=$((waited + 1))
+    sleep 0.1
+  done
+  wait "$pid"
+  BOUNDED_RC=$?
+  cat "$WORK/bounded-out"
+}
+
+for seam in "$WORK/sqlite3-never-starts" "/nonexistent/sqlite3"; do
+  before=$failures
+  D="$WORK/neverstarts"
+  make_db "$D"
+  run_backup_bounded "$D" "$seam" >/dev/null
+  rc=$BOUNDED_RC
+  out="$(cat "$WORK/bounded-out")"
+  [ "$rc" -ne 0 ] || fail "never-starting sqlite3 ($seam) exited 0: $out"
+  [ "$rc" -ne 124 ] || fail "never-starting sqlite3 ($seam) did not fail within the 15s bound (the FIFO open blocked): $out"
+  printf '%s' "$out" | grep -q 'locked session exited before recording the live counts' || fail "never-starting sqlite3 ($seam) printed no locked-session diagnostic: $out"
+  printf '%s' "$out" | grep -q '^backup:' && fail "never-starting sqlite3 ($seam) still printed the success line: $out"
+  [ "$(ts_dirs "$D/backup")" -eq 0 ] || fail "never-starting sqlite3 ($seam) left a timestamp dir behind"
+  [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "never-starting sqlite3 ($seam) left a staging dir behind"
+  [ "$failures" -eq "$before" ] && ok "a locked session that never starts ($seam) fails promptly and publishes nothing"
+  rm -rf "$D"
+done
+
 # --- WAL copy silently dropped -----------------------------------------
 before=$failures
 D="$WORK/dropwal"
@@ -297,6 +363,33 @@ printf '%s' "$out" | grep -q '^backup: ' || fail "quoted-path run printed no suc
 [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "quoted-path run left a staging dir behind"
 rm -f ./INJECTED
 [ "$failures" -eq "$before" ] && ok "a database path with quotes and shell metacharacters backs up without executing them"
+
+# --- database path with URI metacharacters in the parent dir (#2485) ---
+# A valid OPENCODE_DB_PATH parent may contain ?, #, or a
+# percent-escape-looking sequence. Interpolated into a SQLite file:
+# URI, ? starts the query, # starts a fragment, and %XX is decoded, so
+# the verification would open a different file (or none) and a valid
+# backup would be rejected. The script re-reads the staged copy with
+# -readonly and a plain path argument, so each of these parents must
+# back up and verify exactly like a plain one. The content check here
+# also uses -readonly: a file: URI built from these paths would
+# mis-address the published copy in the test itself.
+for suffix in 'notes?draft' 'notes#draft' 'notes%20draft'; do
+  before=$failures
+  D="$WORK/$suffix"
+  make_db "$D"
+  out="$(run_backup "$D" "$WORK/cp-ok")"
+  rc=$?
+  [ "$rc" -eq 0 ] || fail "URI-metachar parent $suffix exited $rc: $out"
+  printf '%s' "$out" | grep -q "^backup: $D/backup/" || fail "URI-metachar parent $suffix printed no success line: $out"
+  [ "$(ts_dirs "$D/backup")" -eq 1 ] || fail "URI-metachar parent $suffix published $(ts_dirs "$D/backup") timestamp dirs, expected 1"
+  [ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "URI-metachar parent $suffix left a staging dir behind"
+  pub="$(ls -d "$D"/backup/[0-9]* 2>/dev/null | head -1)"
+  counts="$("$SQLITE3" -readonly "$pub/opencode.db" "select 'sessions', count(*) from session;" "select 'migrations', count(*), max(id) from migration;")"
+  [ "$counts" = "sessions|3
+migrations|2|m2" ] || fail "URI-metachar parent $suffix published backup content wrong: $counts"
+  [ "$failures" -eq "$before" ] && ok "a database under a parent named $suffix backs up and verifies"
+done
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-db-backup tests passed"

@@ -627,6 +627,121 @@ class TestMergeEndToEnd:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# -- Tests for #2488: multi-proposal stale line numbers --
+
+MULTI_FLAKE_NIX = """{
+  inputs = {
+    p = {
+      url = "github:org/p";
+      inputs.a.inputs.systems.follows = "systems";
+      inputs.a.inputs.nixpkgs.follows = "nixpkgs";
+    };
+    q = {
+      url = "github:org/q";
+      inputs.b.inputs.systems.follows = "systems";
+    };
+    systems.url = "github:org/systems";
+    nixpkgs.url = "github:org/nixpkgs";
+  };
+  outputs = { self, ... }: {};
+}
+"""
+
+MULTI_LOCK = {
+    "version": 7,
+    "root": "root",
+    "nodes": {
+        "root": {
+            "inputs": {"p": "p", "q": "q", "systems": "systems", "nixpkgs": "nixpkgs"}
+        },
+        "p": {"inputs": {"a": "a"}},
+        "q": {"inputs": {"b": "b"}},
+        "a": {"original": {"type": "github", "owner": "org", "repo": "a"}},
+        "b": {"original": {"type": "github", "owner": "org", "repo": "b"}},
+        "systems": {},
+        "nixpkgs": {},
+    },
+}
+
+
+class TestApplyMergeMultiProposal:
+    """#2488: proposals carry original-content line numbers; applying
+    them one at a time shifted later proposals' coordinates onto
+    unrelated lines (a closing `};` was deleted, the deep-follows line
+    survived). All removals must be batched before any insertion."""
+
+    @patch("flake_tidy.run_nix_flake_lock_robust", return_value=(True, ""))
+    @patch("flake_tidy.run_nixfmt")
+    def test_two_parents_both_hoisted_without_corruption(
+        self, mock_fmt, mock_lock, default_config
+    ):
+        tmpdir = tempfile.mkdtemp(prefix="flake-tidy-multi-")
+        try:
+            with open(os.path.join(tmpdir, "flake.nix"), "w") as f:
+                f.write(MULTI_FLAKE_NIX)
+            with open(os.path.join(tmpdir, "flake.lock"), "w") as f:
+                json.dump(MULTI_LOCK, f)
+
+            proposals = flake_tidy.analyze_merge(
+                MULTI_LOCK, MULTI_FLAKE_NIX, default_config
+            )
+            assert len(proposals) == 2
+
+            applied, failed = flake_tidy.apply_merge(tmpdir, proposals)
+            assert applied == 2
+            assert failed == []
+
+            after = flake_tidy.read_flake_nix(tmpdir)
+            # Both old deep-follows declarations are gone.
+            assert "inputs.a.inputs.systems.follows" not in after
+            assert "inputs.a.inputs.nixpkgs.follows" not in after
+            assert "inputs.b.inputs.systems.follows" not in after
+            # Both transitive inputs now exist at root scope.
+            assert "github:org/a" in after
+            assert "github:org/b" in after
+            # Unrelated declarations and parent braces remain intact.
+            assert 'systems.url = "github:org/systems";' in after
+            assert 'nixpkgs.url = "github:org/nixpkgs";' in after
+            assert 'url = "github:org/p";' in after
+            assert 'url = "github:org/q";' in after
+            assert after.count("{") == after.count("}")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    @patch("flake_tidy.run_nix_flake_lock_robust", return_value=(True, ""))
+    @patch(
+        "flake_tidy.run_nixfmt",
+        side_effect=flake_tidy.NixfmtError("invalid Nix"),
+    )
+    def test_formatter_failure_restores_originals(
+        self, mock_fmt, mock_lock, default_config
+    ):
+        """#2488: a formatter/parse failure after the write must
+        restore the original flake.nix and flake.lock, not leave the
+        partially edited output in place."""
+        tmpdir = tempfile.mkdtemp(prefix="flake-tidy-multi-fmt-")
+        try:
+            lock_text = json.dumps(MULTI_LOCK)
+            with open(os.path.join(tmpdir, "flake.nix"), "w") as f:
+                f.write(MULTI_FLAKE_NIX)
+            with open(os.path.join(tmpdir, "flake.lock"), "w") as f:
+                f.write(lock_text)
+
+            proposals = flake_tidy.analyze_merge(
+                MULTI_LOCK, MULTI_FLAKE_NIX, default_config
+            )
+            assert len(proposals) == 2
+
+            applied, failed = flake_tidy.apply_merge(tmpdir, proposals)
+            assert applied == 0
+            assert failed == proposals
+            assert flake_tidy.read_flake_nix(tmpdir) == MULTI_FLAKE_NIX
+            with open(os.path.join(tmpdir, "flake.lock")) as f:
+                assert f.read() == lock_text
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 # -- Tests for the #2069 apply_merge timeout backout --
 
 import subprocess

@@ -519,6 +519,8 @@ in
       protoc-gen-go
       protoc-gen-go-grpc
       python3
+      # ./s and ./r stream Nix's internal-json events through nom when present.
+      nix-output-monitor
       bash
       # python39
       # python39Packages.virtualenv

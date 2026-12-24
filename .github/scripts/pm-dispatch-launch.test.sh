@@ -173,17 +173,32 @@ check "non-2xx error names the HTTP code" "$?"
 rc=$(run_launch STUB_TRANSIENT_FAILURES=1 STUB_TRANSIENT_HTTP_CODE=502)
 [ "$rc" -eq 0 ]; check "transient 502 retries and succeeds" "$?"
 [ "$(cat "$work/dispatch-count")" -eq 2 ]; check "transient 502 makes exactly one retry" "$?"
-grep -q 'attempt 1/4 failed (HTTP 502); retrying in 5s' "$work/err"
+grep -q 'attempt 1/6 failed (HTTP 502); retrying in 5s' "$work/err"
 check "transient retry logs its bounded backoff" "$?"
 [ "$(cat "$work/sleep")" = "5" ]; check "first retry delay is 5 seconds" "$?"
 
+# --- Cloudflare 530 (tunnel error 1033) is transient too (#2580) -------------
+rc=$(run_launch STUB_TRANSIENT_FAILURES=1 STUB_TRANSIENT_HTTP_CODE=530)
+[ "$rc" -eq 0 ]; check "transient 530 retries and succeeds" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 2 ]; check "transient 530 makes exactly one retry" "$?"
+grep -q 'attempt 1/6 failed (HTTP 530); retrying in 5s' "$work/err"
+check "transient 530 retry logs its bounded backoff" "$?"
+
+rc=$(run_launch STUB_TRANSIENT_FAILURES=6 STUB_TRANSIENT_HTTP_CODE=530)
+[ "$rc" -eq 1 ]; check "six transient 530 failures end with exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 6 ]; check "transient 530 failures stop at six attempts" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 530)' "$work/err"
+check "exhausted 530 retries preserve the final HTTP error" "$?"
+
 # --- transient retries are bounded -------------------------------------------
-rc=$(run_launch STUB_TRANSIENT_FAILURES=4 STUB_TRANSIENT_HTTP_CODE=502)
-[ "$rc" -eq 1 ]; check "four transient failures end with exit 1" "$?"
-[ "$(cat "$work/dispatch-count")" -eq 4 ]; check "transient failures stop at four attempts" "$?"
+rc=$(run_launch STUB_TRANSIENT_FAILURES=6 STUB_TRANSIENT_HTTP_CODE=502)
+[ "$rc" -eq 1 ]; check "six transient failures end with exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 6 ]; check "transient failures stop at six attempts" "$?"
 [ "$(cat "$work/sleep")" = "5
 15
-30" ]; check "transient retries use bounded backoff" "$?"
+30
+60
+120" ]; check "transient retries use bounded backoff" "$?"
 grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 502)' "$work/err"
 check "exhausted retries preserve the final HTTP error" "$?"
 
@@ -194,7 +209,9 @@ retry_key=$(head -n 1 "$work/idempotency-keys")
 [ "$(cat "$work/idempotency-keys")" = "$retry_key
 $retry_key
 $retry_key
-$retry_key" ]; check "all four attempts send the same Idempotency-Key" "$?"
+$retry_key
+$retry_key
+$retry_key" ]; check "all six attempts send the same Idempotency-Key" "$?"
 rc=$(run_launch)
 [ "$rc" -eq 0 ]; check "separate invocation succeeds" "$?"
 next_key=$(cat "$work/idempotency-keys")

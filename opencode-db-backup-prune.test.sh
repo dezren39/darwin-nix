@@ -421,6 +421,32 @@ printf '%s' "$out" | grep -q -- "--db-dir may be given only once" \
   || fail "repeated --db-dir rejection does not name the only-once rule: $out"
 ok "loose copies respect --max-age-days and --db-dir rejects repeats"
 
+# A newline inside --db-dir must not corrupt the loose candidate records
+# (#2527): the old mtime<TAB>path<NEWLINE> protocol split one candidate
+# into fragments, rm -f "removed" a truncated nonexistent path, and the
+# run reported a deletion while both real backups remained.
+NLDB="$WORK/db
+dir"; rm -rf "$NLDB"; mkdir -p "$NLDB"
+echo old > "$NLDB/opencode.db.bak-old"
+echo new > "$NLDB/opencode.db.bak-new"
+touch -t 202601010000 "$NLDB/opencode.db.bak-old"
+touch -t 202602010000 "$NLDB/opencode.db.bak-new"
+
+out="$(bash "$PRUNE" --dir "$WORK/no-such-dir" --db-dir "$NLDB" --keep 1 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] || fail "newline db-dir dry run exited $rc: $out"
+printf '%s' "$out" | grep -qF "would delete loose: $NLDB/opencode.db.bak-old" \
+  || fail "newline db-dir dry run did not list the exact oldest path: $out"
+[ -f "$NLDB/opencode.db.bak-old" ] || fail "newline db-dir dry run deleted a copy"
+ok "loose dry run prints the exact path when --db-dir contains a newline"
+
+out="$(bash "$PRUNE" --dir "$WORK/no-such-dir" --db-dir "$NLDB" --keep 1 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] || fail "newline db-dir apply exited $rc: $out"
+printf '%s' "$out" | grep -q "deleted 1 of 2 loose backup(s)" \
+  || fail "newline db-dir apply miscounted deletions: $out"
+[ -f "$NLDB/opencode.db.bak-old" ] && fail "newline db-dir apply left the old backup it claimed to delete"
+[ -f "$NLDB/opencode.db.bak-new" ] || fail "newline db-dir apply deleted the kept newest backup"
+ok "loose apply removes exactly the intended backup when --db-dir contains a newline"
+
 # Without --db-dir nothing outside the backup dir is touched: the real
 # database directory is never swept by an existing invocation.
 out="$(bash "$PRUNE" --dir "$WORK/no-such-dir" 2>&1)"; rc=$?

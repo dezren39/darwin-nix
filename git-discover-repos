@@ -38,6 +38,12 @@
 #
 #   Maintenance must run once per REAL repo: worktrees share the parent's object
 #   store, so running it per worktree repeats the same work N times.
+#
+# INTERNAL FRAMING (#2479): every internal stream (seed file, scan hits,
+# bare-candidate list, seen/queue/out files) is NUL-delimited, so a path
+# containing a newline -- valid in a Unix filename -- survives enumeration,
+# sorting, filtering and queueing intact instead of being split/lost by
+# line-oriented stages before the final output shaping runs.
 
 set -uo pipefail
 
@@ -395,7 +401,7 @@ case "$parent" in
   */.git/modules/*) exit 0 ;;
 esac
 if [ -d "$1" ] && [ -f "$parent/HEAD" ] && [ -d "$parent/refs" ]; then
-  printf "%s\n" "$parent" >> "$2"
+  printf "%s\0" "$parent" >> "$2"
 else
   exit 1
 fi
@@ -428,7 +434,7 @@ fi
   rm -f "$candidate_status_file" "$candidate_stderr_file"
 
   candidate_list="$(mktemp)"
-  LC_ALL=C sort -u "$BARE_CANDIDATES_FILE" > "$candidate_list"
+  LC_ALL=C sort -z -u "$BARE_CANDIDATES_FILE" > "$candidate_list"
 
   # Discovery pass: print artifact directories (pruned, as before) and every
   # other directory, plus .git files (worktree markers). Bare candidates are
@@ -440,9 +446,9 @@ fi
   stderr_file="$(mktemp)"
   outcome_enumerate "$status_file" "$stderr_file" -- \
     find -H "$1" ${DEPTH_ARGS[@]+"${DEPTH_ARGS[@]}"} \
-      \( "${PRUNE_EXPR[@]}" \) -prune -print -o \
-      -type d -print -o \
-      -name .git -print > "$hits_file"
+      \( "${PRUNE_EXPR[@]}" \) -prune -print0 -o \
+      -type d -print0 -o \
+      -name .git -print0 > "$hits_file"
 
   # Classify the sorted hit stream against the sorted candidate list (both
   # LC_ALL=C, so the cursor comparisons match the sort order). Output order
@@ -454,7 +460,7 @@ fi
     cand="" hit="" base="" root=""
     declare -a bare_roots=()
     exec 3< "$candidate_list"
-    IFS= read -r cand <&3 || cand=""
+    IFS= read -r -d '' cand <&3 || cand=""
     # Hot loop: one iteration per directory in the scan (hundreds of
     # thousands for a home directory). Hoist the loop-invariant work out:
     # the artifact-name test string (one join, not one per directory) and
@@ -463,10 +469,10 @@ fi
     artifact_set=" ${ALL_ARTIFACT_NAMES[*]} "
     has_candidates=0
     [ -s "$candidate_list" ] && has_candidates=1
-    LC_ALL=C sort -u "$hits_file" | while IFS= read -r hit; do
+    LC_ALL=C sort -z -u "$hits_file" | while IFS= read -r -d '' hit; do
       if [ "$has_candidates" = 1 ]; then
         while [ -n "$cand" ] && [[ "$cand" < "$hit" ]]; do
-          IFS= read -r cand <&3 || cand=""
+          IFS= read -r -d '' cand <&3 || cand=""
         done
       fi
       # Drop bare roots whose subtree is exhausted: every descendant of a
@@ -489,13 +495,13 @@ fi
       fi
       base="${hit##*/}"
       if [ "$base" = ".git" ]; then
-        printf '%s\n' "${hit%/.git}"
+        printf '%s\0' "${hit%/.git}"
         continue
       fi
       if [ "$hit" = "$cand" ]; then
-        printf '%s\n' "$hit"
+        printf '%s\0' "$hit"
         bare_roots+=("$hit")
-        IFS= read -r cand <&3 || cand=""
+        IFS= read -r -d '' cand <&3 || cand=""
         continue
       fi
       # The pre-candidate loop re-checked every hit with is_bare_repo; that
@@ -506,12 +512,12 @@ fi
       # rather than calling it: this runs once per scanned directory and the
       # function call itself cost as much as the stats on a large home.
       if [ -f "$hit/HEAD" ] && [ -d "$hit/objects" ] && [ -d "$hit/refs" ]; then
-        printf '%s\n' "$hit"
+        printf '%s\0' "$hit"
         bare_roots+=("$hit")
         continue
       fi
       case "$artifact_set" in
-        *" $base "*) printf '%s\n' "$hit" >> "$ARTIFACTS_FILE"; continue ;;
+        *" $base "*) printf '%s\0' "$hit" >> "$ARTIFACTS_FILE"; continue ;;
       esac
     done
     exec 3<&-
@@ -537,7 +543,7 @@ fi
       err_path="${err_path%%: *}"
       err_path="${err_path%\'}"
       err_path="${err_path%’}"
-      while IFS= read -r cand_path; do
+      while IFS= read -r -d '' cand_path; do
         if [ "$err_path" = "$cand_path" ]; then keep=0; break; fi
         case "$err_path" in "$cand_path"/*) keep=0; break ;; esac
       done < "$candidate_list"
@@ -568,9 +574,13 @@ trap 'rm -f "$SEEN_FILE" "$OUT_FILE" "$QUEUE_FILE" "$ARTIFACTS_FILE" "$BARE_CAND
 SEED_PHASE=1
 seen() {
   [ "$SEED_PHASE" = "1" ] && return 1
-  grep -qxF "$1" "$SEEN_FILE" 2>/dev/null
+  local _seen_rec
+  while IFS= read -r -d '' _seen_rec; do
+    [ "$_seen_rec" = "$1" ] && return 0
+  done < "$SEEN_FILE"
+  return 1
 }
-mark_seen() { printf '%s\n' "$1" >> "$SEEN_FILE"; }
+mark_seen() { printf '%s\0' "$1" >> "$SEEN_FILE"; }
 
 # classify PATH -> prints "repo" or "worktree", or nothing if neither
 classify() {
@@ -604,8 +614,8 @@ emit() {
   local kind="$1" path="$2"
   seen "$path" && return 0
   mark_seen "$path"
-  printf '%s\t%s\n' "$kind" "$path" >> "$OUT_FILE"
-  [ "$FOLLOW" = "1" ] && printf '%s\n' "$path" >> "$QUEUE_FILE"
+  printf '%s\t%s\0' "$kind" "$path" >> "$OUT_FILE"
+  [ "$FOLLOW" = "1" ] && printf '%s\0' "$path" >> "$QUEUE_FILE"
   return 0
 }
 
@@ -652,7 +662,7 @@ seed_auto() {
     d="${d%/}"
     if is_repo "$d"; then
       local c; c="$(canon "$d")"
-      printf '%s\n' "$c"
+      printf '%s\0' "$c"
       scan_deep "$c/.git"
       scan_deep "$c/.worktrees"
     fi
@@ -671,7 +681,7 @@ seed_path() {
   for p in "${PATHS[@]}"; do
     [ -d "$p" ] || { echo "git-discover-repos: not a directory: $p" >&2; failed=1; continue; }
     c="$(canon "$p")"
-    printf '%s\n' "$c"
+    printf '%s\0' "$c"
     scan_deep "$c" || failed=1
     scan_deep "$c/.git" || failed=1
     scan_deep "$c/.worktrees" || failed=1
@@ -718,7 +728,7 @@ if [ "$MODE" = "auto" ]; then
 else
   seed_path > "$SEED_FILE" || SEED_STATUS=$?
 fi
-sort -u "$SEED_FILE" | while IFS= read -r d
+sort -z -u "$SEED_FILE" | while IFS= read -r -d '' d
 do
   consider "$d"
 done
@@ -736,7 +746,7 @@ if [ "$FOLLOW" = "1" ]; then
     CURRENT="$(mktemp)"
     mv "$QUEUE_FILE" "$CURRENT"
     : > "$QUEUE_FILE"
-    while IFS= read -r d; do
+    while IFS= read -r -d '' d; do
       [ -d "$d" ] || continue
       # worktree -> the real repository backing it
       # A failed rev-parse must not read as "no common dir" (#1343):
@@ -791,7 +801,15 @@ if [ "$FOLLOW" = "1" ]; then
       fi
       while IFS= read -r line; do
         case "$line" in
-          worktree\ *) consider "${line#worktree }" ;;
+          worktree\ *)
+            _wt_path="${line#worktree }"
+            # git C-quotes paths with special characters (a newline
+            # becomes \n inside double quotes) in porcelain output;
+            # decode that framing or the path is never found (#2479).
+            case "$_wt_path" in
+              \"*\") _wt_path="$(printf '%b' "${_wt_path:1:${#_wt_path}-2}")" ;;
+            esac
+            consider "$_wt_path" ;;
         esac
       done < "$wt_file"
       rm -f "$wt_file" "$wt_err_file"
@@ -804,14 +822,18 @@ fi
 # Emit
 # ---------------------------------------------------------------------------
 filter_out() {
-  case "$FILTER" in
-    repos)     awk -F'\t' '$1=="repo"' ;;
-    bare)      awk -F'\t' '$1=="repo"' | while IFS=$'\t' read -r k pth; do
-                 [ -f "$pth/HEAD" ] && [ -d "$pth/objects" ] && printf '%s\t%s\n' "$k" "$pth"
-               done ;;
-    worktrees) awk -F'\t' '$1=="worktree"' ;;
-    *)         cat ;;
-  esac
+  # OUT_FILE records are NUL-delimited TYPE<TAB>PATH (#2479); filter in
+  # the same framing so a newline in PATH cannot split a record.
+  local rec k pth
+  while IFS= read -r -d '' rec; do
+    k="${rec%%$'\t'*}"; pth="${rec#*$'\t'}"
+    case "$FILTER" in
+      repos)     [ "$k" = "repo" ] && printf '%s\0' "$rec" ;;
+      bare)      if [ "$k" = "repo" ] && [ -f "$pth/HEAD" ] && [ -d "$pth/objects" ]; then printf '%s\0' "$rec"; fi ;;
+      worktrees) [ "$k" = "worktree" ] && printf '%s\0' "$rec" ;;
+      *)         printf '%s\0' "$rec" ;;
+    esac
+  done
 }
 
 if [ "$COUNT_ONLY" = "1" ]; then
@@ -820,9 +842,13 @@ if [ "$COUNT_ONLY" = "1" ]; then
   # below, so a record filter (--repos-only/--worktrees-only/--bare-only)
   # narrows the counts too (#1590). Previously this branch counted the
   # raw unfiltered OUT_FILE.
-  counts=$(sort -u "$OUT_FILE" | filter_out | awk -F'\t' '$1=="repo" { r++ } $1=="worktree" { w++ } END { printf "%d %d", r, w }')
-  r=${counts% *}
-  w=${counts#* }
+  r=0; w=0
+  while IFS= read -r -d '' _count_rec; do
+    case "${_count_rec%%$'\t'*}" in
+      repo) r=$((r + 1)) ;;
+      worktree) w=$((w + 1)) ;;
+    esac
+  done < <(sort -z -u "$OUT_FILE" | filter_out)
   echo "repos=$r worktrees=$w total=$((r + w))"
   if [ "$SEED_STATUS" -ne 0 ]; then
     exit "$SEED_STATUS"
@@ -830,12 +856,15 @@ if [ "$COUNT_ONLY" = "1" ]; then
   exit "${FOLLOW_STATUS:-0}"
 fi
 
-# --paths-only strips only the kind field: cut -f2- keeps every later
-# field, so a path containing a literal tab survives intact (#1921).
-# (cut -f2 alone truncated such paths at the tab while exiting 0.)
-sort -u "$OUT_FILE" | filter_out \
-  | if [ "$PATHS_ONLY" = "1" ]; then cut -f2-; else cat; fi \
-  | if [ "$PRINT0" = "1" ]; then tr '\n' '\0'; else cat; fi
+# --paths-only strips only the kind field: removing everything up to
+# the first tab keeps every later field, so a path containing a literal
+# tab survives intact (#1921). Records arrive NUL-delimited (#2479) and
+# are re-terminated here: NUL for --print0, newline otherwise (a path
+# containing a newline is only faithfully representable with --print0).
+sort -z -u "$OUT_FILE" | filter_out | while IFS= read -r -d '' rec; do
+  if [ "$PATHS_ONLY" = "1" ]; then rec="${rec#*$'\t'}"; fi
+  if [ "$PRINT0" = "1" ]; then printf '%s\0' "$rec"; else printf '%s\n' "$rec"; fi
+done
 
 # ---------------------------------------------------------------------------
 # Optional artifact sweep inside every discovered location
@@ -903,11 +932,12 @@ if [ -n "$FIND_SPEC" ]; then
   # checked: hits still print, the failure is named on stderr, and
   # FIND_STATUS joins the script's exit status below.
   FIND_STATUS=0
-  while IFS=$'\t' read -r _kind loc; do
+  while IFS= read -r -d '' _rec; do
+    loc="${_rec#*$'\t'}"
     [ -d "$loc" ] || continue
     hits_file="$(mktemp)"; find_err_file="$(mktemp)"
     find "$loc" ${DEPTH_ARGS[@]+"${DEPTH_ARGS[@]}"} \( -name .git -o -name .worktrees \) -prune -o \
-               -type d \( "${FIND_EXPR[@]}" \) -prune -print 2>"$find_err_file" > "$hits_file"
+               -type d \( "${FIND_EXPR[@]}" \) -prune -print0 2>"$find_err_file" > "$hits_file"
     sweep_status=$?
     if [ "$sweep_status" -ne 0 ]; then
       cat "$find_err_file" >&2
@@ -915,13 +945,13 @@ if [ -n "$FIND_SPEC" ]; then
       FIND_STATUS=1
     fi
     FOUND_REASON="" FOUND_STATUS=""
-    while IFS= read -r hit; do
+    while IFS= read -r -d '' hit; do
       reason_for "$hit"
       status_for "$hit"
       printf 'FOUND\t%s\t%s\t%s\n' "$FOUND_REASON" "$FOUND_STATUS" "$hit"
     done < "$hits_file"
     rm -f "$hits_file" "$find_err_file"
-  done < <(sort -u "$OUT_FILE")
+  done < <(sort -z -u "$OUT_FILE")
 fi
 
 # The seeding verdict is the script's verdict (#940): without this explicit

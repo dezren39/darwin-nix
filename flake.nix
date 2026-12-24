@@ -263,6 +263,8 @@ rec {
         # extraModules = [ ];
         # extraSpecialArgs = { };
       };
+      # Drewry's next Mac; all machine selection remains LocalHostName-driven.
+      YW20NCW40V = { };
     };
     # Default darwin system configuration shared by all hosts
     defaultDarwinSystem = {
@@ -400,11 +402,13 @@ rec {
               # restriction on this machine, including private/LAN/link-local
               # and metadata addresses. Scope the operator opt-in to OpenCode's
               # wrapper, never the interactive shell; no runtime fork is needed.
+              # macOS agent shells inherit Seatbelt, which rejects setuid /bin/ps.
+              # Use the same non-setuid BSD ps input as the managed-CLI check.
               makeShellWrapper ${pkgs.nodejs_24}/bin/node $out/bin/opencode \
                 --add-flags "$out/libexec/opencode-managed-cli.mjs" \
                 --set OPENCODE_MANAGED_CLI_TARGET "${opencode-unwrapped}/bin/opencode" \
                 --set OPENCODE_MANAGED_PS_BIN "${
-                  if pkgs.stdenv.isDarwin then "/bin/ps" else "${pkgs.procps}/bin/ps"
+                  if pkgs.stdenv.isDarwin then "${pkgs.ps}/bin/ps" else "${pkgs.procps}/bin/ps"
                 }" \
                 --set OPENCODE_CODEMODE_ALLOW_PRIVATE_NETWORK 1 \
                 --set TOOL_DEFINITIONS_DIR "${./tool-definitions}" \
@@ -517,6 +521,7 @@ rec {
           inherit pkgs;
           lib = pkgs.lib;
         };
+        darwin-switch = import ./pkgs/darwin-switch { inherit pkgs; };
         codedb = pkgs.callPackage ./pkgs/codedb/package.nix { };
         flake-tidy = import ./pkgs/flake-tidy { inherit pkgs; };
         twg-cli = pkgs.callPackage ./pkgs/twg-cli/package.nix { };
@@ -602,6 +607,48 @@ rec {
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               pytest -q -p no:cacheprovider
+              touch $out
+            '';
+        atuin-zsh-init-tests =
+          let
+            programs =
+              (import ./homePrograms.nix {
+                inherit inputs pkgs;
+                system = pkgs.stdenv.hostPlatform.system;
+              }).programs;
+            snippet = import ./atuin-zsh-init.nix {
+              inherit (pkgs) lib;
+              package = programs.atuin.package;
+              flags = programs.atuin.flags;
+            };
+            snippetFile = pkgs.writeText "atuin-zsh-init" snippet;
+          in
+          assert !programs.atuin.enableZshIntegration;
+          # Regex comparison cannot carry store context. Only this assertion
+          # drops it; the production init and snippetFile still root Atuin.
+          assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext snippet) (
+            builtins.unsafeDiscardStringContext programs.zsh.initContent
+          );
+          pkgs.runCommandLocal "atuin-zsh-init-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.zsh
+              ];
+              passthru = {
+                inherit snippet;
+                atuinPackage = programs.atuin.package;
+                zshPackage = pkgs.zsh;
+              };
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+              export XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state"
+              export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_DIRS="$HOME/config-dirs" XDG_DATA_DIRS="$HOME/data-dirs"
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS"
+              python3 ${./atuin-zsh-init.test.py} ${snippetFile} ${pkgs.zsh}/bin/zsh ${programs.atuin.package}/bin/atuin
               touch $out
             '';
         # #1873: tests/fmt-tidy-propagation.sh is the hermetic regression
@@ -741,126 +788,28 @@ rec {
               bash tests/workflow-dispatch-timeouts.sh
               touch $out
             '';
-        # #1149: simple-rebuild.test.sh pins simple-rebuild.sh's
-        # mode-flag parser -- --build-only with --activate-only in
-        # either order and a repeated --activate-only exit 2 naming
-        # the flags instead of silently last-winning across the
-        # no-sudo/sudo privilege split, and valid invocations parse
-        # exactly as before. The suite extracts the real parser
-        # segment from the script and runs it under zsh (the script's
-        # interpreter), so it needs zsh but no build/activation.
-        simple-rebuild-tests =
-          pkgs.runCommandLocal "simple-rebuild-tests"
+        # Replaces shell-function extraction tests with the actual Python
+        # controller: parser/privilege ordering, fresh result, both pipeline
+        # statuses, token privacy, locks, replacement refusal and CLI wrappers.
+        darwin-switch-tests =
+          pkgs.runCommandLocal "darwin-switch-tests"
             {
               nativeBuildInputs = [
+                pkgs.python3
                 pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
-                # agent_answers isolates each cmd: probe in its own process
-                # group via perl setpgrp (#2221); perl is stock macOS on the
-                # laptop, but the sandbox needs it provided explicitly.
-                pkgs.perl
-              ]
-              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
-            }
-            ''
-              cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild.test.sh} simple-rebuild.test.sh
-              mkdir -p lib
-              cp ${./lib/test-harness.sh} lib/test-harness.sh
-              chmod u+w simple-rebuild.sh simple-rebuild.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./simple-rebuild.test.sh
-              touch $out
-            '';
-        # #2030: simple-rebuild-phase-build.test.sh pins phase_build's
-        # staleness guard -- a zero-exit build that leaves an old ./result
-        # is rejected, and only a link this build wrote is recorded. It
-        # extracts the real phase_build and stubs nix, so it needs no build.
-        simple-rebuild-phase-build-tests =
-          pkgs.runCommandLocal "simple-rebuild-phase-build-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
               ];
             }
             ''
+              mkdir -p scripts "$TMPDIR/home"
+              cp ${./scripts/darwin_switch.py} scripts/darwin_switch.py
+              cp ${./scripts/darwin_switch_root.py} scripts/darwin_switch_root.py
+              cp ${./scripts/darwin_switch.test.py} scripts/darwin_switch.test.py
               cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild-phase-build.test.sh} simple-rebuild-phase-build.test.sh
-              mkdir -p lib
-              cp ${./lib/test-harness.sh} lib/test-harness.sh
-              chmod u+w simple-rebuild.sh simple-rebuild-phase-build.test.sh
+              cp ${./rebuild.sh} rebuild.sh
+              ln -s simple-rebuild.sh s
+              ln -s rebuild.sh r
               export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./simple-rebuild-phase-build.test.sh
-              touch $out
-            '';
-        # #2052: simple-rebuild-token-race.test.sh pins
-        # refresh_nix_access_token()'s per-invocation temp file -- overlapping
-        # refreshes each exit 0 with an atomic single-line result and no temp
-        # debris, where the old shared temp path aborted colliding rebuilds
-        # under set -e. The suite extracts the real function from the script
-        # and runs it under zsh (the script's interpreter), so it needs zsh
-        # but no build/activation.
-        simple-rebuild-token-race-tests =
-          pkgs.runCommandLocal "simple-rebuild-token-race-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
-              ];
-            }
-            ''
-              cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild-token-race.test.sh} simple-rebuild-token-race.test.sh
-              mkdir -p lib
-              cp ${./lib/test-harness.sh} lib/test-harness.sh
-              chmod u+w simple-rebuild.sh simple-rebuild-token-race.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./simple-rebuild-token-race.test.sh
-              touch $out
-            '';
-        # #1864: simple-rebuild-staging.test.sh pins simple-rebuild.sh's
-        # scoped staging -- a valid run registers only the new flake
-        # inputs a tracked file references (intent-to-add, removed
-        # before any commit) and never stages unrelated tracked edits
-        # or untracked files, in normal and --no-commit modes. The
-        # suite drives the real script in a disposable repo, with the
-        # nix build invocation redirected to a stub that probes the
-        # flake's view with the real nix (the #1852 precedent).
-        simple-rebuild-staging-tests =
-          pkgs.runCommandLocal "simple-rebuild-staging-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
-                pkgs.git
-                pkgs.nix
-              ];
-            }
-            ''
-              cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild-staging.test.sh} simple-rebuild-staging.test.sh
-              chmod u+w simple-rebuild.sh simple-rebuild-staging.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              bash ./simple-rebuild-staging.test.sh
+              python3 -I scripts/darwin_switch.test.py
               touch $out
             '';
         # #1804: install-determinate-nix.test.sh pins
@@ -1038,12 +987,18 @@ rec {
             # the Nix build sandbox; nixpkgs' pkgs.ps (adv_cmds) is a non-setuid
             # store binary that supports `-p <pid> -o args=`.
             psPkg = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.ps else pkgs.procps;
+            # Inspect the evaluated production recipe without building all of
+            # OpenCode just to test ps. psPkg remains an explicit runtime input.
+            managedWrapperRecipe = pkgs.writeText "opencode-managed-wrapper-recipe" (
+              builtins.unsafeDiscardStringContext (mkPackages pkgs).opencode.drvAttrs.buildCommand
+            );
           in
           pkgs.runCommandLocal "orphaned-node-suites-tests"
             {
               nativeBuildInputs = [
                 pkgs.nodejs_24
                 psPkg
+                pkgs.python3
               ];
               src = inputs.self;
             }
@@ -1052,13 +1007,20 @@ rec {
               cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
               cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
               cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
+              cp $src/opencode-global.jsonc $src/opencode-pool-levels.test.mjs $src/opencode-managed-ps.test.py ./
               chmod -R u+w scripts .agents opencode-managed-cli.mjs opencode-managed-cli.test.mjs
               export HOME="$TMPDIR/home"
+              export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+              export XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state"
+              export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_DIRS="$HOME/config-dirs" XDG_DATA_DIRS="$HOME/data-dirs"
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
               export OPENCODE_MANAGED_PS_BIN="${psPkg}/bin/ps"
-              mkdir -p "$HOME"
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS"
               node scripts/skill-trigger-eval.test.mjs
               node .agents/skills/delegate/scripts/pools.test.mjs
               node --test opencode-managed-cli.test.mjs
+              node --test opencode-pool-levels.test.mjs
+              python3 opencode-managed-ps.test.py ${managedWrapperRecipe} "${psPkg}/bin/ps"
               touch $out
             '';
         # #472: opencode-db-pids.test.sh (the #467 regression test for the
@@ -1780,15 +1742,8 @@ rec {
               bash ./help-extra-args.test.sh
               touch $out
             '';
-        # #1190: rebuild-backup-zed.test.sh drives the real
-        # rebuild.sh and backup-zed.sh under zsh (their interpreter)
-        # -- PR #1169 added their no-argument guards alongside
-        # full-clean.sh's (removed 2026-12-08), but only the bash script got a test. The
-        # suite stubs git/nix/simple-rebuild.sh for rebuild.sh and
-        # uses a fixture HOME for backup-zed.sh, pinning --help/-h
-        # (exit 0, usage, no side effects), unknown arguments
-        # (exit 2, argument named, no side effects), and no-argument
-        # controls for both scripts.
+        # Zed backup regressions remain independent; rebuild coverage migrated
+        # to darwin-switch-tests rather than testing removed shell functions.
         rebuild-backup-zed-tests =
           pkgs.runCommandLocal "rebuild-backup-zed-tests"
             {
@@ -1810,43 +1765,6 @@ rec {
               mkdir -p "$HOME"
               export HARNESS_CHECK=1
               bash ./rebuild-backup-zed.test.sh
-              touch $out
-            '';
-        # #1852: rebuild-staging.test.sh is the regression test for
-        # the #1812 data-safety invariant (a rebuild must not stage
-        # unrelated work from the checkout). It passed manually but
-        # was referenced by nothing, so a future change could silently
-        # reintroduce the staging behavior. The suite copies the real
-        # rebuild.sh into a fixture git repo, stubs simple-rebuild.sh
-        # and the flake-update invocation, and pins that the tracked
-        # edits and the untracked file stay unstaged. The build
-        # sandbox has no /usr/bin/env, so the staged scripts are
-        # rewritten to store interpreters (the #1873 pattern:
-        # patchShebangs for the copied scripts, sed for the test
-        # file, whose runtime-generated simple-rebuild.sh stub also
-        # carries an env shebang; the repo files are untouched).
-        rebuild-staging-tests =
-          pkgs.runCommandLocal "rebuild-staging-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gnused
-                pkgs.diffutils
-                pkgs.git
-              ];
-              src = inputs.self;
-            }
-            ''
-              cp $src/rebuild.sh $src/simple-rebuild.sh $src/rebuild-staging.test.sh ./
-              chmod u+w ./rebuild.sh ./simple-rebuild.sh ./rebuild-staging.test.sh
-              patchShebangs ./rebuild.sh ./simple-rebuild.sh
-              sed -i "s|#!/usr/bin/env bash|#!${pkgs.bash}/bin/bash|g" ./rebuild-staging.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              bash ./rebuild-staging.test.sh
               touch $out
             '';
         # #940: git-discover-repos.test.sh drives the real
@@ -2278,6 +2196,28 @@ rec {
             }
             ''
               bash $src/tests/exec-bit-conformance.sh $src
+              touch $out
+            '';
+        # #2480: regression fixtures for the exec-bit guard itself —
+        # a dropped bit on the extensionless git-discover-repos and a
+        # tracked executable missing from the manifest must both fail
+        # the guard. The suite builds scratch git repos under its
+        # harness root, so it needs git and coreutils alongside bash.
+        exec-bit-conformance-tests =
+          pkgs.runCommandLocal "exec-bit-conformance-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.git
+              ];
+              src = inputs.self;
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash $src/tests/exec-bit-conformance.test.sh
               touch $out
             '';
         # #659: opencode-prune-report.test.sh extracts the real report
@@ -3297,6 +3237,10 @@ rec {
         adopt = {
           type = "app";
           program = "${selfPkgs.adopt}/bin/adopt";
+        };
+        darwin-switch = {
+          type = "app";
+          program = "${selfPkgs.darwin-switch}/bin/darwin-switch";
         };
         mcpx = {
           type = "app";

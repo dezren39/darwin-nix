@@ -1110,7 +1110,208 @@ run_manager $(base_env)
   && ok "normal handover: active Core absent from DB holders (only drainer holds DB) refused" \
   || fail "active absent rc=$rc: $out"
 
-# === 8R. Adopted Core ownership vs managed-process registry (#2582 checkbox 4) ==
+# === 8. ps_single inspection-error contract (#2582) =========================
+# Ambiguous ps results must never prove a worker is gone. Only the clean
+# rc=1 / no-output case may return None ("gone"); every other failure mode
+# and every ambiguous success output (empty, malformed, wrong-pid row) must
+# raise, keeping the exact original exit-code distinctions observable.
+PS1_STUB="$SIM/bin/ps-single-stub"
+PS1_MODE="$SIM/ps-single-mode"
+cat >"$PS1_STUB" <<EOF
+#!$BASH_BIN
+mode="\$(cat "$PS1_MODE")"
+case "\$mode" in
+  gone) exit 1 ;;
+  rc1-stderr) echo "ps: transient inspection error" >&2; exit 1 ;;
+  rc2) echo "ps: permission denied" >&2; exit 2 ;;
+  rc0-malformed) echo "this is not a ps row"; exit 0 ;;
+  rc0-empty) exit 0 ;;
+  rc0-wrongpid) echo "999999 1 $MY_UID Tue Dec 15 10:00:00 2026 /bin/other serve"; exit 0 ;;
+  rc0-extra) echo "4242 1 $MY_UID Tue Dec 15 10:00:00 2026 /bin/fake serve"; echo "garbage"; exit 0 ;;
+  rc0-valid) echo "4242 1 $MY_UID Tue Dec 15 10:00:00 2026 /bin/fake serve"; exit 0 ;;
+  *) echo "unknown stub mode: \$mode" >&2; exit 3 ;;
+esac
+EOF
+chmod +x "$PS1_STUB"
+
+ps1_check() { # mode expected-outcome-prefix label
+  printf '%s' "$1" >"$PS1_MODE"
+  if "$PYTHON3" -I - "$MANAGER_SCRIPT" "$PS1_STUB" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("barrier", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    res = mod.ps_single({"ps": sys.argv[2]}, 4242)
+    outcome = "none" if res is None else f"row:{res['pid']}:{res['args']}"
+except RuntimeError as exc:
+    outcome = f"raise:{exc}"
+print(outcome)
+sys.exit(0 if outcome.startswith(sys.argv[3]) else 1)
+PY
+  then
+    ok "ps_single $3"
+  else
+    fail "ps_single $3"
+  fi
+}
+
+ps1_check gone "none" "clean rc=1/no-output proves gone (None)"
+ps1_check rc1-stderr "raise:" "rc=1 with stderr raises (not proof of gone)"
+ps1_check rc2 "raise:" "exit-2/permission failure raises"
+ps1_check rc0-malformed "raise:" "rc=0 malformed output raises (not proof of gone)"
+ps1_check rc0-empty "raise:" "rc=0 empty output raises (not proof of gone)"
+ps1_check rc0-wrongpid "raise:" "rc=0 row for a different pid raises (not proof of gone)"
+ps1_check rc0-extra "raise:" "rc=0 matching row plus extra output raises"
+ps1_check rc0-valid "row:4242:/bin/fake serve" "rc=0 matching identity row returns the record"
+
+# === 9. Loaded-image executable evidence (#2582) ============================
+# prove_expected_executable must trust the kernel-loaded image, not argv:
+# a selected path spoofed into another process's command line must NOT
+# establish the selected build, and lookup failures (ESRCH, unreadable
+# identity) must raise rather than silently pass or fail by default.
+PIDPATH_STUB="$SIM/bin/pidpath-stub"
+PIDPATH_MODE="$SIM/pidpath-mode"
+cat >"$PIDPATH_STUB" <<EOF
+#!$BASH_BIN
+mode="\$(cat "$PIDPATH_MODE")"
+case "\$mode" in
+  old-image) echo "$SIM/core-v1/bin/opencode"; exit 0 ;;
+  selected-image) echo "$SIM/core-v2/bin/opencode"; exit 0 ;;
+  multiline) echo "$SIM/core-v2/bin/opencode"; echo "$SIM/core-v1/bin/opencode"; exit 0 ;;
+  esrch) exit 1 ;;
+  unreadable) echo "pidpath: operation not permitted" >&2; exit 2 ;;
+  *) echo "unknown stub mode: \$mode" >&2; exit 3 ;;
+esac
+EOF
+chmod +x "$PIDPATH_STUB"
+
+prove_check() { # mode args expected label
+  printf '%s' "$1" >"$PIDPATH_MODE"
+  if "$PYTHON3" -I - "$MANAGER_SCRIPT" "$PIDPATH_STUB" "$2" "$SIM/core-v2/bin/opencode" "$3" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("barrier", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+helper, args, expected_exe, expect = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+if expect in ("fallback-true", "fallback-false"):
+    if sys.platform == "darwin":
+        print("skip")
+        sys.exit(0)
+    cfg = {"pidpath": ""}
+    want = expect == "fallback-true"
+    try:
+        got = mod.prove_expected_executable(cfg, 4242, args, expected_exe, "")
+        outcome = "true" if got else "false"
+    except RuntimeError as exc:
+        outcome = f"raise:{exc}"
+    print(outcome)
+    sys.exit(0 if outcome == ("true" if want else "false") else 1)
+cfg = {"pidpath": helper}
+try:
+    got = mod.prove_expected_executable(cfg, 4242, args, expected_exe, "")
+    outcome = "true" if got else "false"
+except RuntimeError as exc:
+    outcome = f"raise:{exc}"
+print(outcome)
+sys.exit(0 if outcome.startswith(expect) else 1)
+PY
+  then
+    ok "loaded-image $4"
+  else
+    fail "loaded-image $4"
+  fi
+}
+
+prove_check old-image "$SIM/core-v2/bin/opencode serve --port 49999" "false" "spoofed selected path in argv + old loaded image -> refused"
+prove_check selected-image "/bin/unrelated serve --port 49999" "true" "actual selected loaded image (unrelated argv) -> accepted"
+prove_check esrch "$SIM/core-v2/bin/opencode serve" "raise:" "ESRCH loaded-image lookup raises"
+prove_check multiline "$SIM/core-v2/bin/opencode serve" "raise:" "multi-line helper output raises"
+prove_check unreadable "$SIM/core-v2/bin/opencode serve" "raise:" "unreadable process identity raises"
+prove_check none "$SIM/core-v2/bin/opencode serve" "fallback-true" "no native source: cmdline fallback accepts selected argv0"
+prove_check none "/bin/other serve" "fallback-false" "no native source: cmdline fallback refuses other argv0"
+
+# === 10. Worker evidence survives failed-pause retries (#2582) ===============
+# First pause times out because the worker tree survives bootout; the
+# (pid, process-birth) identities must be persisted in PAUSED before
+# bootout so the retry — with the LaunchAgent already unloaded, so fresh
+# discovery finds nobody — still refuses quiescence until the actual
+# worker exits. A reused pid with a different birth must NOT be blamed.
+init_ordinary_state
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["keep_workers_after_bootout"] = True
+st["db_holders"] = [2001]  # isolate the tracked-worker path from DB holders
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-retry --wait-seconds 1)
+run_manager $(base_env)
+persist_ok=0
+if [ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ]; then
+  if "$PYTHON3" -I - "$SIM/barrier-state/PAUSED" "$WORKER_LSTART" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+workers = {(w["pid"], w["lstart"]) for w in m.get("workers", [])}
+assert (3001, sys.argv[2]) in workers and (3002, sys.argv[2]) in workers, m.get("workers")
+PY
+  then
+    persist_ok=1
+  fi
+fi
+[ "$persist_ok" -eq 1 ] \
+  && ok "failed pause persists worker (pid, birth) evidence in PAUSED before timing out" \
+  || fail "worker evidence not persisted rc=$rc: $out"
+
+# Retry: job already unloaded -> fresh discovery sees no workers; the
+# persisted evidence alone must still block quiescence.
+MGR_ARGS=(pause --source test-worker-retry --wait-seconds 1)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'pid=3001' \
+  && ok "retry with unloaded LaunchAgent still blocks on persisted orphan worker" \
+  || fail "retry lost the orphan worker rc=$rc: $out"
+
+# Orphan actually exits -> retry reports quiescence and completes.
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["procs"] = [p for p in st["procs"] if p["pid"] not in (3001, 3002)]
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-retry --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] \
+  && ok "retry completes once the persisted orphan worker has actually exited" \
+  || fail "retry did not complete after worker exit rc=$rc: $out"
+
+# PID reuse: same pid, different process birth is a different process and
+# must not block (or be blamed for) the original worker.
+init_ordinary_state
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["keep_workers_after_bootout"] = True
+st["db_holders"] = [2001]
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-reuse --wait-seconds 1)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] || fail "reuse setup pause should time out rc=$rc: $out"
+"$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+for p in st["procs"]:
+    if p["pid"] in (3001, 3002):
+        p["lstart"] = "Wed Dec 16 09:55:00 2026"
+json.dump(st, open(sys.argv[1], "w"))
+PY
+MGR_ARGS=(pause --source test-worker-reuse --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] \
+  && ok "reused pid with a different process birth is not blamed for the original worker" \
+  || fail "pid reuse wrongly blocked pause rc=$rc: $out"
+
+# === 11. Adopted Core ownership vs managed-process registry (#2582 checkbox 4) ==
 # ppid=1 alone must NOT prove Chamber ownership: an orphaned Core is accepted
 # only when managed-opencode/<pid>.json names the ACTUAL live launchd Chamber
 # (ownerPid) with matching process-birth identity where the record carries it.

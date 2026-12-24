@@ -14,11 +14,11 @@ BASE = datetime.datetime(2026, 12, 24, tzinfo=datetime.timezone.utc)
 BASE_MS = int(BASE.timestamp() * 1000)
 
 
-def run_audit(rows):
+def run_audit(rows, marker_offset_ms=0):
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         log = root / "opencode.log"
-        stamp = BASE.isoformat().replace("+00:00", "Z")
+        stamp = (BASE + datetime.timedelta(milliseconds=marker_offset_ms)).isoformat().replace("+00:00", "Z")
         log.write_text(
             f'timestamp={stamp} message="warming session" sessionID=s1\n'
         )
@@ -62,10 +62,10 @@ class WarmingAuditTest(unittest.TestCase):
 
     def test_known_long_gap_still_counts_beyond_natural(self):
         report = run_audit([
-            row("prev", -600_000, -590_000, "a0"),
-            row("warm", 1000, 1500, None),
-            row("next", 3000, 4000, "a2", cache_read=5),
-        ])
+            row("prev", 0, 10_000, "a0"),
+            row("warm", 401_000, 401_500, None),
+            row("next", 410_000, 411_000, "a2", cache_read=5),
+        ], marker_offset_ms=400_000)
         self.assertEqual(
             report["cached_primary_with_warm_and_gap_over_5m_candidates"]["requests"], 1)
 

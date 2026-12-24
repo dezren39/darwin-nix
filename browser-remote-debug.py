@@ -126,8 +126,15 @@ def browser_running_reason(user_data_dir):
             return f"SingletonLock held by host {host}"
         if not pid_str.isascii() or not pid_str.isdigit():
             return f"unrecognized SingletonLock pid ({pid_str!r})"
-        pid = int(pid_str)
-        if pid > 0 and _pid_alive(pid):
+        # Oversized pid (#2722): int() itself raises past the digit cap
+        # and os.kill raises OverflowError past C long -- both used to
+        # surface as a browser FAILED instead of this conservative
+        # unrecognized-lock skip. pid 0 is not a process either.
+        digits = pid_str.lstrip("0")
+        if not digits or len(digits) > 10 or int(digits) > 2147483647:
+            return f"unrecognized SingletonLock pid ({pid_str!r})"
+        pid = int(digits)
+        if _pid_alive(pid):
             return f"SingletonLock held by live pid {pid}"
 
     return None

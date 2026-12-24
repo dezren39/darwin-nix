@@ -101,6 +101,7 @@ case "$1" in
       subsequence) printf 'google-chrome-canary\nvisual-studio-code-insiders\n' ;;
       pipe-artifact) printf 'alpha\n' ;;
       info-fail|info-garbage) echo "foo" ;;
+      info-partial) printf 'foo\nbar\n' ;;
       empty) : ;;
       failing) echo "Error: brew is broken" >&2; exit 1 ;;
     esac
@@ -114,6 +115,7 @@ case "$1" in
       subsequence) printf '%s' '{"casks":[{"token":"google-chrome-canary","artifacts":[{"app":["Google Chrome Canary.app"]}]},{"token":"visual-studio-code-insiders","artifacts":[{"app":["Visual Studio Code - Insiders.app"]}]}]}' ;;
       info-fail) echo "Error: brew info is broken" >&2; exit 1 ;;
       info-garbage) printf '%s' 'this is not json' ;;
+      info-partial) printf '%s' '{"casks":[{"token":"foo","artifacts":[{"app":["Foo.app"]}]}]}' ;;
       *) echo "brew stub: info must not run in mode $STUB_BREW_MODE" >&2; exit 1 ;;
     esac
     ;;
@@ -323,6 +325,14 @@ expect_rc "unparseable brew info exits 1" 1
 check "unparseable brew info names the step on stderr" \
   grep -q "brew info" "$TMP_ROOT/err"
 check "unparseable brew info reports no findings" \
+  bash -c "! grep -qx -e foo -e bar '$TMP_ROOT/out'"
+
+# --- #2720: partial brew info is a loud enumeration failure ------------------
+run_search info-partial
+expect_rc "partial brew info exits 1" 1
+check "partial brew info names the step on stderr" \
+  grep -q "brew info" "$TMP_ROOT/err"
+check "partial brew info reports no findings" \
   bash -c "! grep -qx -e foo -e bar '$TMP_ROOT/out'"
 
 # --- missing brew: same exit-1 path ------------------------------------------

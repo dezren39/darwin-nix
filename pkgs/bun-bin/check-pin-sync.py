@@ -55,7 +55,12 @@ def workflow_bun_version(root: Path) -> str | None:
     )
     if match is None:
         return None
-    return next(group for group in match.groups() if group is not None)
+    version = next(group for group in match.groups() if group is not None)
+    # A quoted empty/whitespace pin (or one containing whitespace) is
+    # malformed, not drift (#2721) -- same class as the hashes side.
+    if not version.strip() or any(ch.isspace() for ch in version):
+        raise ValueError(f"'bun-version' must be a non-empty version, got {version!r}")
+    return version
 
 
 def hashes_bun_version(root: Path) -> str | None:
@@ -72,6 +77,13 @@ def hashes_bun_version(root: Path) -> str | None:
         raise ValueError(
             f"'version' must be a string, got {type(version).__name__}"
         )
+    # Empty/whitespace-only (or whitespace-bearing) string version is
+    # malformed input, not drift (#2721): exit 2 via main(), matching
+    # sibling check-tool-pins' non-empty rule. Null keeps exit 1.
+    if isinstance(version, str) and (
+        not version.strip() or any(ch.isspace() for ch in version)
+    ):
+        raise ValueError(f"'version' must be a non-empty version, got {version!r}")
     return version
 
 
@@ -125,6 +137,8 @@ def main() -> int:
         # guard above does not catch it (the hashes read below is
         # covered only because its ValueError branch catches it).
         return invocation_error(f"{root / WORKFLOW}: not valid UTF-8: {exc}")
+    except ValueError as exc:
+        return invocation_error(f"{root / WORKFLOW}: invalid pin: {exc}")
     try:
         hashes_version = hashes_bun_version(root)
     except OSError as exc:

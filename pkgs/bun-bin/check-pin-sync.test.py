@@ -192,6 +192,21 @@ def main():
                 f"(stderr={result.stderr!r})",
             )
 
+        # Empty/whitespace versions (#2721): malformed, exit 2, not drift.
+        for name, kwargs in (
+            ("empty-hashes", {"hashes_version": ""}),
+            ("space-hashes", {"hashes_version": " "}),
+            ("space-workflow", {"workflow_line": '        bun-version: " "\n'}),
+        ):
+            d = os.path.join(tmp, name)
+            seed_root(d, **kwargs)
+            result = run("--repo-root", d)
+            check(
+                f"{name} version exits 2 (malformed, not drift)",
+                result.returncode == 2 and "out of sync" not in result.stderr,
+                f"(rc={result.returncode}, stderr={result.stderr!r})",
+            )
+
         # Null hashes version: the deliberate pre-existing behaviour --
         # hashes_version is None, so the could-not-read branch reports
         # exit 1. Pinned here so the choice is documented, not drifted

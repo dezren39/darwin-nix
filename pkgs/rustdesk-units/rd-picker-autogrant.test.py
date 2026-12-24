@@ -101,7 +101,23 @@ for name, picker in (
                     "workspace": {"id": 5}}),
         ("inf-size", {"pid": 4242, "at": [100, 100],
                       "size": [math.inf, 300],
-                      "workspace": {"id": 5}})):
+                      "workspace": {"id": 5}}),
+        # Case 6 (#2832): malformed workspace -- a non-object raised
+        # AttributeError and a non-int id raised/misbehaved in
+        # goto_ws(), both before backoff was stamped.
+        ("workspace-string", {"pid": 4242, "at": [100, 100],
+                              "size": [400, 300], "workspace": "5"}),
+        ("workspace-null", {"pid": 4242, "at": [100, 100],
+                            "size": [400, 300], "workspace": None}),
+        ("workspace-id-string", {"pid": 4242, "at": [100, 100],
+                                 "size": [400, 300],
+                                 "workspace": {"id": "5"}}),
+        ("workspace-id-float", {"pid": 4242, "at": [100, 100],
+                                "size": [400, 300],
+                                "workspace": {"id": 5.0}}),
+        ("workspace-id-bool", {"pid": 4242, "at": [100, 100],
+                               "size": [400, 300],
+                               "workspace": {"id": True}})):
     calls = []
     mod.ydotool = lambda *a: calls.append(a) or True
     mod.active_ws = lambda: 5

@@ -187,16 +187,23 @@ def grant(picker):
             f"size={size!r}; not clicking")
         return False
     x, y = at; w, h = size
-    ws = picker.get("workspace", {}).get("id")
+    # Same class for the workspace (#2832): a non-object workspace
+    # raised AttributeError on .get, and a string/float/bool id raised
+    # or misbehaved in goto_ws() -- both before handled[pid] was
+    # stamped, so main() retried every tick. Only an int id (bool is
+    # not one) is a workspace; anything else is a failed attempt.
+    ws_obj = picker.get("workspace")
+    ws = ws_obj.get("id") if isinstance(ws_obj, dict) else None
+    if not isinstance(ws, int) or isinstance(ws, bool):
+        log(f"grant ABORT - malformed picker workspace "
+            f"{picker.get('workspace')!r}; not clicking")
+        return False
     log(f"picker pid={pid} rect=({x},{y},{w}x{h}) ws={ws} - granting")
     # Never click blind (#2092): the click coordinates only make sense
     # on the picker's workspace, so both workspaces must be known and
     # any needed switch must be CONFIRMED before the first click --
     # calibrate() included, since it too sends a mousemove. Aborting
     # here sends zero clicks.
-    if ws is None:
-        log("grant ABORT - picker workspace unknown; not clicking")
-        return False
     cur = active_ws()
     if cur is None:
         log("grant ABORT - current workspace unknown; not clicking")

@@ -212,3 +212,29 @@ test("malformed config shapes refuse by name, never crash (#2757)", (t) => {
   assert.match(r.stderr, /malformed config/);
   assert.doesNotMatch(r.stderr, /TypeError/);
 });
+
+test("a leg repeated across pools keeps each occurrence's own note (#2831)", (t) => {
+  const { dir, run } = fixture(t);
+  writeFileSync(
+    join(dir, "dup.jsonc"),
+    `{
+      "model": "test/leaf",
+      "experimental": { "model_routes": {
+        "leaf": { "targets": ["test/leaf"] },
+        "small": { "targets": [
+          "opencode-route/leaf#low" // AA 10 @ 1 min
+        ] },
+        "scout": { "targets": [
+          "opencode-route/leaf#low" // AA 99 @ 9 min
+        ] }
+      } }
+    }`,
+  );
+  const r = run("dup.jsonc");
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const smallAt = r.stdout.indexOf("AA 10 @ 1 min");
+  const scoutAt = r.stdout.indexOf("AA 99 @ 9 min");
+  assert.ok(smallAt >= 0, r.stdout);
+  assert.ok(scoutAt > smallAt, r.stdout);
+  assert.equal(r.stdout.split("AA 99").length - 1, 1, r.stdout);
+});

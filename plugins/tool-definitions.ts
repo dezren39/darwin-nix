@@ -11,7 +11,10 @@ import { join } from "node:path"
 // Resolved from $HOME rather than import.meta.dir: this file is symlinked into
 // ~/.config/opencode/plugin/, and symlink resolution differs by runtime.
 // TOOL_DEFINITIONS_DIR exists only so the port can be tested in isolation.
-const DIR = process.env.TOOL_DEFINITIONS_DIR ?? join(homedir(), ".config", "nix", "tool-definitions")
+// An empty value is unset, not a directory (#2833): ?? kept "", so
+// readdirSync("") threw into load()'s outer catch and every override
+// silently disappeared.
+const DIR = process.env.TOOL_DEFINITIONS_DIR || join(homedir(), ".config", "nix", "tool-definitions")
 
 const ALIASES: Record<string, string> = { bash: "shell", task: "subagent" }
 

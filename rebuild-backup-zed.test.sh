@@ -481,6 +481,32 @@ else
   check_no_zed_leftovers "concurrent runs leave no lock or temporary files"
 fi
 
+# --- backup-zed.sh: missing / non-directory .zed (#2715) ---------------------
+# The lock mkdir can never succeed when .zed is absent or a regular
+# file, and the wait loop is unbounded, so both shapes used to hang
+# forever. Missing .zed is created and the backup proceeds; a regular
+# file at .zed exits 1 promptly, naming the path.
+MISSING_WORK="$TMP_ROOT/backup-missing-zed"
+mkdir -p "$MISSING_WORK"
+cp "$SELF_DIR/backup-zed.sh" "$MISSING_WORK/backup-zed.sh"
+run_script "$MISSING_WORK" backup-zed.sh
+expect_rc "backup-zed.sh with missing .zed exits 0" 0
+check "backup-zed.sh with missing .zed creates it and copies settings" \
+  grep -q '"fixture": "settings"' "$MISSING_WORK/.zed/settings.json"
+check "backup-zed.sh with missing .zed lists installed extensions" \
+  grep -qx "ext-a" "$MISSING_WORK/.zed/installed.txt"
+
+FILE_WORK="$TMP_ROOT/backup-file-zed"
+mkdir -p "$FILE_WORK"
+cp "$SELF_DIR/backup-zed.sh" "$FILE_WORK/backup-zed.sh"
+echo "not a directory" > "$FILE_WORK/.zed"
+run_script "$FILE_WORK" backup-zed.sh
+expect_rc "backup-zed.sh with .zed a regular file exits 1" 1
+check "backup-zed.sh with .zed a regular file names the problem" \
+  grep -q ".zed exists but is not a directory" "$TMP_ROOT/err"
+check "backup-zed.sh with .zed a regular file leaves it untouched" \
+  grep -qx "not a directory" "$FILE_WORK/.zed"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all rebuild/backup-zed tests passed"
 harness_summary

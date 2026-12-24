@@ -145,9 +145,20 @@ for c in casks:
             targets = [os.path.basename(e['target']) for e in elements
                        if isinstance(e, dict) and isinstance(e.get('target'), str)]
             if targets:
-                apps.extend(targets)
+                found = targets
             else:
-                apps.extend(e for e in elements if isinstance(e, str))
+                found = [e for e in elements if isinstance(e, str)]
+            # An app artifact with no usable name (#2716) -- an empty
+            # string element, an empty target basename, or no string
+            # elements at all -- must fail the scan, not verify zero
+            # bundles: the shell side skips empty names, so such a
+            # cask used to count as healthy with nothing checked (the
+            # #926 false-healthy class).
+            if not found or any(not app for app in found):
+                raise SystemExit(
+                    'brew-repair: cask %r has an app artifact with no '
+                    'usable app name' % (c.get('token'),))
+            apps.extend(found)
     # Marker framing, one value per line (#1847): '@' opens a cask record
     # (token verbatim after the marker), each '+' line is one app name
     # (verbatim after the marker). Name contents are never split, so an

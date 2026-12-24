@@ -413,6 +413,33 @@ check "dotless build, short unreadable: diagnostic names the dotless form" out_h
 check "dotless build, short unreadable: no bogus self-updated remedy" out_has -v "self-updated to 26212.1029.0006"
 check "dotless build, short unreadable: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
 
+# 20. Five-component installed version (#2718): vercmp used to compare
+# only the first four components, so 26.198.1011.0006.9 read as equal
+# to the vendored 26.198.1011.0006 and the downgrade guard passed a
+# newer install into brew bundle. It must fail closed like test 6,
+# and a vendored cask bumped to the same five components proceeds.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26.198.1011.0006.9" OD_CFSHORT="26.198.1011"
+run
+check "five-component build: newer still exits 1" test $rc -eq 1
+check "five-component build: remedy names the full version" out_has "bump homebrew-local/Casks/onedrive.rb to 26.198.1011.0006.9"
+check "five-component build: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26.198.1011.0006.9" OD_CFSHORT="26.198.1011"
+vendored_rb="$tmp/taps/dezren39/homebrew-local/Casks/onedrive.rb"
+cp "$vendored_rb" "$tmp/onedrive.rb.orig"
+sed -i.bak 's/version "26.198.1011.0006"/version "26.198.1011.0006.9"/' "$vendored_rb"
+grep -q '26.198.1011.0006.9' "$vendored_rb" || { echo "FAIL: test 20 setup did not bump the vendored version" >&2; exit 1; }
+run
+check "five-component build, matching cask: exit 0" test $rc -eq 0
+check "five-component build, matching cask: bundle handoff logged" out_has "brew bundle will install the vendored pkg"
+cp "$tmp/onedrive.rb.orig" "$vendored_rb"
+
 if [ $failures -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   echo "--- captured script output ---" >&2

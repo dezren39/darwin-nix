@@ -24,6 +24,24 @@ script_dir="${0:A:h}"
 cd "${script_dir}" || exit 1
 echo "entered: $script_dir"
 
+# The snapshot directory must exist before the lock loop below (#2715):
+# with .zed missing or a regular file, `mkdir ./.zed/.backup-zed.lock`
+# can never succeed, the pid file is missing too, stale-lock
+# reclamation has nothing to rename, and the unbounded wait loop spun
+# forever without backing up or erroring. Create .zed when it is
+# absent (a concurrent run may win that mkdir, which is fine); refuse
+# promptly when something non-directory sits at the path.
+if [[ ! -d ./.zed ]]; then
+    if [[ -e ./.zed || -L ./.zed ]]; then
+        echo "backup-zed: ./.zed exists but is not a directory; cannot write the snapshot there" >&2
+        exit 1
+    fi
+    mkdir ./.zed 2>/dev/null || [[ -d ./.zed ]] || {
+        echo "backup-zed: cannot create the snapshot directory ./.zed" >&2
+        exit 1
+    }
+fi
+
 # Serialize the whole snapshot generation and publish sequence. mkdir is an
 # atomic lock primitive on both macOS and Linux, unlike platform-specific
 # flock/lockf commands. A live owner keeps the lock until this process exits.

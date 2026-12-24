@@ -152,7 +152,7 @@ def main() -> int:
             return invocation_error(
                 f"{root / 'package.json'}: expected a JSON object"
             )
-        for field in ("dependencies", "devDependencies"):
+        for field in ("dependencies", "devDependencies", "optionalDependencies"):
             if not isinstance(package.get(field, {}), dict):
                 return invocation_error(
                     f"{root / 'package.json'}: '{field}' must be an object"
@@ -167,9 +167,14 @@ def main() -> int:
         return invocation_error(f"{current}: {exc}")
     except (OSError, ValueError) as exc:
         return invocation_error(str(exc))
+    # optionalDependencies are resolved by both lockfiles too (#2717):
+    # leaving them out let the locks disagree on an optional dep while
+    # this printed "in sync". peerDependencies stay excluded -- the
+    # host provides them; this package's lockfiles do not resolve them.
     deps = {
         **package.get("dependencies", {}),
         **package.get("devDependencies", {}),
+        **package.get("optionalDependencies", {}),
     }
     # Empty-extraction guard (#1249): bun_versions() is regex-based, so a
     # bun.lock that is garbage, truncated, or otherwise not a lockfile

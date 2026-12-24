@@ -507,6 +507,25 @@ check "backup-zed.sh with .zed a regular file names the problem" \
 check "backup-zed.sh with .zed a regular file leaves it untouched" \
   grep -qx "not a directory" "$FILE_WORK/.zed"
 
+# Symlinked .zed (#2743): refused by name, target untouched, link
+# intact -- the snapshot must not be written through the link.
+LINK_WORK="$TMP_ROOT/backup-link-zed"
+LINK_TARGET="$TMP_ROOT/backup-link-target"
+mkdir -p "$LINK_WORK" "$LINK_TARGET"
+cp "$SELF_DIR/backup-zed.sh" "$LINK_WORK/backup-zed.sh"
+echo "keep me" > "$LINK_TARGET/keep-me"
+ln -s "$LINK_TARGET" "$LINK_WORK/.zed"
+run_script "$LINK_WORK" backup-zed.sh
+expect_rc "backup-zed.sh with symlinked .zed exits 1" 1
+check "backup-zed.sh with symlinked .zed names the problem" \
+  grep -q ".zed is a symlink" "$TMP_ROOT/err"
+check "backup-zed.sh with symlinked .zed writes nothing into the target" \
+  test ! -e "$LINK_TARGET/settings.json"
+check "backup-zed.sh with symlinked .zed leaves target contents intact" \
+  grep -qx "keep me" "$LINK_TARGET/keep-me"
+check "backup-zed.sh with symlinked .zed leaves the link intact" \
+  test -L "$LINK_WORK/.zed"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all rebuild/backup-zed tests passed"
 harness_summary

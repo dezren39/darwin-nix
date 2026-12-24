@@ -66,6 +66,14 @@ fi
 folders="${1:?usage: var-folders-clean.sh <folders-root>}"
 
 failed=0
+# A symlinked root is not the named root (#2742): [ -d ] follows the
+# link, so the sweep would enumerate and delete the target's entries,
+# outside the named root, and report success -- the root-level form
+# of the symlinked-zz case (#2712). Refuse by name, delete nothing.
+if [ -L "$folders" ]; then
+  echo "var-folders-clean.sh: refusing to sweep symlinked root: $folders" >&2
+  exit 1
+fi
 if [ ! -d "$folders" ]; then
   echo "var-folders-clean.sh: $folders does not exist (nothing to do)"
 fi

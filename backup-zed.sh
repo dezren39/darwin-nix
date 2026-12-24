@@ -31,6 +31,14 @@ echo "entered: $script_dir"
 # forever without backing up or erroring. Create .zed when it is
 # absent (a concurrent run may win that mkdir, which is fine); refuse
 # promptly when something non-directory sits at the path.
+# A symlinked .zed is not the snapshot directory (#2743): [[ -d ]]
+# follows the link, so the lock, temps, and published snapshot would
+# all land in the target outside the repo while the committed
+# snapshot silently stayed stale. Refuse by name, write nothing.
+if [[ -L ./.zed ]]; then
+    echo "backup-zed: ./.zed is a symlink; refusing to write the snapshot through it" >&2
+    exit 1
+fi
 if [[ ! -d ./.zed ]]; then
     if [[ -e ./.zed || -L ./.zed ]]; then
         echo "backup-zed: ./.zed exists but is not a directory; cannot write the snapshot there" >&2

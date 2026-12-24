@@ -51,6 +51,10 @@ export class RpcWorker {
 export class RepoPool {
   constructor({ binary, idleMs = 300000, run = exec, worker = root => new RpcWorker(binary, root), canonical = realpath, maxWorkers = 2 }) {
     if (!Number.isSafeInteger(idleMs) || idleMs <= 0) throw new Error('CODEDB_IDLE_MS must be a positive integer');
+    // Same guard for the pool bound (#2745): entries.size >= NaN is
+    // always false, so an unvalidated maxWorkers could unbound the
+    // pool, and 0/negative wedges every new root as busy forever.
+    if (!Number.isSafeInteger(maxWorkers) || maxWorkers <= 0) throw new Error('maxWorkers must be a positive integer');
     this.options = { binary, idleMs, run, worker, canonical, maxWorkers };
     this.entries = new Map();
     this.closed = false;

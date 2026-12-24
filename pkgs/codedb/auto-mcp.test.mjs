@@ -46,6 +46,7 @@ test('indexing failures are surfaced and retryable, never converted to empty suc
   finally { pool.close(); }
 });
 test('zero or invalid idle deadlines are rejected', () => { for (const idleMs of [0, -1, NaN, 1.5]) assert.throws(() => fake({ idleMs }), /positive integer/); });
+test('zero or invalid worker bounds are rejected', () => { for (const maxWorkers of [0, -1, NaN, 1.5]) assert.throws(() => fake({ maxWorkers }), /maxWorkers must be a positive integer/); });
 test('context defaults to local-only, hosted embedding requires explicit hybrid', () => {
   const original = { name: 'codedb_context', arguments: { project: '/repo', task: 'private code' } };
   assert.deepEqual(argumentsForRepo(original), { task: 'private code', semantic: 'local' });

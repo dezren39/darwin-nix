@@ -509,12 +509,25 @@ def untracked_referenced_inputs(repo, runner):
         except OSError:
             continue
     text = '\n'.join(corpus)
+    def referenced(candidate):
+        # A reference is a path literal, not a substring (#2710): the
+        # candidate must sit on component boundaries, so an untracked
+        # pkgs/false-positive-probe/default.nix is not "referenced" by
+        # the ordinary token pkgs. A single-component candidate (the
+        # #2517 top-level directory) counts only with an explicit
+        # ./ or ../ prefix; a multi-component candidate may also be
+        # written bare. The character after the candidate may not
+        # extend the path (word, hyphen, dot, or slash), so
+        # ./pkgs/foo.nix does not reference pkgs/foo/default.nix.
+        prefix = r'(?:\.\./|\./)' if '/' not in candidate else r'(?:\.\./|\./)?'
+        pattern = (r'(?<![\w./-])' + prefix + re.escape(candidate) +
+                   r'(?![\w./-])')
+        return re.search(pattern, text) is not None
     found = []
     for name in untracked:
         parts = Path(name).parts
         candidates = ['/'.join(parts[:i]) for i in range(1, len(parts) + 1)]
-        if any(candidate in text or './' + candidate in text
-               for candidate in candidates):
+        if any(referenced(candidate) for candidate in candidates):
             found.append(name)
     return found
 

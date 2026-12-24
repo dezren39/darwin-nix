@@ -425,6 +425,27 @@ class UntrackedInputTests(Sandbox):
             switch.untracked_referenced_inputs(self.path, runner),
             ['vendor/newpkg/default.nix', 'extra.nix'])
 
+    def test_common_component_token_is_not_a_reference(self):
+        # #2710: the ordinary token pkgs (and a longer path sharing a
+        # prefix) must not make an unrelated untracked file under
+        # pkgs/ look referenced.
+        (self.path / 'README.md').write_text(
+            'packages live under pkgs; see pkgs/known.nix and ./pkgs/known-foo')
+        runner = self.runner_with(
+            ['README.md'], ['pkgs/false-positive-probe/default.nix',
+                            'pkgs/known/default.nix'])
+        self.assertEqual(
+            switch.untracked_referenced_inputs(self.path, runner), [])
+
+    def test_bare_multi_component_reference_still_reported(self):
+        (self.path / 'flake.nix').write_text(
+            '{ imports = [ "vendor/newpkg" ]; }')
+        runner = self.runner_with(
+            ['flake.nix'], ['vendor/newpkg/default.nix'])
+        self.assertEqual(
+            switch.untracked_referenced_inputs(self.path, runner),
+            ['vendor/newpkg/default.nix'])
+
     def test_unrelated_untracked_files_not_reported(self):
         (self.path / 'flake.nix').write_text('{ imports = [ ./known ]; }')
         runner = self.runner_with(['flake.nix'], ['scratch/notes.txt'])

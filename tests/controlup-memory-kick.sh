@@ -59,6 +59,33 @@ check 1T kick
 check garbage skip
 check 5X skip
 
+# An invalid threshold override must never kick (#2711): bash
+# arithmetic would read abc as an unset variable (0), so even a
+# small footprint would exceed it.
+for bad_threshold in abc 1+1 -5 9999999999999999999; do
+  : >"$work/calls"; : >"$work/log"
+  if STUB_CALLS="$work/calls" CONTROLUP_KICK_READING=61G \
+      CONTROLUP_KICK_THRESHOLD_BYTES="$bad_threshold" \
+      CONTROLUP_KICK_LAUNCHCTL="$work/launchctl" \
+      CONTROLUP_KICK_LOG="$work/log" bash "$script" 2>"$work/err"; then
+    echo "FAIL threshold=$bad_threshold exited 0" >&2; failures=$((failures + 1))
+  fi
+  if [ -s "$work/calls" ]; then
+    echo "FAIL threshold=$bad_threshold kicked" >&2; failures=$((failures + 1))
+  fi
+  grep -q "invalid CONTROLUP_KICK_THRESHOLD_BYTES" "$work/err" || {
+    echo "FAIL threshold=$bad_threshold not named on stderr: $(cat "$work/err")" >&2
+    failures=$((failures + 1))
+  }
+done
+# A valid custom threshold still kicks strictly above it.
+: >"$work/calls"; : >"$work/log"
+STUB_CALLS="$work/calls" CONTROLUP_KICK_READING=61G \
+  CONTROLUP_KICK_THRESHOLD_BYTES=1073741824 \
+  CONTROLUP_KICK_LAUNCHCTL="$work/launchctl" \
+  CONTROLUP_KICK_LOG="$work/log" bash "$script"
+[ -s "$work/calls" ] || { echo "FAIL valid custom threshold did not kick" >&2; failures=$((failures + 1)); }
+
 : >"$work/log"
 CONTROLUP_KICK_READING=junk CONTROLUP_KICK_LAUNCHCTL="$work/launchctl" CONTROLUP_KICK_LOG="$work/log" bash "$script"
 grep -q "unreadable footprint 'junk'" "$work/log" || {

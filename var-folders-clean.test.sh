@@ -293,6 +293,19 @@ BASH_ENV="$bash32_env" bash "$HELPER" "$ok_root32" >"$TMP_ROOT/out" 2>"$TMP_ROOT
 if [ "$rc" -ne 0 ]; then fail "bash 3.2 success sweep: expected exit 0, got $rc"; fi
 if [ -e "$ok_root32/aa" ] || [ -e "$ok_root32/zz/file2" ] || [ ! -d "$ok_root32/zz" ]; then fail "bash 3.2 success sweep: sweep incomplete"; fi
 
+# Symlinked zz (#2712): the link is removed, its target outside the
+# root is never emptied.
+link_root="$TMP_ROOT/linkfolders"; outside="$TMP_ROOT/outside"
+mkdir -p "$link_root/aa" "$outside"
+touch "$outside/keep-me" "$link_root/aa/file1"
+ln -s "$outside" "$link_root/zz"
+rc=0
+bash "$HELPER" "$link_root" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -ne 0 ]; then fail "symlinked zz: expected exit 0, got $rc: $(cat "$TMP_ROOT/err")"; fi
+if [ ! -e "$outside/keep-me" ]; then fail "symlinked zz: target contents were deleted"; fi
+if [ -L "$link_root/zz" ] || [ -e "$link_root/zz" ]; then fail "symlinked zz: link was kept"; fi
+if [ -e "$link_root/aa" ]; then fail "symlinked zz: non-zz entries were not swept"; fi
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "PASS: /private/var/folders cleaning logic verified successfully."
 harness_summary

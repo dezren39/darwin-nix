@@ -110,6 +110,63 @@ file_mtime_epoch() {
 # LOOSE_FAILED threads a loose-sweep failure through the dir sweep below
 # (#1426): the loose sweep must not exit before the dir sweep runs, and
 # no later exit-0 path may mask the loose failure as success.
+# A digit-shaped name is not necessarily a timestamp (#1261): month 13,
+# Feb 30, hour 24 etc. can never come from the backup writer's
+# date +%Y%m%dT%H%M%S, and the header policy says non-timestamp entries
+# are never touched. Validate the calendar value at selection time --
+# before any counting, --keep accounting, or deletion -- so an invalid
+# name is never counted as a backup, never occupies a --keep slot, and
+# is never deleted, and no --apply run can delete earlier candidates
+# and only then die parsing a later one.
+valid_backup_timestamp() {
+  local name="$1"
+  local year=$((10#${name:0:4})) month=$((10#${name:4:2})) day=$((10#${name:6:2}))
+  local hour=$((10#${name:9:2})) minute=$((10#${name:11:2})) second=$((10#${name:13:2}))
+  local days_in_month
+  [ "$month" -ge 1 ] && [ "$month" -le 12 ] || return 1
+  [ "$hour" -le 23 ] && [ "$minute" -le 59 ] && [ "$second" -le 59 ] || return 1
+  case "$month" in
+    1|3|5|7|8|10|12) days_in_month=31 ;;
+    4|6|9|11) days_in_month=30 ;;
+    2)
+      days_in_month=28
+      if { [ $((year % 4)) -eq 0 ] && [ $((year % 100)) -ne 0 ]; } || [ $((year % 400)) -eq 0 ]; then
+        days_in_month=29
+      fi
+      ;;
+  esac
+  [ "$day" -ge 1 ] && [ "$day" -le "$days_in_month" ]
+}
+
+# Preflight (#2713): every directory candidate's timestamp must parse
+# as local time BEFORE any deletion -- loose or directory. A
+# calendar-valid name can still be unparseable (a DST-gap wall time
+# after a timezone change), and dying on it inside the deletion loop
+# left a partial prune behind. The backup dir's shape is likewise
+# judged here, before the loose sweep deletes anything.
+if [ -e "$DIR" ] || [ -L "$DIR" ]; then
+  [ -d "$DIR" ] || die "backup path is not a directory: $DIR"
+  if [ ! -r "$DIR" ] || [ ! -x "$DIR" ] || ! ls -A "$DIR" >/dev/null 2>&1; then
+    die "cannot enumerate backup dir: $DIR"
+  fi
+  if [ -n "$MAX_AGE_DAYS" ]; then
+    for entry in "$DIR"/*/; do
+      [ -d "$entry" ] || continue
+      [ -L "${entry%/}" ] && continue
+      name="${entry%/}"; name="${name##*/}"
+      case "$name" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9])
+          valid_backup_timestamp "$name" || continue
+          ts="${name:0:4}-${name:4:2}-${name:6:2} ${name:9:2}:${name:11:2}:${name:13:2}"
+          date -j -f "%Y-%m-%d %H:%M:%S" "$ts" +%s >/dev/null 2>&1 || \
+            date -d "$ts" +%s >/dev/null 2>&1 || \
+            die "cannot parse backup timestamp: $name"
+          ;;
+      esac
+    done
+  fi
+fi
+
 LOOSE_FAILED=0
 if [ "$DB_DIR_SET" -eq 1 ]; then
   if { [ ! -e "$DB_DIR" ] && [ ! -L "$DB_DIR" ]; }; then
@@ -198,34 +255,6 @@ fi
 if [ ! -r "$DIR" ] || [ ! -x "$DIR" ] || ! ls -A "$DIR" >/dev/null 2>&1; then
   die "cannot enumerate backup dir: $DIR"
 fi
-
-# A digit-shaped name is not necessarily a timestamp (#1261): month 13,
-# Feb 30, hour 24 etc. can never come from the backup writer's
-# date +%Y%m%dT%H%M%S, and the header policy says non-timestamp entries
-# are never touched. Validate the calendar value at selection time --
-# before any counting, --keep accounting, or deletion -- so an invalid
-# name is never counted as a backup, never occupies a --keep slot, and
-# is never deleted, and no --apply run can delete earlier candidates
-# and only then die parsing a later one.
-valid_backup_timestamp() {
-  local name="$1"
-  local year=$((10#${name:0:4})) month=$((10#${name:4:2})) day=$((10#${name:6:2}))
-  local hour=$((10#${name:9:2})) minute=$((10#${name:11:2})) second=$((10#${name:13:2}))
-  local days_in_month
-  [ "$month" -ge 1 ] && [ "$month" -le 12 ] || return 1
-  [ "$hour" -le 23 ] && [ "$minute" -le 59 ] && [ "$second" -le 59 ] || return 1
-  case "$month" in
-    1|3|5|7|8|10|12) days_in_month=31 ;;
-    4|6|9|11) days_in_month=30 ;;
-    2)
-      days_in_month=28
-      if { [ $((year % 4)) -eq 0 ] && [ $((year % 100)) -ne 0 ]; } || [ $((year % 400)) -eq 0 ]; then
-        days_in_month=29
-      fi
-      ;;
-  esac
-  [ "$day" -ge 1 ] && [ "$day" -le "$days_in_month" ]
-}
 
 # Timestamp-named directories only, oldest first (name order = time order).
 candidates=()

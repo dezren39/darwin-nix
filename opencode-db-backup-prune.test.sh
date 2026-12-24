@@ -505,6 +505,36 @@ printf '%s' "$out" | grep -q "nothing to prune" \
   || fail "nothing-to-prune run did not report nothing to prune: $out"
 ok "loose failure is not masked by the nothing-to-prune exit-0 path"
 
+# --- unparseable candidate timestamp: nothing deleted (#2713) -------------
+# A calendar-valid DST-gap name whose local-time parse fails must fail
+# the run in preflight, before the loose sweep or any dir deletion.
+DATE_SHIM="$WORK/date-gap-shim"; mkdir -p "$DATE_SHIM"
+REAL_DATE="$(command -v date)"
+cat > "$DATE_SHIM/date" <<SHIM_EOF
+#!/bin/sh
+for a in "\$@"; do
+  case "\$a" in
+    *2026-03-08*) echo "date: invalid date" >&2; exit 1 ;;
+  esac
+done
+exec "$REAL_DATE" "\$@"
+SHIM_EOF
+chmod +x "$DATE_SHIM/date"
+B="$WORK/gap"; mkdir -p "$B"
+for d in 20260101T000000 20260308T023000 20260501T000000; do mkdir -p "$B/$d"; echo fixture > "$B/$d/opencode.db"; done
+L3="$WORK/loose-gap"; make_loose3 "$L3"
+out="$(PATH="$DATE_SHIM:$PATH" bash "$PRUNE" --dir "$B" --db-dir "$L3" --keep 1 --max-age-days 30 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 2 ] || fail "unparseable candidate exited $rc, expected 2: $out"
+printf '%s' "$out" | grep -q "cannot parse backup timestamp: 20260308T023000" \
+  || fail "unparseable candidate not named: $out"
+for d in 20260101T000000 20260308T023000 20260501T000000; do
+  [ -d "$B/$d" ] || fail "unparseable candidate run deleted $d before failing"
+done
+for n in a b c; do
+  [ -f "$L3/opencode.db.bak-$n" ] || fail "unparseable candidate run deleted loose copy $n before failing"
+done
+ok "unparseable candidate timestamp fails in preflight with nothing deleted"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "opencode-db-backup-prune.test: all checks passed"
 harness_summary

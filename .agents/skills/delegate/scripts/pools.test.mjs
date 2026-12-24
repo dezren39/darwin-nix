@@ -175,3 +175,35 @@ test("empty premise and invalid command lines cannot pass silently", (t) => {
   }
   assert.equal(run("--help").status, 0);
 });
+
+test("malformed config shapes refuse by name, never crash (#2757)", (t) => {
+  const { dir, config, run } = fixture(t);
+  const shapes = [
+    "null",
+    JSON.stringify({ experimental: { model_routes: "small" } }),
+    JSON.stringify({ experimental: { model_routes: { small: null } } }),
+    JSON.stringify({
+      experimental: { model_routes: { small: { targets: [null] } } },
+    }),
+    JSON.stringify({
+      experimental: { model_routes: { small: { targets: [{ model: 7 }] } } },
+    }),
+  ];
+  for (const shape of shapes) {
+    writeFileSync(join(dir, "bad.jsonc"), shape);
+    const r = run("bad.jsonc");
+    assert.equal(r.status, 1, shape + r.stdout + r.stderr);
+    assert.match(r.stderr, /malformed config/, shape);
+    assert.doesNotMatch(r.stderr, /TypeError/, shape);
+  }
+  // The --diff side is shape-checked too.
+  writeFileSync(join(dir, "config.jsonc"), JSON.stringify(config));
+  writeFileSync(
+    join(dir, "bad.jsonc"),
+    JSON.stringify({ experimental: { model_routes: { small: null } } }),
+  );
+  const r = run("--diff", "bad.jsonc", "config.jsonc");
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /malformed config/);
+  assert.doesNotMatch(r.stderr, /TypeError/);
+});

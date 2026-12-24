@@ -312,6 +312,18 @@ worst=$(( 60 + 6 * (60 + 60) + 5 + 15 + 30 + 60 + 120 ))
 [ "$worst" -eq 1010 ]; check "declared worst case is 1010s uncapped (budget caps it)" "$?"
 grep -q 'PM_DISPATCH_BUDGET_SECONDS:-540' "$SCRIPT"; check "default budget 540s < 600s job timeout" "$?"
 
+# --- invalid budget values refuse before dispatch (#2758) --------------------
+for bad_budget in abc 0 541 99999999999999999999 -5 " 3"; do
+  rc=$(run_launch PM_DISPATCH_BUDGET_SECONDS="$bad_budget")
+  [ "$rc" -eq 1 ]; check "2758 budget '$bad_budget' exits 1" "$?"
+  grep -q 'PM_DISPATCH_BUDGET_SECONDS must be a plain decimal from 1 to 540' "$work/err"
+  check "2758 budget '$bad_budget' refusal names the variable" "$?"
+  [ ! -s "$work/payload.json" ]; check "2758 budget '$bad_budget' dispatches nothing" "$?"
+done
+# A leading zero is plain decimal data, never octal: 08 is a valid 8s budget.
+rc=$(run_launch PM_DISPATCH_BUDGET_SECONDS=08)
+[ "$rc" -eq 0 ]; check "2758 budget 08 accepted as decimal 8" "$?"
+
 if [ "$failures" -gt 0 ]; then
   echo "FAILURES: $failures"
   exit 1

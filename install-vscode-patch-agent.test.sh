@@ -296,6 +296,33 @@ else
   echo "SKIP: 2522 parse check needs python3"
 fi
 
+# --- #2759: staging plist is mktemp-created inside LaunchAgents -------
+# The old staging path was the predictable "$PLIST_PATH.new.$$"; a
+# planted symlink there was followed by the plist write. Oracle: a
+# recording mktemp stub shows a template inside LaunchAgents, a victim
+# file behind a planted predictable-name symlink is untouched, and the
+# install still succeeds.
+stub12="$work/bin12"
+make_stub "$stub12"
+real_mktemp=$(command -v mktemp)
+cat > "$stub12/mktemp" <<STUB
+#!/bin/sh
+printf '%s\n' "\$*" >> "$work/mktemp12.log"
+exec "$real_mktemp" "\$@"
+STUB
+chmod +x "$stub12/mktemp"
+home12="$work/home12"
+make_home "$home12"
+mkdir -p "$home12/Library/LaunchAgents"
+printf 'VICTIM-UNTOUCHED\n' > "$work/victim12"
+ln -s "$work/victim12" "$home12/$PLIST_REL.new.1"
+rc=$(run_installer "$home12" "$stub12" 0 "$work/out12")
+[ "$rc" -eq 0 ]; check "2759 install exits 0" $?
+grep -qF "$home12/Library/LaunchAgents/.com.drewry.patch-vscode-insiders.plist." "$work/mktemp12.log" 2>/dev/null
+check "2759 staging plist is mktemp-created inside LaunchAgents" $?
+[ "$(cat "$work/victim12")" = "VICTIM-UNTOUCHED" ]; check "2759 planted-symlink target untouched" $?
+[ -f "$home12/$PLIST_REL" ] && [ ! -L "$home12/$PLIST_REL" ]; check "2759 installed plist is a real file" $?
+
 if [ "$failures" -gt 0 ]; then
   echo "FAILURES: $failures"
   exit 1

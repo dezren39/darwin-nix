@@ -36,11 +36,13 @@ chmod +x "$PATCH_SCRIPT"
 # plist, stage and validate the replacement, and only then unload and
 # swap. If the new load fails, restore the snapshot and reload it.
 PLIST_DIR="$(dirname "$PLIST_PATH")"
-PLIST_TMP="$PLIST_PATH.new.$$"
+PLIST_TMP=""
 PREV_PLIST=""
 
 cleanup_staging() {
-  rm -f "$PLIST_TMP"
+  if [ -n "$PLIST_TMP" ]; then
+    rm -f "$PLIST_TMP"
+  fi
   if [ -n "$PREV_PLIST" ]; then
     rm -f "$PREV_PLIST"
   fi
@@ -75,6 +77,21 @@ fi
 
 if ! mkdir -p "$PLIST_DIR"; then
   echo "ERROR: Could not create LaunchAgents directory $PLIST_DIR" >&2
+  exit 1
+fi
+
+# Stage through mktemp in the same directory (#2759): the old staging
+# name was the predictable "$PLIST_PATH.new.$$", and writing it with
+# cat > follows a planted symlink at that path, truncating its target
+# outside LaunchAgents before the swap moves the link itself in.
+# mktemp creates a unique real file (0600; restored to the usual plist
+# mode below) that no planted link can pre-claim.
+if ! PLIST_TMP=$(mktemp "$PLIST_DIR/.com.drewry.patch-vscode-insiders.plist.XXXXXX"); then
+  echo "ERROR: Could not create a staging plist in $PLIST_DIR" >&2
+  exit 1
+fi
+if ! chmod 644 "$PLIST_TMP"; then
+  echo "ERROR: Could not set permissions on the staging plist in $PLIST_DIR" >&2
   exit 1
 fi
 

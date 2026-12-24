@@ -11,6 +11,7 @@ const exec = promisify(execFile);
 export class RpcWorker {
   constructor(binary, root, timeoutMs = 120000) {
     this.pending = new Map();
+    this.dead = null;
     this.next = 0;
     this.child = spawn(binary, [root, 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, CODEDB_NO_TELEMETRY: '1', CODEDB_LAZY_MCP: '1' } });
     const lines = createInterface({ input: this.child.stdout });
@@ -34,10 +35,16 @@ export class RpcWorker {
     });
   }
   fail(error) {
+    // Terminal (#2773): remember the first failure so a later call --
+    // e.g. the next pool request after the worker died while idle --
+    // rejects at once with the exit error instead of writing to a dead
+    // stdin and waiting out the full call timeout.
+    if (!this.dead) this.dead = error;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
   }
   call(method, params) {
+    if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
       const id = ++this.next;
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`codedb ${method} timed out`)); this.close(); }, this.timeoutMs);

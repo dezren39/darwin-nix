@@ -2294,7 +2294,14 @@ mark_dir() {
     echo "  warning: cannot write $d/$SPOTLIGHT_MARKER (symlink; not followed)" >&2
     return 0
   fi
-  [ -e "$d/$SPOTLIGHT_MARKER" ] && return 0
+  if [ -e "$d/$SPOTLIGHT_MARKER" ]; then
+    # Existing marker: not a new mark, but ownership is re-asserted
+    # (and a non-regular marker named) via spotlight_mark (#2775) --
+    # an early return here left a root-created marker wrongly owned
+    # in the caller's tree forever, invisibly.
+    [ "$DRY_RUN" = "1" ] || spotlight_mark "$d" "$CALLER_USER" >/dev/null
+    return 0
+  fi
   if [ "$DRY_RUN" = "1" ]; then echo "  would mark: ${d/#$HOME/\~}"; MARKED=$((MARKED + 1)); return 0; fi
   spotlight_mark "$d" "$CALLER_USER" && MARKED=$((MARKED + 1))
 }

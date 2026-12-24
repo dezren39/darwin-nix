@@ -913,6 +913,8 @@ rec {
             {
               nativeBuildInputs = [
                 pkgs.bash
+                # agy-auth-verify-unit.sh fails closed without flock (#2617)
+                pkgs.flock
                 pkgs.nix
               ];
               src = inputs.self;
@@ -1003,7 +1005,8 @@ rec {
               src = inputs.self;
             }
             ''
-              mkdir -p scripts .agents/skills/delegate/scripts
+              mkdir -p scripts .agents/skills/delegate/scripts pkgs/codedb
+              cp $src/pkgs/codedb/auto-mcp.mjs $src/pkgs/codedb/auto-mcp.test.mjs pkgs/codedb/
               cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
               cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
               cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
@@ -1020,6 +1023,7 @@ rec {
               node .agents/skills/delegate/scripts/pools.test.mjs
               node --test opencode-managed-cli.test.mjs
               node --test opencode-pool-levels.test.mjs
+              node --test pkgs/codedb/auto-mcp.test.mjs
               python3 opencode-managed-ps.test.py ${managedWrapperRecipe} "${psPkg}/bin/ps"
               touch $out
             '';

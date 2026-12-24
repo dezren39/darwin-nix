@@ -46,6 +46,19 @@ class WarmingPolicyTests(unittest.TestCase):
         self.assertFalse(result['pass'])
         self.assertEqual(result['unmatched_warm_markers'], 1)
 
+    def test_two_markers_one_generation_second_is_unmatched(self):
+        # #2788: one generation request answers one warm marker; the
+        # second marker must report unmatched, not double-count the
+        # same allowed generation.
+        markers = [('s', 2000, 'run'), ('s', 2010, 'run')]
+        generations = [{'session': 's', 'at': 2050, 'run': 'run',
+                        'provider': 'github-copilot', 'model': 'claude-opus-5.5'}]
+        result = check.evaluate_warming(markers, generations, {'s': 1000}, self.policy)
+        self.assertEqual(result['checked_warm_requests'], 1)
+        self.assertEqual(result['allowed_warm_requests'], 1)
+        self.assertEqual(result['unmatched_warm_markers'], 1)
+        self.assertFalse(result['pass'])
+
     def test_index_keeps_window_boundaries_and_stable_equal_time_order(self):
         markers = [('s', 1000, 'run')]
         generations = [

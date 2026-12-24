@@ -72,15 +72,21 @@ def evaluate_warming(markers, generations, first_completed, policy):
         by_run[key] = ([event['at'] for event in events], events)
     checked = []
     unmatched = 0
+    # Each generation request answers exactly one warm marker (#2788):
+    # without consumption, two markers in one session/run both matched
+    # the single generation between them and double-counted as allowed
+    # instead of one reporting unmatched.
+    consumed = defaultdict(int)
     for marker in markers:
         session, at, run = marker
         if session not in first_completed or at < first_completed[session]:
             continue
         times, events = by_run.get((session, run), ((), ()))
-        index = bisect_left(times, at)
+        index = max(bisect_left(times, at), consumed[(session, run)])
         if index == len(events) or times[index] > at + 3000:
             unmatched += 1
             continue
+        consumed[(session, run)] = index + 1
         event = events[index]
         allowed = warming_allowed(policy, event['provider'], event['model'])
         checked.append({'sessionID': session, 'at': at, 'provider': event['provider'],

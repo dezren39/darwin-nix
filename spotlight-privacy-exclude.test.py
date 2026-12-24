@@ -346,6 +346,35 @@ class SpotlightPrivacyExcludeTests(unittest.TestCase):
             backend.set_calls, [(canon_file, False), (canon_link, False)]
         )
 
+    def test_trailing_slash_stored_entry_is_recognized(self) -> None:
+        # #2787: a stored "/path/" entry names the same exclusion as
+        # the canonical "/path": check sees it, add does not duplicate
+        # it, and remove drops it by its stored spelling.
+        stored = self.canon_worktree + "/"
+        backend = FakeBackend(initial=[stored])
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="check", out=out, err=err
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertIn(f"excluded: {self.canon_worktree}", out.getvalue())
+        self.assertEqual(backend.set_calls, [])
+
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="add", out=io.StringIO(), err=io.StringIO()
+        )
+        self.assertEqual(rc, MOD.EXIT_OK)
+        self.assertEqual(backend.set_calls, [])
+        self.assertEqual(backend.entries, [stored])
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="remove", out=out, err=err
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertEqual(backend.set_calls, [(stored, False)])
+        self.assertEqual(backend.entries, [])
+
     def test_remove_failures_retained_and_unrelated_dropped(self) -> None:
         backend_retained = FakeBackend(
             initial=[self.canon_worktree],

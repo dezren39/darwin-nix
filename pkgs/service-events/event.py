@@ -126,6 +126,23 @@ def _append_critical_section():
 
 
 def append_event(source, event, **fields):
+    # The CLI guards (#919 reserved names, #1208 empty names) must hold
+    # on the importable path too (#2789): a ts= field used to overwrite
+    # the real timestamp via record.update(), and empty source/event
+    # appended junk records returning True. Same never-raise contract
+    # as #2729: named stderr line, write nothing, return False.
+    if not source or not event:
+        print(
+            f"service-event: cannot write {LOG}: source and event must not be empty",
+            file=sys.stderr,
+        )
+        return False
+    if "ts" in fields:
+        print(
+            f"service-event: cannot write {LOG}: 'ts' is a reserved field name",
+            file=sys.stderr,
+        )
+        return False
     record = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
         "source": source,

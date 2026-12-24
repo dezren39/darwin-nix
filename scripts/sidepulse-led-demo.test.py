@@ -365,6 +365,34 @@ def test_bad_numeric_arguments_rejected_before_device():
         check(f"bad numeric {extra}: device never reached", not device.called)
 
 
+def test_empty_and_duplicate_lists_rejected_before_device():
+    # #2826: "--modes ," filtered to an empty layout list, so main()
+    # stopped the status bar, played nothing, and exited 0;
+    # "--signals ," held a blank device for the one-hour step.
+    # Duplicates replayed layouts / duplicated signals. All four
+    # shapes are named rejections before device_path.
+    bad = [
+        (["--modes", ","], "--modes"),
+        (["--modes", "split,split"], "--modes"),
+        (["--signals", ","], "--signals"),
+        (["--signals", "error,error"], "--signals"),
+    ]
+    for extra, flag in bad:
+        argv, sys.argv = sys.argv, ["sidepulse-led-demo.py", "--device", "/unused", *extra]
+        try:
+            with mock.patch.object(demo, "device_path") as device, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    demo.main()
+                    message = ""
+                except SystemExit as exc:
+                    message = str(exc)
+        finally:
+            sys.argv = argv
+        check(f"bad list {extra}: named rejection", flag in message, message)
+        check(f"bad list {extra}: device never reached", not device.called)
+
+
 def test_stop_failure_is_surfaced():
     fake = FakeRun(5, "launchctl: service not found")
     err = io.StringIO()
@@ -650,6 +678,7 @@ test_recolour_rejects_non_hex_digits()
 test_recolour_rejects_bad_length_and_prefix()
 test_recolour_accepts_lowercase_hex()
 test_bad_numeric_arguments_rejected_before_device()
+test_empty_and_duplicate_lists_rejected_before_device()
 
 if FAILURES:
     print(f"\n{len(FAILURES)} check(s) failed")

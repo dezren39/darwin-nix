@@ -2,7 +2,7 @@
 // Oracle: first-request identity and config hashes are evidence, not reconstructed defaults.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,6 +39,26 @@ try {
     request: new Request('https://api.githubcopilot.com/v1/messages', { method: 'POST', body: '{"model":"claude-sonnet-5.5"}' }) });
   assert.equal(JSON.parse(readFileSync(join(dir, 'first.request.json'))).model, 'gpt-6.1-sol', 'fallback cannot overwrite first wire model');
   assert.equal(JSON.parse(readFileSync(join(dir, 'first.wire.json'))).endpoint, 'https://api.githubcopilot.com/responses');
+  // #2828: a second context event cannot overwrite the first baseline.
+  hooks.get('context')({ sessionID: 'ses_other', agent: 'other', model,
+    system: [{ text: 'later fixture' }], messages: [{ role: 'user' }], tools: {} });
+  assert.equal(JSON.parse(readFileSync(join(dir, 'first.context.json'))).sessionID, 'ses_probe');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'first.measurement.json'))).agent, 'build');
+  // #2828: reusing a prefix with existing outputs is refused at
+  // setup, before hooks, and the existing capture is untouched.
+  await assert.rejects(
+    plugin.setup({ session: { hook: async () => {} }, tool: { list: async () => [] } }),
+    /output already exists/);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'first.request.json'))).model, 'gpt-6.1-sol');
+  // #2828: a symlinked output is refused and its target untouched.
+  const victim = join(dir, 'victim.json');
+  writeFileSync(victim, 'victim\n');
+  symlinkSync(victim, join(dir, 'linked.request.json'));
+  process.env.CONTEXT_DIET_CAPTURE = join(dir, 'linked');
+  await assert.rejects(
+    plugin.setup({ session: { hook: async () => {} }, tool: { list: async () => [] } }),
+    /output already exists/);
+  assert.equal(readFileSync(victim, 'utf8'), 'victim\n');
   console.log('PASS: sanitized config hashes, agent/kind/fresh-history evidence and first-request capture');
 } finally {
   for (const [key, value] of Object.entries(original)) {

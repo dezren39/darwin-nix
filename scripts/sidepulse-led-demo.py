@@ -425,6 +425,14 @@ def main() -> int:
             wanted = [m for m, _ in LAYOUTS if not mode_is_dynamic(m)]
         else:
             wanted = [m.strip() for m in args.modes.split(",") if m.strip()]
+            # An all-separators list ("--modes ,") filters to empty
+            # (#2826): without this check the demo stops the status
+            # bar, plays nothing, and exits 0; duplicates replay a
+            # layout. Judge the list here, before the device.
+            if not wanted:
+                raise SystemExit(f"bad --modes: {args.modes!r} (want at least one layout)")
+            if len(set(wanted)) != len(wanted):
+                raise SystemExit(f"bad --modes: {args.modes!r} (duplicate layout)")
         unknown = [m for m in wanted if m not in dict(LAYOUTS)]
         if unknown:
             raise SystemExit(f"unknown layout(s): {', '.join(unknown)}")
@@ -502,6 +510,13 @@ def main() -> int:
         wanted = tuple(
             key.strip() for key in args.signals.split(",") if key.strip()
         )
+        # Same empty/duplicate list guard as --modes (#2826):
+        # "--signals ," otherwise holds a blank device for the
+        # one-hour step below, and a repeated signal is not a set.
+        if not wanted:
+            raise SystemExit(f"bad --signals: {args.signals!r} (want at least one signal)")
+        if len(set(wanted)) != len(wanted):
+            raise SystemExit(f"bad --signals: {args.signals!r} (duplicate signal)")
         unknown = [key for key in wanted if key not in SIGNAL_LABELS]
         if unknown:
             raise SystemExit(f"unknown signal(s): {', '.join(unknown)}")

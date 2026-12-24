@@ -42,7 +42,12 @@ if [[ $# -ne 2 ]]; then
 fi
 repo="$1"
 run_id="$2"
-if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || "$repo" == *".."* ]]; then
+# A single-dot segment is a path operator too (#2836): "./name" and
+# "owner/." pass the character class and contain no "..", but the
+# interpolated API path normalizes the "." away and queries a
+# different endpoint than the caller named. Only the exact "."
+# segment is refused -- a repo literally named ".github" stays valid.
+if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || "$repo" == *".."* || "$repo" == ./* || "$repo" == */. ]]; then
   echo "failing-jobs.sh: invalid repo '$repo': expected <owner>/<name>" >&2
   exit 2
 fi

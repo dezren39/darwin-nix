@@ -150,6 +150,8 @@ for bad in \
   "dezren39/darwin-nix 42056207854 extra" \
   "darwin-nix 42056207854" \
   "../darwin-nix 42056207854" \
+  "./darwin-nix 42056207854" \
+  "dezren39/. 42056207854" \
   "dezren39/darwin-nix ../../actions/runs/1" \
   "dezren39/darwin-nix abc" \
   "dezren39/darwin-nix"; do

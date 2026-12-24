@@ -306,6 +306,17 @@ if [ ! -e "$outside/keep-me" ]; then fail "symlinked zz: target contents were de
 if [ -L "$link_root/zz" ] || [ -e "$link_root/zz" ]; then fail "symlinked zz: link was kept"; fi
 if [ -e "$link_root/aa" ]; then fail "symlinked zz: non-zz entries were not swept"; fi
 
+# Regular-file zz (#2837): not the zz directory -- removed like any
+# other top-level entry, not kept behind an exit-0 sweep.
+filezz_root="$TMP_ROOT/filezzfolders"
+mkdir -p "$filezz_root/aa"
+touch "$filezz_root/aa/file1" "$filezz_root/zz"
+rc=0
+bash "$HELPER" "$filezz_root" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -ne 0 ]; then fail "regular-file zz: expected exit 0, got $rc: $(cat "$TMP_ROOT/err")"; fi
+if [ -e "$filezz_root/zz" ]; then fail "regular-file zz: file was kept"; fi
+if [ -e "$filezz_root/aa" ]; then fail "regular-file zz: non-zz entries were not swept"; fi
+
 # Symlinked root (#2742): refused by name, target never emptied,
 # link left intact.
 linkroot_target="$TMP_ROOT/linkroot-target"

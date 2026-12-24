@@ -391,6 +391,14 @@ async function execute(env, args, ctx) {
   }
 
   const session = found.session
+  // A title match can land on a record with no usable id (malformed
+  // list response). Validate before any side effect (#2839): creating
+  // the workspace first and only then failing to spawn
+  // `opencode export undefined` leaves a real worktree behind for a
+  // move that could never start.
+  if (!session || typeof session.id !== "string" || !session.id) {
+    return `warp_import aborted: the matched session ("${title(session) || "(untitled)"}") has no usable id. Nothing was changed.`
+  }
   const fallbackDir = ctx.directory || ctx.worktree || env.directory
   const notes = []
 

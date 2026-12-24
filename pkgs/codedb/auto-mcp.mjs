@@ -176,6 +176,11 @@ export async function serve(binary = process.env.CODEDB_BIN ?? '/run/current-sys
   lines.on('line', line => {
     let request;
     try { request = JSON.parse(line); } catch { output({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } }); return; }
+    // Valid JSON is not necessarily a request (#2838): a bare null (or
+    // number/string/array) reached handle(), whose request.id access
+    // threw outside its try and killed the gateway on an unhandled
+    // rejection. Refuse non-object requests in band and keep serving.
+    if (!request || typeof request !== 'object' || Array.isArray(request)) { output({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }); return; }
     const task = handle(request);
     active.add(task);
     task.finally(() => active.delete(task));

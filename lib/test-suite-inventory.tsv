@@ -47,6 +47,7 @@ pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash by the or
 pkgs/adopt/adopt.test.sh	harness	bash suite sources the shared test harness
 pkgs/brew-repair/brew-repair.test.sh	harness	bash suite sources the shared test harness
 pkgs/buffer-backup/check-lock-sync.test.py	interpreter-named	suite is run through python
+pkgs/codedb/auto-mcp.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check
 pkgs/buffer-backup/cleanup-count.test.mjs	interpreter-named	suite is run through node
 pkgs/bun-bin/check-pin-sync.test.py	interpreter-named	suite is run through python
 pkgs/check-tool-pins.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)

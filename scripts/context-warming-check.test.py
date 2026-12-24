@@ -46,6 +46,24 @@ class WarmingPolicyTests(unittest.TestCase):
         self.assertFalse(result['pass'])
         self.assertEqual(result['unmatched_warm_markers'], 1)
 
+    def test_index_keeps_window_boundaries_and_stable_equal_time_order(self):
+        markers = [('s', 1000, 'run')]
+        generations = [
+            {'session': 's', 'at': 4001, 'run': 'run', 'provider': 'p', 'model': 'late'},
+            {'session': 's', 'at': 1000, 'run': 'run', 'provider': 'p', 'model': 'first'},
+            {'session': 's', 'at': 1000, 'run': 'run', 'provider': 'p', 'model': 'second'},
+            {'session': 's', 'at': 4000, 'run': 'run', 'provider': 'p', 'model': 'boundary'},
+            {'session': 's', 'at': 999, 'run': 'other', 'provider': 'p', 'model': 'wrong-run'},
+        ]
+        result = check.evaluate_warming(
+            markers, generations, {'s': 1000},
+            {'global': False, 'models': {'p/first': True}},
+        )
+        self.assertEqual(result['checked_warm_requests'], 1)
+        self.assertEqual(result['allowed_warm_requests'], 1)
+        self.assertEqual(result['forbidden_warm_requests'], [])
+        self.assertTrue(result['pass'])
+
     def test_jsonc_layers_keep_model_override_without_mutating_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory) / 'base.jsonc'

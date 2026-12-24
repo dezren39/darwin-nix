@@ -12,7 +12,7 @@ import time
 def cli_semantic(rest):
     """Token-level flag parse: only exact flags count, never substrings."""
     try:
-        tokens = shlex.split(rest)
+        tokens = shlex.split(rest, posix=False)  # keep quotes: '--local' quoted is a value, not a flag
     except ValueError:
         tokens = rest.split()
     semantic = '(omitted: upstream hybrid default)'
@@ -29,10 +29,11 @@ def cli_semantic(rest):
             semantic = 'hybrid'
         elif tok == '--semantic' and i + 1 < len(tokens):
             i += 1
-            if tokens[i] in ('local', 'hybrid'):
-                semantic = tokens[i]
+            value = tokens[i].strip('\"\'')
+            if value in ('local', 'hybrid'):
+                semantic = value
         elif tok.startswith('--semantic='):
-            value = tok.split('=', 1)[1]
+            value = tok.split('=', 1)[1].strip('\"\'')
             if value in ('local', 'hybrid'):
                 semantic = value
         elif tok.startswith('--') and '=' not in tok and i + 1 < len(tokens) and not tokens[i + 1].startswith('-'):

@@ -139,11 +139,18 @@ if (diffPath) {
 }
 
 // The note after each live leg. A commented-out leg starts with "//" and does
-// not match, so disabled legs never borrow a note.
+// not match, so disabled legs never borrow a note. Notes are queued per leg
+// and consumed in document order (#2831): the same leg can appear in two
+// pools with different notes, and a plain leg->note map let the last pool's
+// note overwrite (and then misattribute) every earlier occurrence.
 const notes = new Map();
 for (const line of text.split("\n")) {
   const m = line.match(/^\s*"([^"]+)",?\s*\/\/\s*(.+?)\s*$/);
-  if (m) notes.set(m[1], m[2]);
+  if (m) {
+    const queue = notes.get(m[1]) ?? [];
+    queue.push(m[2]);
+    notes.set(m[1], queue);
+  }
 }
 
 const routes = cfg.experimental?.model_routes ?? {};
@@ -176,7 +183,7 @@ for (const [name, r] of pools) {
       ? `${leafModel[route]}${effort ? `#${effort}` : ""}`
       : "";
     console.log(
-      `    ${i + 1}. ${leg.padEnd(34)} ${model.padEnd(42)} ${notes.get(leg) ?? ""}`.trimEnd(),
+      `    ${i + 1}. ${leg.padEnd(34)} ${model.padEnd(42)} ${notes.get(leg)?.shift() ?? ""}`.trimEnd(),
     );
   });
 }

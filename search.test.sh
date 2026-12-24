@@ -408,6 +408,41 @@ else
   fail "brew info ran exactly once (subsequence) — got $(info_calls)"
 fi
 
+# --- #2834: a leg that cannot be enumerated is named, the other leg
+# still runs, and the report exits 1 without claiming completeness.
+APPS5="$TMP_ROOT/Applications5"
+mkdir -p "$APPS5/Hidden.app"
+FINDBIN="$TMP_ROOT/findbin"
+mkdir -p "$FINDBIN"
+REAL_FIND="$(command -v find)"
+cat > "$FINDBIN/find" <<EOF
+#!/bin/sh
+if [ "\$1" = "$APPS5" ]; then
+  echo "find: $APPS5: Permission denied" >&2
+  exit 1
+fi
+exec "$REAL_FIND" "\$@"
+EOF
+chmod +x "$FINDBIN/find"
+: > "$LOG"
+HOME="$HOME_DIR" BASH_ENV="$MAPFILE_GUARD" SEARCH_APPLICATIONS_DIR="$APPS5" STUB_BREW_LOG="$LOG" \
+  STUB_BREW_MODE=working PATH="$FINDBIN:$BIN:$PATH" \
+  bash "$SCRIPT" > "$TMP_ROOT/out" 2> "$TMP_ROOT/err"
+RC=$?
+expect_rc "unenumerable first leg exits 1" 1
+check "unenumerable first leg names the directory on stderr" \
+  grep -q "could not enumerate $APPS5" "$TMP_ROOT/err"
+check "unenumerable first leg surfaces find's own stderr" \
+  grep -q "Permission denied" "$TMP_ROOT/err"
+check "second leg still runs after an unenumerable first leg" \
+  grep -q "Checking ~/Applications" "$TMP_ROOT/out"
+check "second leg still reports its non-cask app (unenumerable first leg)" \
+  grep -qx bar "$TMP_ROOT/out"
+check "incomplete inventory is named, not claimed complete" \
+  grep -q "inventory incomplete" "$TMP_ROOT/err"
+check "incomplete inventory does not claim the empty result" \
+  bash -c "! grep -qx 'No non-Homebrew apps found.' '$TMP_ROOT/out'"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all search.sh checks passed"
 harness_summary

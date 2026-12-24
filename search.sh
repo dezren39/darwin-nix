@@ -246,22 +246,45 @@ check_if_brew_installed() {
 # it no comparison is possible at all; a missing scan directory only
 # empties one of the two scan sources.)
 APPLICATIONS_DIR="${SEARCH_APPLICATIONS_DIR:-/Applications}"
-echo "Checking $APPLICATIONS_DIR..."
-if [ -d "$APPLICATIONS_DIR" ]; then
-    find "$APPLICATIONS_DIR" -maxdepth 1 -name "*.app" -print0 | while IFS= read -r -d '' app; do
-        check_if_brew_installed "$app"
-    done
-else
-    echo "$APPLICATIONS_DIR directory does not exist"
-fi
 
-echo "Checking ~/Applications..."
-if [ -d ~/Applications ]; then
-    find ~/Applications -maxdepth 1 -name "*.app" -print0 | while IFS= read -r -d '' app; do
+# A leg that exists but cannot be enumerated is not an empty leg
+# (#2834): the old `find | while` pipeline under pipefail + set -e
+# aborted the whole report on find's raw stderr -- the other leg
+# never ran and no summary distinguished partial from complete.
+# Capture each leg's enumeration with its status checked (the #957
+# treatment), name a failure, still run the other leg, and exit 1
+# at the end without claiming a complete inventory.
+SCAN_FAILED=0
+scan_applications() { # scan_applications <dir> <label>
+    local dir="$1" label="$2"
+    echo "Checking $label..."
+    if [ ! -d "$dir" ]; then
+        echo "$label directory does not exist"
+        return
+    fi
+    local list_file err_file app
+    list_file=$(mktemp)
+    err_file=$(mktemp)
+    if ! find "$dir" -maxdepth 1 -name "*.app" -print0 >"$list_file" 2>"$err_file"; then
+        echo "search: error: could not enumerate $dir -- its apps could not be inventoried" >&2
+        if [[ -s "$err_file" ]]; then
+            sed 's/^/  /' "$err_file" >&2
+        fi
+        SCAN_FAILED=1
+    fi
+    while IFS= read -r -d '' app; do
         check_if_brew_installed "$app"
-    done
-else
-    echo "~/Applications directory does not exist"
+    done < "$list_file"
+    rm -f "$list_file" "$err_file"
+}
+scan_applications "$APPLICATIONS_DIR" "$APPLICATIONS_DIR"
+scan_applications ~/Applications "~/Applications"
+
+if [[ "$SCAN_FAILED" -ne 0 ]]; then
+    count=$(wc -l < "$UNMANAGED_APPS_FILE" | tr -d ' ')
+    echo "search: error: inventory incomplete -- at least one directory could not be enumerated" >&2
+    echo "Found ${count} app(s) not installed via Homebrew in the directories that could be enumerated."
+    exit 1
 fi
 
 if [[ ! -s "$UNMANAGED_APPS_FILE" ]]; then

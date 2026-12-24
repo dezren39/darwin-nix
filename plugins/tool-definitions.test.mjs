@@ -421,6 +421,24 @@ await test("reapply ignores tools that are absent from the event", async () => {
   hook({ tools: { other: { description: "untouched" } } })
 })
 
+await test("empty TOOL_DEFINITIONS_DIR falls back to the default dir (#2833)", async () => {
+  const home = join(ROOT, "empty-env-home")
+  const defs = join(home, ".config", "nix", "tool-definitions")
+  await mkdir(defs, { recursive: true })
+  await writeFile(join(defs, "shell.txt"), "DEFAULT DIR SHELL BODY")
+  const prevHome = process.env.HOME
+  process.env.HOME = home
+  try {
+    const plugin = await loadPlugin("")
+    const { ctx, rec } = makeCtx()
+    await plugin.setup(ctx)
+    assert.equal(rec.updates.get("shell"), "DEFAULT DIR SHELL BODY")
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+  }
+})
+
 await rm(ROOT, { recursive: true, force: true })
 console.log(`\ntool-definitions: ${passed} tests passed`)
 if (process.exitCode) console.error("tool-definitions: FAILURES above")

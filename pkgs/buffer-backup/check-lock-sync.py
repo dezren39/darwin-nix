@@ -50,13 +50,32 @@ def read_text(path: Path) -> str:
         raise ValueError(f"{path}: not valid UTF-8: {exc}") from exc
 
 
+def strict_loads(text: str, path: Path):
+    # Duplicate keys are ambiguous, not in sync (#2790): plain
+    # json.loads keeps the last value, so a duplicated "version" in
+    # package-lock.json (or a duplicated "dependencies" block in
+    # package.json) read as whichever came second and could print
+    # "in sync". Reject any duplicate key as malformed -- ValueError
+    # naming the file, exit 2 via main() -- like check-pin-sync
+    # (#2770).
+    def no_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"{path}: duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=no_duplicate_keys)
+
+
 def npm_versions(lock_path: Path) -> dict[str, str]:
     # Shape validation (#1159): a file that parses as JSON but has the
     # wrong shape (a list at the top level, a non-object "packages", a
     # non-object entry) used to raise AttributeError/TypeError here and
     # traceback at exit 1 -- the "lockfiles disagree" signal. Raise
     # ValueError naming the file instead; main() maps it to exit 2.
-    lock = json.loads(read_text(lock_path))
+    lock = strict_loads(read_text(lock_path), lock_path)
     if not isinstance(lock, dict):
         raise ValueError(f"{lock_path}: expected a JSON object")
     packages = lock.get("packages", {})
@@ -166,7 +185,7 @@ def main() -> int:
             return invocation_error(f"{root / name}: no such file")
     current = root / "package.json"
     try:
-        package = json.loads(read_text(current))
+        package = strict_loads(read_text(current), current)
         # Shape validation (#1159), as in npm_versions: wrong-shaped
         # package.json content is an invocation error, not a traceback.
         if not isinstance(package, dict):

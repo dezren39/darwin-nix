@@ -382,6 +382,36 @@ def main():
             os.path.join(duplicate_conflict, "bun.lock"),
         )
 
+        # Duplicate JSON keys (#2790): plain json.loads last-wins, so a
+        # duplicated "version" in package-lock.json read as the second
+        # value and printed in sync; a duplicated "dependencies"
+        # block in package.json hid the first block. Malformed:
+        # exit 2 naming the file, never exit 0 or 1.
+        dup_lock = os.path.join(tmp, "dup-lock-key")
+        seed_package(dup_lock)
+        write(
+            os.path.join(dup_lock, "package-lock.json"),
+            '{"packages": {"node_modules/example-dep":'
+            ' {"version": "2.0.0", "version": "1.0.0"}}}',
+        )
+        expect_invocation_error(
+            "package-lock.json duplicate version key",
+            run(dup_lock),
+            os.path.join(dup_lock, "package-lock.json"),
+        )
+        dup_pkg = os.path.join(tmp, "dup-package-key")
+        seed_package(dup_pkg)
+        write(
+            os.path.join(dup_pkg, "package.json"),
+            '{"dependencies": {"hidden-dep": "^1.0.0"},'
+            ' "dependencies": {"example-dep": "^1.0.0"}}',
+        )
+        expect_invocation_error(
+            "package.json duplicate dependencies key",
+            run(dup_pkg),
+            os.path.join(dup_pkg, "package.json"),
+        )
+
     # Baselines on the real tree: no-arg and single-dir calls exit 0.
     for name, args in (("no-arg baseline", ()), ("dir baseline", (HERE,))):
         result = run(*args)

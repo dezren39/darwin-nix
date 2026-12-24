@@ -223,6 +223,15 @@ def _strip_trailing_sep(path: str) -> str:
     return stripped if stripped else os.sep
 
 
+def _normalize_entry(entry: str) -> str:
+    # Stored entries may carry a trailing separator (#2787): another
+    # tool (or an older version) can record "/path/to/dir/" where the
+    # canonical target here is "/path/to/dir". Compare normalized, or
+    # check reports a false "not excluded", add duplicates the entry,
+    # and remove silently exits 0 without dropping the stale entry.
+    return _strip_trailing_sep(entry) if entry else entry
+
+
 def _canonicalize_target(raw_path: str, *, allow_missing: bool) -> str:
     if not raw_path or not raw_path.strip():
         raise SpotlightError("target path must not be empty")
@@ -307,11 +316,17 @@ def reconcile_paths(
         print(f"spotlight-privacy-exclude: {exc}", file=stderr)
         return EXIT_ERROR
 
-    current = set(initial)
+    # Remember each entry's stored spelling (#2787): remove must name
+    # the entry as stored (e.g. with its trailing separator) for the
+    # backend to drop that entry.
+    stored_spelling: dict[str, str] = {}
+    for entry in initial:
+        stored_spelling.setdefault(_normalize_entry(entry), entry)
+    current = set(stored_spelling)
     target_set = {canon for _, canon in resolved}
     # Every pre-existing Search Privacy entry outside the paths being removed
     # must still be present after each mutation.
-    preserved = set(initial) if mode != "remove" else (set(initial) - target_set)
+    preserved = set(current) if mode != "remove" else (current - target_set)
 
     for _raw, canon in resolved:
         if mode == "check":
@@ -338,7 +353,7 @@ def reconcile_paths(
                 failures.append(msg)
                 continue
 
-            after_set = set(after)
+            after_set = {_normalize_entry(entry) for entry in after}
             if canon not in after_set:
                 msg = f"spotlight-privacy-exclude: Spotlight did not retain exclusion for {canon} on readback"
                 print(msg, file=stderr)
@@ -366,7 +381,7 @@ def reconcile_paths(
         if canon not in current:
             continue
         try:
-            backend.set_exclusion(canon, False)
+            backend.set_exclusion(stored_spelling.get(canon, canon), False)
             after = backend.list_exclusions()
         except UnsupportedSpotlightAPIError as exc:
             print(f"spotlight-privacy-exclude: unsupported: {exc}", file=stderr)
@@ -377,7 +392,7 @@ def reconcile_paths(
             failures.append(msg)
             continue
 
-        after_set = set(after)
+        after_set = {_normalize_entry(entry) for entry in after}
         if canon in after_set:
             msg = f"spotlight-privacy-exclude: Spotlight retained {canon} after removal"
             print(msg, file=stderr)

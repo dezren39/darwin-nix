@@ -570,6 +570,27 @@ def _append_serialize_probes():
                 "2755 non-finite fields write nothing",
                 not os.path.exists(_event.LOG),
             )
+            # #2789: the importable path carries the CLI's guards -- a
+            # ts= field must not overwrite the record timestamp, and
+            # empty source/event must not append junk records.
+            for label, call in (
+                ("ts field", lambda: _event.append_event("probe", "probe.event", ts="1970-01-01")),
+                ("empty source", lambda: _event.append_event("", "probe.event")),
+                ("empty event", lambda: _event.append_event("probe", "")),
+            ):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    ok = call()
+                check(f"2789 {label} returns False", ok is False, repr(ok))
+                check(
+                    f"2789 {label} named on stderr",
+                    "service-event:" in err.getvalue(),
+                    err.getvalue(),
+                )
+            check(
+                "2789 guarded calls write nothing",
+                not os.path.exists(_event.LOG),
+            )
             check(
                 "2729 serializable control appends",
                 _event.append_event("probe", "probe.event", seq=1) is True,

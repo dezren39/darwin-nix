@@ -1153,6 +1153,72 @@ ps1_check rc0-wrongpid "raise:" "rc=0 row for a different pid raises (not proof 
 ps1_check rc0-extra "raise:" "rc=0 matching row plus extra output raises"
 ps1_check rc0-valid "row:4242:/bin/fake serve" "rc=0 matching identity row returns the record"
 
+# === 9. Loaded-image executable evidence (#2582) ============================
+# prove_expected_executable must trust the kernel-loaded image, not argv:
+# a selected path spoofed into another process's command line must NOT
+# establish the selected build, and lookup failures (ESRCH, unreadable
+# identity) must raise rather than silently pass or fail by default.
+PIDPATH_STUB="$SIM/bin/pidpath-stub"
+PIDPATH_MODE="$SIM/pidpath-mode"
+cat >"$PIDPATH_STUB" <<EOF
+#!$BASH_BIN
+mode="\$(cat "$PIDPATH_MODE")"
+case "\$mode" in
+  old-image) echo "$SIM/core-v1/bin/opencode"; exit 0 ;;
+  selected-image) echo "$SIM/core-v2/bin/opencode"; exit 0 ;;
+  multiline) echo "$SIM/core-v2/bin/opencode"; echo "$SIM/core-v1/bin/opencode"; exit 0 ;;
+  esrch) exit 1 ;;
+  unreadable) echo "pidpath: operation not permitted" >&2; exit 2 ;;
+  *) echo "unknown stub mode: \$mode" >&2; exit 3 ;;
+esac
+EOF
+chmod +x "$PIDPATH_STUB"
+
+prove_check() { # mode args expected label
+  printf '%s' "$1" >"$PIDPATH_MODE"
+  if "$PYTHON3" -I - "$MANAGER_SCRIPT" "$PIDPATH_STUB" "$2" "$SIM/core-v2/bin/opencode" "$3" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("barrier", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+helper, args, expected_exe, expect = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+if expect in ("fallback-true", "fallback-false"):
+    if sys.platform == "darwin":
+        print("skip")
+        sys.exit(0)
+    cfg = {"pidpath": ""}
+    want = expect == "fallback-true"
+    try:
+        got = mod.prove_expected_executable(cfg, 4242, args, expected_exe, "")
+        outcome = "true" if got else "false"
+    except RuntimeError as exc:
+        outcome = f"raise:{exc}"
+    print(outcome)
+    sys.exit(0 if outcome == ("true" if want else "false") else 1)
+cfg = {"pidpath": helper}
+try:
+    got = mod.prove_expected_executable(cfg, 4242, args, expected_exe, "")
+    outcome = "true" if got else "false"
+except RuntimeError as exc:
+    outcome = f"raise:{exc}"
+print(outcome)
+sys.exit(0 if outcome.startswith(expect) else 1)
+PY
+  then
+    ok "loaded-image $4"
+  else
+    fail "loaded-image $4"
+  fi
+}
+
+prove_check old-image "$SIM/core-v2/bin/opencode serve --port 49999" "false" "spoofed selected path in argv + old loaded image -> refused"
+prove_check selected-image "/bin/unrelated serve --port 49999" "true" "actual selected loaded image (unrelated argv) -> accepted"
+prove_check esrch "$SIM/core-v2/bin/opencode serve" "raise:" "ESRCH loaded-image lookup raises"
+prove_check multiline "$SIM/core-v2/bin/opencode serve" "raise:" "multi-line helper output raises"
+prove_check unreadable "$SIM/core-v2/bin/opencode serve" "raise:" "unreadable process identity raises"
+prove_check none "$SIM/core-v2/bin/opencode serve" "fallback-true" "no native source: cmdline fallback accepts selected argv0"
+prove_check none "/bin/other serve" "fallback-false" "no native source: cmdline fallback refuses other argv0"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "ALL PASS"
 harness_summary

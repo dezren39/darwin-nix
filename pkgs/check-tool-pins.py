@@ -53,8 +53,18 @@ def pinned_version(root: Path, rel: Path) -> str:
     if not isinstance(data, dict):
         raise InvocationError(f"{rel}: expected a JSON object")
     version = data.get("version")
-    if not isinstance(version, str) or not version:
-        raise InvocationError(f"{rel}: 'version' must be a non-empty string")
+    # #2727: a whitespace-only or whitespace-padded version (" ", " 1.6.2 ")
+    # is malformed, not drift -- it used to pass the non-empty check and
+    # exit 1 as if the pin merely lagged upstream. Sibling check-pin-sync
+    # rejects the same shape as malformed.
+    if (
+        not isinstance(version, str)
+        or not version
+        or any(ch.isspace() for ch in version)
+    ):
+        raise InvocationError(
+            f"{rel}: 'version' must be a non-empty string without whitespace"
+        )
     return version
 
 
@@ -73,7 +83,14 @@ def twg_upstream() -> str:
     match = re.search(r'^DEFAULT_VERSION="([^"]+)"', text, re.MULTILINE)
     if match is None:
         raise InvocationError("twg installer has no DEFAULT_VERSION")
-    return match.group(1)
+    version = match.group(1)
+    # #2727: DEFAULT_VERSION=" " is unreadable upstream, not a version the
+    # pin drifts from.
+    if any(ch.isspace() for ch in version):
+        raise InvocationError(
+            "twg installer DEFAULT_VERSION is blank or whitespace-padded"
+        )
+    return version
 
 
 def codedb_upstream(timeout=GH_TIMEOUT_S) -> str:
@@ -95,7 +112,14 @@ def codedb_upstream(timeout=GH_TIMEOUT_S) -> str:
     tag = proc.stdout.strip()
     if proc.returncode != 0 or not tag:
         raise InvocationError(f"cannot read latest codedb release: {proc.stderr.strip()}")
-    return tag.removeprefix("v")
+    version = tag.removeprefix("v")
+    # #2727: a bare "v" tag (or "v 1.2") leaves an empty/whitespace version;
+    # that is unreadable upstream, not drift.
+    if not version or any(ch.isspace() for ch in version):
+        raise InvocationError(
+            f"cannot read latest codedb release: malformed tag {tag!r}"
+        )
+    return version
 
 
 def usage() -> str:

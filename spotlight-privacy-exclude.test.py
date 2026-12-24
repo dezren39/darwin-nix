@@ -319,6 +319,33 @@ class SpotlightPrivacyExcludeTests(unittest.TestCase):
             [(self.canon_worktree, False), (canon_deleted, False)],
         )
 
+    def test_remove_allows_file_or_symlink_replacement(self) -> None:
+        # #2728: remove is stale-entry cleanup. An excluded directory
+        # replaced by a regular file or by a symlink must still be
+        # removable; the symlink's target entry must not be touched.
+        replaced_file = self.root / "replaced-by-file"
+        replaced_file.write_text("hi\n", encoding="utf-8")
+        replaced_link = self.root / "replaced-by-link"
+        replaced_link.symlink_to(self.worktree)
+        canon_file = os.path.join(os.path.realpath(self.root), "replaced-by-file")
+        canon_link = os.path.join(os.path.realpath(self.root), "replaced-by-link")
+        backend = FakeBackend(
+            initial=[canon_file, canon_link, self.canon_worktree]
+        )
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(replaced_file), str(replaced_link)],
+            backend,
+            mode="remove",
+            out=out,
+            err=err,
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertEqual(backend.entries, [self.canon_worktree])
+        self.assertEqual(
+            backend.set_calls, [(canon_file, False), (canon_link, False)]
+        )
+
     def test_remove_failures_retained_and_unrelated_dropped(self) -> None:
         backend_retained = FakeBackend(
             initial=[self.canon_worktree],

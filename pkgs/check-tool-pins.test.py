@@ -76,6 +76,17 @@ def main_probes():
     check("non-object pin exits 2", code == 2, f"got {code}")
     check("non-object pin names the file", "pkgs/codedb/hashes.json" in err, err)
 
+    # #2727: whitespace-only / whitespace-padded pins are malformed
+    # (exit 2 naming the file), not drift (exit 1).
+    for bad_version in (" ", " 1.4.6", "1.4.6 "):
+        bad = make_repo(bad_version, "0.2.5864")
+        code, _, err = run(bad, "1.4.6", "0.2.5864")
+        check(
+            f"whitespace pin {bad_version!r} exits 2",
+            code == 2 and "pkgs/twg-cli/hashes.json" in err,
+            f"got {code}: {err}",
+        )
+
     missing = Path(tempfile.mkdtemp())
     code, _, err = run(missing, "1.4.6", "0.2.5864")
     check("missing pin files exit 2", code == 2, f"got {code}")
@@ -120,6 +131,20 @@ def timeout_probes():
         os.environ["PATH"] = str(fake_gh("#!/bin/sh\necho v9.9.9\n")) + os.pathsep + old_path
         tag = real_upstream(timeout=5)
         check("answering gh returns its tag", tag == "9.9.9", tag)
+
+        # #2727: a bare "v" tag leaves an empty version: unreadable
+        # upstream (InvocationError), not drift.
+        os.environ["PATH"] = str(fake_gh("#!/bin/sh\necho v\n")) + os.pathsep + old_path
+        try:
+            real_upstream(timeout=5)
+            raised = None
+        except mod.InvocationError as exc:
+            raised = exc
+        check(
+            "bare-v codedb tag raises InvocationError",
+            raised is not None and "malformed tag" in str(raised),
+            str(raised),
+        )
 
         # End to end: main reports the timeout as exit 2, one line, no traceback.
         os.environ["PATH"] = str(fake_gh("#!/bin/sh\nsleep 10\n")) + os.pathsep + old_path
@@ -191,6 +216,20 @@ def installer_probes():
         check(
             "oversized error names the installer limit",
             raised is not None and "exceeds" in str(raised),
+            str(raised),
+        )
+
+        # #2727: DEFAULT_VERSION=" " is unreadable upstream, not drift.
+        blank = StubResponse(b'#!/bin/sh\nDEFAULT_VERSION=" "\n')
+        mod.urllib.request.urlopen = lambda url, timeout=None: blank
+        try:
+            REAL_TWG_UPSTREAM()
+            raised = None
+        except mod.InvocationError as exc:
+            raised = exc
+        check(
+            "blank DEFAULT_VERSION raises InvocationError",
+            raised is not None and "DEFAULT_VERSION" in str(raised),
             str(raised),
         )
     finally:

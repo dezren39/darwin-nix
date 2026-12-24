@@ -348,6 +348,25 @@ out="$(cd "$TMP_ROOT/q4" && PATH="$TMP_ROOT/qwin:$PATH" bash "$SCRIPT" --dry-run
 (( rc == 0 )) && ok "Q: successful scutil run exits 0" || fail "Q: successful scutil run exited $rc, want 0: $out"
 [[ "$out" == *"SCUTILMAC = {"* && "$out" != *"HOSTNAMEMAC = {"* ]] && ok "Q: scutil result wins over hostname fallback" || fail "Q: scutil result did not win: $out"
 
+# R: concurrent additions for different hosts must both survive (#2535).
+# Before the lock, both invocations snapshotted the same flake and the
+# later rename dropped the other host while both reported success.
+# Repeat the pair so a lost-update race cannot slip through by timing.
+r_lost=0
+for i in 1 2 3 4 5; do
+  new_flake "$TMP_ROOT/r$i"
+  (cd "$TMP_ROOT/r$i" && bash "$SCRIPT" --host ALPHA >/dev/null 2>&1) &
+  pid_a=$!
+  (cd "$TMP_ROOT/r$i" && bash "$SCRIPT" --host BETA >/dev/null 2>&1) &
+  pid_b=$!
+  wait "$pid_a" || r_lost=1
+  wait "$pid_b" || r_lost=1
+  grep -q '^      ALPHA = {$' "$TMP_ROOT/r$i/flake.nix" || r_lost=1
+  grep -q '^      BETA = {$' "$TMP_ROOT/r$i/flake.nix" || r_lost=1
+  [[ -e "$TMP_ROOT/r$i/flake.nix.adopt.lock" ]] && r_lost=1
+done
+(( r_lost == 0 )) && ok "R: concurrent additions both survive, lock cleaned up" || fail "R: a concurrent addition was lost or the lock leaked"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all adopt tests passed"
 harness_summary

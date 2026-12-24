@@ -199,6 +199,15 @@ cp -f "$index_src" "$index_tmp" || {
 # byte-identical when nothing changed; pipefail makes a failed find fail
 # the pipeline, so the enumeration failure is caught here and nothing
 # publishes (the #860 guarantee, now extended to all three outputs).
+# A non-directory installed source (#2762): find on a regular file
+# with -mindepth 1 prints nothing and exits 0, so a replaced/corrupt
+# extensions/installed published an empty installed.txt as a
+# successful snapshot over the prior list. A missing directory
+# already failed via find; a non-directory fails the same way.
+if [[ ! -d "$installed_src" ]]; then
+    echo "backup-zed: cannot enumerate installed extensions: $installed_src is not a directory" >&2
+    exit 1
+fi
 find "$installed_src" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort > "$installed_tmp" || {
     echo "backup-zed: cannot enumerate installed extensions: $installed_src" >&2
     exit 1

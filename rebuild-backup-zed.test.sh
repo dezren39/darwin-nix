@@ -319,6 +319,19 @@ check "backup-zed.sh failed enumeration names the enumeration on stderr" \
   grep -q "cannot enumerate installed extensions" "$TMP_ROOT/err"
 check_prior_snapshot "backup-zed.sh failed enumeration"
 check_no_zed_leftovers "backup-zed.sh failed enumeration leaves no temp files"
+
+# Installed source replaced by a regular file (#2762): find on a file
+# with -mindepth 1 exits 0 printing nothing, so this used to publish
+# an empty installed.txt as a successful snapshot. It must fail like
+# the missing-directory case, preserving the prior snapshot.
+echo "not a directory" > "$ZED_INSTALLED_SRC"
+run_script "$BACKUP_WORK" backup-zed.sh
+expect_rc "backup-zed.sh installed source a regular file exits nonzero" 1
+check "backup-zed.sh installed source a regular file names the enumeration on stderr" \
+  grep -q "cannot enumerate installed extensions" "$TMP_ROOT/err"
+check_prior_snapshot "backup-zed.sh installed source a regular file"
+check_no_zed_leftovers "backup-zed.sh installed source a regular file leaves no temp files"
+rm "$ZED_INSTALLED_SRC"
 mv "$ZED_INSTALLED_SRC.away" "$ZED_INSTALLED_SRC"
 
 # Success: all three outputs publish the new backup, temps cleaned up.

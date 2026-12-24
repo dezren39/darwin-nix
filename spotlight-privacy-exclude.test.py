@@ -484,6 +484,45 @@ class SpotlightPrivacyExcludeTests(unittest.TestCase):
         self.assertEqual(backend.entries, [self.canon_tmp])
         self.assertEqual(backend.set_calls, [(self.canon_tmp, True)])
 
+    def test_root_and_nul_paths_refused_but_root_removable(self) -> None:
+        # #2764: "/" (and "/." realpathing to it) is never a
+        # per-directory exclusion; a NUL-bearing path would be
+        # truncated by CFStringCreateWithCString to its prefix.
+        backend = FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            ["/", "/.", f"{self.worktree}\x00evil", str(self.tmp_dir)],
+            backend,
+            mode="add",
+            out=out,
+            err=err,
+        )
+        self.assertEqual(rc, MOD.EXIT_ERROR)
+        self.assertIn("refusing to exclude the filesystem root", err.getvalue())
+        self.assertIn("NUL byte", err.getvalue())
+        # Only the valid path was excluded; no prefix of the
+        # NUL-bearing path was touched.
+        self.assertEqual(backend.entries, [self.canon_tmp])
+        self.assertEqual(backend.set_calls, [(self.canon_tmp, True)])
+
+        # Check mode refuses the root too.
+        out2, err2 = io.StringIO(), io.StringIO()
+        rc2 = MOD.reconcile_paths(
+            ["/"], backend, mode="check", out=out2, err=err2
+        )
+        self.assertEqual(rc2, MOD.EXIT_ERROR)
+        self.assertIn("filesystem root", err2.getvalue())
+
+        # Remove mode stays allowed for a root entry that somehow
+        # exists, so it can be cleaned up.
+        backend_root = FakeBackend(initial=["/", self.canon_tmp])
+        out3, err3 = io.StringIO(), io.StringIO()
+        rc3 = MOD.reconcile_paths(
+            ["/"], backend_root, mode="remove", out=out3, err=err3
+        )
+        self.assertEqual(rc3, MOD.EXIT_OK, err3.getvalue())
+        self.assertEqual(backend_root.entries, [self.canon_tmp])
+
     def test_core_services_backend_decode_and_set_with_release_checks(self) -> None:
         dlopen, state = make_fake_cf_env(
             array_items=[b"/Users/example/One", b"/Users/example/Two"],

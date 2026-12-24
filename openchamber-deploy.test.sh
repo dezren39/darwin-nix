@@ -436,7 +436,7 @@ rc=$(run_boot "$b_env_missing")
 check "bootstrap: env shebang waits for the real interpreter, not env itself" $?
 b_env_ready="$work/boot-env-ready"
 mkdir -p "$b_env_ready/state"
-printf '#!/usr/bin/env BOOT_ENV_MARKER=present /bin/sh\necho "$BOOT_ENV_MARKER" > "$ROOT/ran.log"\n' > "$b_env_ready/store-start"
+printf '#!/usr/bin/env -S BOOT_ENV_MARKER=present /bin/sh\necho "$BOOT_ENV_MARKER" > "$ROOT/ran.log"\n' > "$b_env_ready/store-start"
 chmod +x "$b_env_ready/store-start"
 ln -sfn "$b_env_ready/store-start" "$b_env_ready/state/start"
 rc=$(run_boot "$b_env_ready")

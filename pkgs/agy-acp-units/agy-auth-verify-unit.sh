@@ -23,6 +23,30 @@
 # before exec.
 
 log="$HOME/.local/state/fleet/agy-auth-verify.log"
+mkdir -p "$(dirname "$log")"
+
+# Invocation association (darwin-nix#2617): the verdict log is shared,
+# so line-count growth alone let a CONCURRENT invocation's OK line
+# satisfy a run that left no verdict of its own. Hold an exclusive
+# lock across snapshot -> verifier -> verdict read, so wrapper runs
+# serialize and the snapshot is taken only after any peer's verdict
+# is already in the log. Fail closed if flock is unavailable rather
+# than judging by an unassociated line. Exactly one appended line is
+# also required below: extra lines mean another writer interleaved,
+# which is ambiguous evidence, not proof.
+flock_bin="$(command -v flock || true)"
+if [ -z "$flock_bin" ] && [ -x /run/current-system/sw/bin/flock ]; then
+  flock_bin=/run/current-system/sw/bin/flock
+fi
+if [ -z "$flock_bin" ]; then
+  echo "agy-auth-verify: flock not found; refusing to judge by an unassociated verdict line" >&2
+  exit 1
+fi
+exec 9>"$log.lock"
+if ! "$flock_bin" 9; then
+  echo "agy-auth-verify: could not lock $log.lock; refusing to judge by an unassociated verdict line" >&2
+  exit 1
+fi
 
 lines_before=0
 if [ -f "$log" ]; then
@@ -38,6 +62,11 @@ fi
 
 if [ "$lines_after" -le "$lines_before" ]; then
   echo "agy-auth-verify: the verify run left no verdict in $log (log lines $lines_before -> $lines_after); refusing to judge by an earlier run's verdict" >&2
+  exit 1
+fi
+
+if [ "$lines_after" -ne $((lines_before + 1)) ]; then
+  echo "agy-auth-verify: $((lines_after - lines_before)) verdict lines appended during the run, expected exactly 1; another writer interleaved, refusing to judge by an unassociated verdict" >&2
   exit 1
 fi
 

@@ -510,6 +510,17 @@ def _append_serialize_probes():
                 "2729 unserializable field writes nothing",
                 not os.path.exists(_event.LOG),
             )
+            # #2755: non-finite floats must not write bare NaN /
+            # Infinity tokens (invalid JSON) into the log.
+            for label, bad in (("nan", float("nan")), ("inf", float("inf"))):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    ok = _event.append_event("probe", "probe.event", bad=bad)
+                check(f"2755 {label} field returns False", ok is False, repr(ok))
+            check(
+                "2755 non-finite fields write nothing",
+                not os.path.exists(_event.LOG),
+            )
             check(
                 "2729 serializable control appends",
                 _event.append_event("probe", "probe.event", seq=1) is True,

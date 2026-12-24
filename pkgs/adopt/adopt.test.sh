@@ -379,6 +379,16 @@ out="$(cd "$TMP_ROOT/s" && bash "$SCRIPT" --dry-run 2>&1)"; rc=$?
 [[ "$out" == *"no 'hosts = {' map found"* ]] && ok "S: dry-run names the missing hosts map" || fail "S: dry-run error does not name the missing map: $out"
 diff -q "$TMP_ROOT/s/before" "$TMP_ROOT/s/flake.nix" >/dev/null && ok "S: failed dry-run changed nothing" || fail "S: failed dry-run changed the flake"
 
+# T: a second same-indent hosts map must not receive the entry (#2754).
+new_flake "$TMP_ROOT/t"
+cat >> "$TMP_ROOT/t/flake.nix" <<'EOF'
+    hosts = {
+    };
+EOF
+out="$(cd "$TMP_ROOT/t" && bash "$SCRIPT" --host GAMMA 2>&1)"; rc=$?
+(( rc == 0 )) && ok "T: adopt with a second hosts map exits 0" || fail "T: adopt exited $rc: $out"
+[[ $(grep -c '^      GAMMA = {$' "$TMP_ROOT/t/flake.nix") -eq 1 ]] && ok "T: entry inserted exactly once" || fail "T: entry inserted $(grep -c '^      GAMMA = {$' "$TMP_ROOT/t/flake.nix") times"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all adopt tests passed"
 harness_summary

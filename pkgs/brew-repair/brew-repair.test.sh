@@ -75,6 +75,7 @@ case "$1" in
       rename) printf '%s\n' docker alpha ;;
       delimiter) printf '%s\n' alpha ;;
       empty-app) printf '%s\n' alpha ;;
+      nested-app) printf '%s\n' alpha ;;
       *) printf '%s\n' alpha beta ;;
     esac ;;
   info)
@@ -87,6 +88,7 @@ case "$1" in
       rename) printf '%s\n' '{"casks":[{"token":"docker-desktop","old_tokens":["docker"],"artifacts":[{"app":["Docker.app"]}]},{"token":"alpha","artifacts":[{"app":["Alpha.app"]}]}]}' ;;
       delimiter) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":["Odd|Name.app"]}]}]}' ;;
       empty-app) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":[""]}]}]}' ;;
+      nested-app) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":["Nested/Alpha.app"]}]}]}' ;;
       *) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":["Alpha.app"]}]},{"token":"beta","artifacts":[{"app":["Beta.app"]}]}]}' ;;
     esac ;;
   reinstall)
@@ -424,6 +426,17 @@ grep -q "no usable app name" "$TMP_ROOT/stderr" || fail "X: empty app artifact n
 grep -q "All cask apps are healthy" <<<"$out_x" && fail "X: healthy verdict printed for an empty app artifact"
 [[ $(reinstall_count) -eq 0 ]] || fail "X: reinstall proposed for an unverifiable cask"
 [[ $failures -eq $start ]] && ok "X: empty app artifact fails the scan, exit 1, no healthy verdict"
+
+# ─── Scenario Y (#2753): nested app source path checks its basename ───────
+# The staged source "Nested/Alpha.app" installs as Alpha.app; checking
+# the verbatim path reported the cask broken on every run.
+start=$failures
+mkdir -p "$FAKE_HOME/Applications/Alpha.app"
+out_y="$(BREW_STUB_MODE=nested-app run_brew_repair -n)"
+rc_y=$?
+[[ $rc_y -eq 0 ]] || fail "Y: expected exit 0 with Alpha.app present, got $rc_y"
+grep -q "All cask apps are healthy!" <<<"$out_y" || fail "Y: nested source path not checked by basename"
+[[ $failures -eq $start ]] && ok "Y: nested app source path is healthy by basename (#2753)"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all brew-repair tests passed"

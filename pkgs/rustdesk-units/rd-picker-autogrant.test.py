@@ -18,6 +18,7 @@ stubbed and asserts:
 Run: python3 rd-picker-autogrant.test.py  (exit 0 = pass)
 """
 import importlib.machinery
+import math
 import importlib.util
 import os
 import sys
@@ -93,7 +94,14 @@ for name, picker in (
         ("short-size", {"pid": 4242, "at": [100, 100], "size": [400],
                         "workspace": {"id": 5}}),
         ("zero-width", {"pid": 4242, "at": [100, 100], "size": [0, 300],
-                        "workspace": {"id": 5}})):
+                        "workspace": {"id": 5}}),
+        # Case 5 (#2752): non-finite geometry -- NaN at raised in
+        # click()'s round(), infinite size passed size > 0.
+        ("nan-at", {"pid": 4242, "at": [math.nan, 100], "size": [400, 300],
+                    "workspace": {"id": 5}}),
+        ("inf-size", {"pid": 4242, "at": [100, 100],
+                      "size": [math.inf, 300],
+                      "workspace": {"id": 5}})):
     calls = []
     mod.ydotool = lambda *a: calls.append(a) or True
     mod.active_ws = lambda: 5

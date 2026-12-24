@@ -306,6 +306,19 @@ if [ ! -e "$outside/keep-me" ]; then fail "symlinked zz: target contents were de
 if [ -L "$link_root/zz" ] || [ -e "$link_root/zz" ]; then fail "symlinked zz: link was kept"; fi
 if [ -e "$link_root/aa" ]; then fail "symlinked zz: non-zz entries were not swept"; fi
 
+# Symlinked root (#2742): refused by name, target never emptied,
+# link left intact.
+linkroot_target="$TMP_ROOT/linkroot-target"
+mkdir -p "$linkroot_target/zz"
+touch "$linkroot_target/keep-me" "$linkroot_target/zz/keep-me-too"
+ln -s "$linkroot_target" "$TMP_ROOT/linkroot"
+rc=0
+bash "$HELPER" "$TMP_ROOT/linkroot" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -eq 0 ]; then fail "symlinked root: expected non-zero exit, got 0"; fi
+if ! grep -qF "refusing to sweep symlinked root: $TMP_ROOT/linkroot" "$TMP_ROOT/err"; then fail "symlinked root: refusal not named on stderr"; fi
+if [ ! -e "$linkroot_target/keep-me" ] || [ ! -e "$linkroot_target/zz/keep-me-too" ]; then fail "symlinked root: target contents were deleted"; fi
+if [ ! -L "$TMP_ROOT/linkroot" ]; then fail "symlinked root: link was removed"; fi
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "PASS: /private/var/folders cleaning logic verified successfully."
 harness_summary

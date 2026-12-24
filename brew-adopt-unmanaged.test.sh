@@ -440,6 +440,23 @@ check "five-component build, matching cask: exit 0" test $rc -eq 0
 check "five-component build, matching cask: bundle handoff logged" out_has "brew bundle will install the vendored pkg"
 cp "$tmp/onedrive.rb.orig" "$vendored_rb"
 
+# 21. Symlinked Chrome bundle (#2744): [ -d ] follows the link, so
+# the ownership fix would chown -R the target tree outside the
+# applications dir, as root. Fail closed: exit 1, no chown, no brew
+# install.
+reset_state
+echo root >"$tmp/state/chrome_owner"
+mkdir -p "$tmp/elsewhere/Google Chrome.app"
+rm -rf "$tmp/apps/Google Chrome.app"
+ln -s "$tmp/elsewhere/Google Chrome.app" "$tmp/apps/Google Chrome.app"
+run
+check "symlinked chrome: exit 1" test $rc -eq 1
+check "symlinked chrome: refusal named" out_has "is a symlink, not the Chrome bundle"
+check "symlinked chrome: no chown" out_has -v "chown -R"
+check "symlinked chrome: no brew install" out_has -v "brew install"
+rm "$tmp/apps/Google Chrome.app"
+mkdir -p "$tmp/apps/Google Chrome.app"
+
 if [ $failures -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   echo "--- captured script output ---" >&2

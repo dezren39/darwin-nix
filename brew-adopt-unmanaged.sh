@@ -161,6 +161,16 @@ file_owner() {
 
 # ---------------------------------------------------------------- chrome
 chrome_app="$APPLICATIONS/Google Chrome.app"
+# A symlinked bundle is not the bundle (#2744): [ -d ] follows the
+# link, so the ownership fix below would chown -R the target tree
+# outside $APPLICATIONS, as root, and then try to adopt it. Fail
+# closed before any chown or brew call.
+if [ -L "$chrome_app" ]; then
+  log "ERROR: $chrome_app is a symlink, not the Chrome bundle; refusing to chown or adopt through it."
+  log "ERROR: remedy: replace the link with the real Google Chrome.app bundle, then re-run ./s."
+  log "ERROR: aborting before brew bundle so the failure is this message, not a recursive chown of the link target."
+  exit 1
+fi
 if [ -d "$chrome_app" ]; then
   owner=$(file_owner "$chrome_app")
   if [ "$owner" != "$PRIMARY_USER" ]; then

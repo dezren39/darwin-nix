@@ -375,6 +375,17 @@ write_owner() { # pid lstart bootid host
 EOF
 }
 
+write_registry() { # core_pid owner_pid core_lstart owner_lstart
+  cat >"$SIM/store/$1.json" <<EOF
+{
+  "pid": $1,
+  "ownerPid": $2,
+  "startTime": "$3",
+  "ownerStartTime": "$4"
+}
+EOF
+}
+
 base_env() {
   echo \
     OPENCODE_DB_BARRIER_STATE="$SIM/barrier-state" \
@@ -398,7 +409,7 @@ base_env() {
 }
 
 init_ordinary_state() {
-  rm -rf "$SIM/barrier-state" "$SIM/la"/* "$SIM/ctl"/* "$SIM_DB.owner.json"
+  rm -rf "$SIM/barrier-state" "$SIM/la"/* "$SIM/ctl"/* "$SIM_DB.owner.json" "$SIM/store"/[0-9]*.json
   : >"$EVENTS"
   cp "$SIM/bundle/plists/org.nixos.opencode-db-guard-watch.plist" "$SIM/la/"
   cp "$SIM/bundle/plists/org.nixos.opencode-db-backup-hourly.plist" "$SIM/la/"
@@ -587,6 +598,7 @@ json.dump(st, open(sys.argv[1], "w"))
 PY
 write_store 2002 "$CORE_PORT" "$SIM/core-v2/bin/opencode" active
 write_owner 2002 "$CORE_LSTART" "$BOOT_UUID" "testhost.local"
+write_registry 2002 1001 "$CORE_LSTART" "$CORE_LSTART"
 cat >"$SERVER_CFG" <<EOF
 {"pid": 2002, "version": "2.4.4+new1111", "password": "$CORE_SECRET", "require_auth": true}
 EOF
@@ -597,7 +609,7 @@ run_manager $(base_env)
   && [ -f "$SIM/la/org.nixos.opencode-db-guard-watch.plist" ] \
   && [ -f "$SIM/la/org.nixos.opencode-db-backup-hourly.plist" ] \
   && [ ! -e "$SIM/la/org.nixos.opencode-db-offsite.plist" ] \
-  && ok "explicit controller resume with adopted Core (ppid=1) restores missing plists from canonical bundle and clears PAUSED" \
+  && ok "explicit controller resume with registry-validated adopted Core (ppid=1) restores missing plists from canonical bundle and clears PAUSED" \
   || fail "controller resume rc=$rc: $out"
 
 # === 3. Negative & fail-closed matrix ========================================
@@ -1298,6 +1310,86 @@ run_manager $(base_env)
 [ "$rc" -eq 0 ] \
   && ok "reused pid with a different process birth is not blamed for the original worker" \
   || fail "pid reuse wrongly blocked pause rc=$rc: $out"
+
+# === 11. Adopted Core ownership vs managed-process registry (#2582 checkbox 4) ==
+# ppid=1 alone must NOT prove Chamber ownership: an orphaned Core is accepted
+# only when managed-opencode/<pid>.json names the ACTUAL live launchd Chamber
+# (ownerPid) with matching process-birth identity where the record carries it.
+setup_adopted_v2() {
+  setup_paused_with_v2
+  "$PYTHON3" -I - "$STATE_JSON" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["procs"][1]["ppid"] = 1
+json.dump(st, open(sys.argv[1], "w"))
+PY
+}
+
+# 8R-a. Adopted Core (ppid=1) with NO registry record -> REFUSED!
+setup_adopted_v2
+MGR_ARGS=(resume --wait-seconds 0)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ] && printf '%s' "$out" | grep -q 'registry record' \
+  && ok "adopted Core: ppid=1 with no managed-process registry record refused" || fail "adopted no-record rc=$rc: $out"
+
+# 8R-b. Registry record owned by a DIFFERENT Chamber (ownerPid=9999) -> REFUSED!
+setup_adopted_v2
+write_registry 2002 9999 "$CORE_LSTART" "$CORE_LSTART"
+MGR_ARGS=(resume --wait-seconds 0)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ] && printf '%s' "$out" | grep -q 'ownerPid' \
+  && ok "adopted Core: registry record owned by a different Chamber refused" || fail "adopted foreign-owner rc=$rc: $out"
+
+# 8R-c. Stale owner identity (ownerStartTime != live Chamber lstart) -> REFUSED!
+setup_adopted_v2
+write_registry 2002 1001 "$CORE_LSTART" "Mon Jan  1 00:00:00 2001"
+MGR_ARGS=(resume --wait-seconds 0)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ] && printf '%s' "$out" | grep -q 'stale owner' \
+  && ok "adopted Core: stale registry owner identity refused" || fail "adopted stale-owner rc=$rc: $out"
+
+# 8R-d. Stale Core birth identity (startTime != live Core lstart, PID reuse) -> REFUSED!
+setup_adopted_v2
+write_registry 2002 1001 "Mon Jan  1 00:00:00 2001" "$CORE_LSTART"
+MGR_ARGS=(resume --wait-seconds 0)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ] && printf '%s' "$out" | grep -q 'stale process-birth' \
+  && ok "adopted Core: stale registry process-birth identity (reused PID) refused" || fail "adopted stale-birth rc=$rc: $out"
+
+# 8R-e. Successful explicit adoption: valid record naming the live Chamber -> SUCCEEDS!
+setup_adopted_v2
+write_registry 2002 1001 "$CORE_LSTART" "$CORE_LSTART"
+MGR_ARGS=(resume --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] && [ ! -e "$SIM/barrier-state/PAUSED" ] \
+  && ok "adopted Core: explicit adoption with valid registry record (ownerPid + birth identity) succeeds" \
+  || fail "adopted valid-record rc=$rc: $out"
+
+# 8R-f. NEW Chamber (pid 1005) listening on port 3000 BEFORE adoption: record
+# naming the new live Chamber succeeds; the same record naming the OLD
+# Chamber (1001) is refused first.
+setup_adopted_v2
+"$PYTHON3" -I - "$STATE_JSON" "$MY_UID" "$CORE_LSTART" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+uid, lstart = int(sys.argv[2]), sys.argv[3]
+st["jobs"]["org.nixos.openchamber"] = {"loaded": True, "state": "running", "pid": 1005}
+st["procs"][0] = {"pid": 1005, "ppid": 1, "uid": uid, "lstart": lstart, "args": "/nix/store/y-openchamber/bin/openchamber serve --foreground"}
+st["port_listeners"]["3000"] = [1005]
+json.dump(st, open(sys.argv[1], "w"))
+PY
+write_registry 2002 1001 "$CORE_LSTART" "$CORE_LSTART"
+MGR_ARGS=(resume --wait-seconds 0)
+run_manager $(base_env)
+[ "$rc" -ne 0 ] && [ -f "$SIM/barrier-state/PAUSED" ] \
+  && ok "adopted Core: registry record naming the OLD Chamber refused after a new Chamber took over" \
+  || fail "adopted old-chamber rc=$rc: $out"
+write_registry 2002 1005 "$CORE_LSTART" "$CORE_LSTART"
+MGR_ARGS=(resume --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] && [ ! -e "$SIM/barrier-state/PAUSED" ] \
+  && ok "adopted Core: new Chamber listening before adoption, record naming it succeeds" \
+  || fail "adopted new-chamber rc=$rc: $out"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "ALL PASS"

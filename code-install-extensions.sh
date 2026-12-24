@@ -742,6 +742,18 @@ code --install-extension zignd.html-css-class-completion --force
 code --install-extension ziyasal.vscode-open-in-github --force
 code --install-extension zxh404.vscode-proto3 --force
 
+# ─── Preflight: the VS Code CLI must exist (#2523) ─────────────────
+# Without `code` on PATH every batch and per-extension attempt fails
+# with "command not found" and the summary misreports the missing
+# prerequisite as hundreds of extension failures. Fail fast with one
+# actionable diagnostic instead. `type -P` searches PATH only: this
+# script defines a collecting `code` function above, which must not
+# satisfy the check.
+if [ -z "$(type -P code 2>/dev/null)" ]; then
+  echo "code-install-extensions.sh: VS Code CLI 'code' not found on PATH; install VS Code (and its 'code' shell command), then re-run" >&2
+  exit 1
+fi
+
 # ─── Batched install pass (#2324) ────────────────────────────────
 # One `code` process per chunk of extensions (the CLI accepts repeated
 # --install-extension flags in a single invocation), not one process

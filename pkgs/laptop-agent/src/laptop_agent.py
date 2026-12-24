@@ -31,6 +31,7 @@ import json
 import math
 import os
 import secrets
+import stat as statmod
 import shutil
 import signal
 import subprocess
@@ -1301,15 +1302,36 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 return self._send(200, {"exists": False, "type": "missing",
                                         "size": 0})
-            kind = "dir" if target.is_dir() else "file"
+            # Response contract (#2534): type is "dir", "file", or
+            # "special". A special file (FIFO, socket, device) is
+            # reported from its stat metadata only and is NEVER opened:
+            # opening a FIFO for reading blocks until a writer connects,
+            # which would pin this handler indefinitely. Only regular
+            # files are hashed, mirroring /files/read's is_file() gate.
+            if statmod.S_ISDIR(info.st_mode):
+                kind = "dir"
+            elif statmod.S_ISREG(info.st_mode):
+                kind = "file"
+            else:
+                kind = "special"
             result = {"exists": True, "type": kind,
                       "size": info.st_size, "mtime": int(info.st_mtime)}
             if want_sha and kind == "file":
                 # Metadata and hash must describe the same file: read
                 # both from the opened descriptor, not stat-then-open.
+                # O_NONBLOCK plus the fstat re-check close the swap
+                # race: if the path was replaced by a special file
+                # after the stat above, the open cannot block and the
+                # descriptor's mode is reported instead of hashed.
                 digest = hashlib.sha256()
-                with target.open("rb") as f:
+                with os.fdopen(os.open(target, os.O_RDONLY | os.O_NONBLOCK),
+                               "rb") as f:
                     info = os.fstat(f.fileno())
+                    if not statmod.S_ISREG(info.st_mode):
+                        return self._send(200, {
+                            "exists": True, "type": "special",
+                            "size": info.st_size,
+                            "mtime": int(info.st_mtime)})
                     result["size"] = info.st_size
                     result["mtime"] = int(info.st_mtime)
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):

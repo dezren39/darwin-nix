@@ -375,6 +375,26 @@ class SpotlightPrivacyExcludeTests(unittest.TestCase):
         self.assertEqual(backend.set_calls, [(stored, False)])
         self.assertEqual(backend.entries, [])
 
+    def test_remove_drops_duplicate_stored_spellings(self) -> None:
+        # #2852: one exclusion stored under both spellings (canonical
+        # and trailing-separator, #2787). Remove must drop both;
+        # dropping only the first left the second in the readback, so
+        # remove reported "retained after removal" and exited 1 on
+        # every rerun, never clearing the stale duplicate.
+        backend = FakeBackend(
+            initial=[self.canon_worktree, self.canon_worktree + "/"]
+        )
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="remove", out=out, err=err
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertEqual(
+            backend.set_calls,
+            [(self.canon_worktree, False), (self.canon_worktree + "/", False)],
+        )
+        self.assertEqual(backend.entries, [])
+
     def test_remove_failures_retained_and_unrelated_dropped(self) -> None:
         backend_retained = FakeBackend(
             initial=[self.canon_worktree],

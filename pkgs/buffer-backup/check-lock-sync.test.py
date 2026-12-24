@@ -206,6 +206,35 @@ def main():
                 f"(stderr={result.stderr!r})",
             )
 
+        # Empty/whitespace entry version (#2854): malformed input,
+        # exit 2 naming package-lock.json and the entry -- it used to
+        # compare unequal to bun.lock and exit 1 as drift with the
+        # regenerate remedy. The bun side rejects whitespace versions
+        # the same way (#2765).
+        for name, value in (("empty", ""), ("blank", " "),
+                            ("padded", " 1.0.0 ")):
+            d = os.path.join(tmp, f"blank-version-{name}")
+            seed_package(d)
+            write(
+                os.path.join(d, "package-lock.json"),
+                json.dumps(
+                    {"packages": {
+                        "node_modules/example-dep": {"version": value}}}
+                ),
+            )
+            result = run(d)
+            expect_invocation_error(
+                f"blank entry version ({name})", result,
+                os.path.join("package-lock.json"),
+            )
+            check(
+                f"blank entry version ({name}) names the entry, no drift advice",
+                "node_modules/example-dep" in result.stderr
+                and "Regenerate" not in result.stderr
+                and "out of sync" not in result.stderr,
+                f"(stderr={result.stderr!r})",
+            )
+
         # Non-UTF-8 package files (#1210): exit 2 naming the corrupt
         # file and noting it is not valid UTF-8, no traceback -- the
         # pre-fix error carried only a byte position, naming no file.

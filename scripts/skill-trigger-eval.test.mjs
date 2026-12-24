@@ -36,6 +36,7 @@ if (request === 'transport-error') { process.stderr.write('fixture transport fai
 const sessionID = 'ses_fixture_' + process.pid;
 console.log(JSON.stringify({type:'step_start',sessionID}));
 if (request === 'load') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'completed',input:{id:'delegate'}}}}));
+if (request === 'helper-load') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'completed',input:{id:'helper'}}}}));
 if (request === 'load-error') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'error',input:{id:'delegate'},error:'Skill delegate not found'}}}));
 if (request === 'other-error') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'skill',state:{status:'error',input:{id:'helper'},error:'Skill helper not found'}}}));
 if (request === 'skip') console.log(JSON.stringify({type:'tool_use',sessionID,part:{tool:'read',state:{status:'error',input:{path:'nothing'},error:'Permission denied: read'}}}));
@@ -207,4 +208,28 @@ test("malformed triggers shapes are usage exit 2 before a launch, never a stack 
     assert.doesNotMatch(r.stderr, /TypeError/, body);
   }
   assert.equal(existsSync(log), false, "malformed triggers must not invoke opencode");
+});
+
+test("load_instead near miss counts correct only when that skill loads (#2853)", (t) => {
+  const { dir, source, run } = fixture(t);
+  writeFileSync(
+    source,
+    JSON.stringify({
+      skill: "delegate",
+      should_load: ["load"],
+      should_not_load: [
+        // Loads neither delegate nor helper: not a correct trial.
+        { request: "skip", load_instead: "helper" },
+        // Loads helper instead of delegate: correct.
+        { request: "helper-load", load_instead: "helper" },
+      ],
+    }),
+  );
+  const out = join(dir, "result.json");
+  const r = run(source, "--trials", "1", "--out", out);
+  assert.equal(r.status, 0, r.stderr);
+  const result = JSON.parse(readFileSync(out, "utf8"));
+  assert.deepEqual(result.expectedOf, { hits: 2, total: 3 });
+  assert.equal(result.rows[1].flagged, true);
+  assert.equal(result.rows[2].flagged, false);
 });

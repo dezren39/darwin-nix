@@ -188,3 +188,23 @@ test("trial sandbox is a private mkdtemp directory under TMPDIR (#2748)", (t) =>
     assert.equal(existsSync(cwd), false, "sandbox is removed after the eval");
   }
 });
+
+test("malformed triggers shapes are usage exit 2 before a launch, never a stack trace (#2794)", (t) => {
+  const { source, log, run } = fixture(t);
+  for (const body of [
+    "null",
+    "42",
+    '"delegate"',
+    "[]",
+    JSON.stringify({ skill: "delegate", should_load: ["load"], should_not_load: [null] }),
+    JSON.stringify({ skill: "delegate", should_load: ["load"], should_not_load: ["skip"] }),
+    JSON.stringify({ skill: "delegate", should_load: ["load"], should_not_load: [{ request: "skip", load_instead: 7 }] }),
+  ]) {
+    writeFileSync(source, body);
+    const r = run(source, "--trials", "1");
+    assert.equal(r.status, 2, body + r.stderr);
+    assert.match(r.stderr, /usage:/, body);
+    assert.doesNotMatch(r.stderr, /TypeError/, body);
+  }
+  assert.equal(existsSync(log), false, "malformed triggers must not invoke opencode");
+});

@@ -59,6 +59,12 @@ test('context defaults to local-only, hosted embedding requires explicit hybrid'
   assert.deepEqual(argumentsForRepo(original), { task: 'private code', semantic: 'local' });
   assert.equal(original.arguments.semantic, undefined);
   assert.equal(argumentsForRepo({ ...original, arguments: { task: 'code', semantic: 'hybrid' } }).semantic, 'hybrid');
+  assert.equal(argumentsForRepo({ ...original, arguments: { task: 'code', semantic: 'local' } }).semantic, 'local');
+  // #2792: only exact enum values pass; null/empty/garbage must not reach
+  // upstream, where an unrecognized mode reads as the hybrid default.
+  for (const semantic of [null, '', 'HYBRID', 'remote', 0, false]) {
+    assert.equal(argumentsForRepo({ ...original, arguments: { task: 'code', semantic } }).semantic, 'local', `semantic=${JSON.stringify(semantic)}`);
+  }
   assert.deepEqual(argumentsForRepo({ name: 'codedb_status', arguments: { project: '/repo' } }), {});
 });
 test('native privacy oracle: no embedding HTTP request by default; explicit hybrid reaches stub', { skip: !process.env.CODEDB_TEST_PROJECT }, async () => {

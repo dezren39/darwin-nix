@@ -26,11 +26,24 @@ import { mkdirSync } from "node:fs"
  * TMPDIR before launching opencode.
  */
 
-const DURABLE_TMP = `${process.env.HOME}/.local/share/opencode/tmp`
-
 export default {
   id: "durable-tmpdir",
   async setup(ctx: any) {
+    // Resolve HOME here, not at import (#2793): an unset HOME used to
+    // interpolate as the relative path "undefined/.local/...", which
+    // setup then created under the process cwd and exported as
+    // TMPDIR — a different temp dir per cwd, possibly inside a repo.
+    // Empty HOME yielded "/.local/..." at the filesystem root, and a
+    // relative HOME a relative export. Fail closed like the mkdir
+    // path below: warn, register no hook, keep the inherited temp dir.
+    const home = process.env.HOME
+    if (!home || !home.startsWith("/")) {
+      console.warn(
+        `durable-tmpdir: HOME is ${home === undefined ? "unset" : JSON.stringify(home)}, not an absolute path; leaving inherited temp directory in place`,
+      )
+      return
+    }
+    const DURABLE_TMP = `${home}/.local/share/opencode/tmp`
     try {
       mkdirSync(DURABLE_TMP, { recursive: true })
     } catch (err) {

@@ -168,6 +168,24 @@ await test("v1 alias files map to v2 ids; plain files keep their id; bodies untr
   assert.deepEqual([...rec.hooks.keys()].sort(), ["compaction", "context", "generate"])
 })
 
+await test("reapply restores the body when a tool entry has no string description (#2795)", async () => {
+  const dir = await fixtureDir("reapply-nodesc", [["edit.txt", "EDIT BODY"]])
+  const plugin = await loadPlugin(dir)
+  const { ctx, rec } = makeCtx()
+  await plugin.setup(ctx)
+  for (const hook of rec.hooks.values()) {
+    for (const description of [undefined, null, 42]) {
+      const event = { tools: { edit: { description } } }
+      hook(event)
+      assert.equal(event.tools.edit.description, "EDIT BODY")
+    }
+    // Positive control: an already-applied body with appended text is left alone.
+    const applied = { tools: { edit: { description: "EDIT BODY plus appended list" } } }
+    hook(applied)
+    assert.equal(applied.tools.edit.description, "EDIT BODY plus appended list")
+  }
+})
+
 await test("v2 file beats its v1 alias — alias written first", async () => {
   const dir = await fixtureDir("v2wins-a", [
     ["bash.txt", "V1 ALIAS BODY"],

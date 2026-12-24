@@ -6,6 +6,8 @@
 # none). Consumed by .github/workflows/main-broken-watcher.yml, whose
 # issue title is built from this list.
 #
+# Duplicate names collapse in both forms (#2738): the output is a
+# set, so multiplicity in the jobs API must not change the encoding.
 # With --json, prints instead the same sorted set as a compact JSON
 # array of names. The watcher hashes THIS encoding into the
 # Breakage-ID (#2494): the comma-joined form is ambiguous because job
@@ -37,9 +39,9 @@ if [[ "$mode" == "json" ]]; then
   # -c prints the compact array (empty set prints "[]").
   gh api --paginate "repos/$repo/actions/runs/$run_id/jobs?per_page=100" \
     --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name | @json' \
-    | jq -s -c 'sort'
+    | jq -s -c 'sort | unique'
 else
   gh api --paginate "repos/$repo/actions/runs/$run_id/jobs?per_page=100" \
     --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name' \
-    | LC_ALL=C sort | paste -sd, -
+    | LC_ALL=C sort -u | paste -sd, -
 fi

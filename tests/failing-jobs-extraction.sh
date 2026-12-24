@@ -129,4 +129,17 @@ json_a_reordered="$(run_extraction_json)"
 [[ "$json_a_reordered" == "$json_a" ]] ||
   fail "case 4: ordering-only difference changed the JSON encoding ('$json_a' vs '$json_a_reordered')"
 
+# ─── Case 5 (#2738): duplicate failed job names collapse. The output is
+# a set; the same name returned twice (across pages) must encode exactly
+# like once, in both forms, or one breakage splits across Breakage-IDs.
+TOTAL_JOBS=4
+page_jobs 1 2 -- "1 failure alpha" "2 failure beta" > "$work/fixtures/page1.json"
+page_jobs 3 2 -- "3 failure alpha" > "$work/fixtures/page2.json"
+got="$(run_extraction)"
+[[ "$got" == "alpha,beta" ]] ||
+  fail "case 5: expected duplicates collapsed to 'alpha,beta', got '$got'"
+got_json="$(run_extraction_json)"
+[[ "$got_json" == '["alpha","beta"]' ]] ||
+  fail "case 5: expected duplicates collapsed to '[\"alpha\",\"beta\"]', got '$got_json'"
+
 echo "PASS: failing-jobs extraction reads all pages, includes timed_out, is empty when nothing failed, and encodes comma-bearing sets unambiguously as JSON"

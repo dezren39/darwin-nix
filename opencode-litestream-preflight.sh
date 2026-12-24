@@ -162,6 +162,15 @@ existing_mult = parse_uint(
     os.environ.get("OPENCODE_LITESTREAM_EXISTING_MULT", "2"),
     positive=True,
 )
+if existing_mult > initial_mult:
+    # The capacity bands below assume existing <= initial (#2740): with
+    # the multipliers inverted, free space at the smaller initial budget
+    # passes immediately even though the configured existing-L9 budget
+    # demands more -- an under-funded start green-lit by its own config.
+    die(
+        f"OPENCODE_LITESTREAM_EXISTING_MULT ({existing_mult}) must not exceed "
+        f"OPENCODE_LITESTREAM_INITIAL_MULT ({initial_mult})"
+    )
 avail_override_raw = os.environ.get("OPENCODE_LITESTREAM_AVAIL_BYTES_OVERRIDE", "")
 db_avail_override_raw = os.environ.get("OPENCODE_LITESTREAM_DB_AVAIL_BYTES_OVERRIDE", "")
 force_separate_fs = os.environ.get("OPENCODE_LITESTREAM_FORCE_SEPARATE_FS", "") == "1"

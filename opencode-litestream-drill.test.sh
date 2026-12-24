@@ -338,6 +338,16 @@ run_preflight OPENCODE_LITESTREAM_FORCE_SEPARATE_FS=1 OPENCODE_LITESTREAM_AVAIL_
   && ok "L4: separate-FS preflight passes when both replica and DB/meta volumes satisfy budgets" \
   || fail "separate-FS ok rc=$rc: $out"
 
+# Inverted multipliers (EXISTING > INITIAL) must refuse, not pass at the
+# smaller budget (#2740): free space here satisfies 2x initial + reserve,
+# which the old band logic passed without ever applying the 4x existing
+# budget the configuration demands.
+run_preflight OPENCODE_LITESTREAM_INITIAL_MULT=2 OPENCODE_LITESTREAM_EXISTING_MULT=4 \
+  OPENCODE_LITESTREAM_AVAIL_BYTES_OVERRIDE=$((2 * P_SRC + P_RES))
+[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'must not exceed' \
+  && ok "L4: preflight refuses inverted EXISTING_MULT > INITIAL_MULT" \
+  || fail "inverted multipliers rc=$rc: $out"
+
 # --- 3b. B1: never open L9 content outside the 2x..4x band; skip dataless ----
 # A Python audit hook (via the documented OPENCODE_LITESTREAM_PYTHON seam)
 # records every real `open` event; we assert on actual opens of ltx/9 files,

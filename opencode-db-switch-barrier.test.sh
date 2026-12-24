@@ -150,6 +150,17 @@ source_paused_rc=$?
 [ "$source_paused_rc" -eq 0 ] && ! grep -q '^DIRECT_SOURCE_OPEN$' "$SOURCE_EVENTS" \
   && ok "direct source wrapper: PAUSED marker blocks the command" \
   || fail "direct source wrapper did not block a paused command (rc=$source_paused_rc)"
+# A barrier parent that exists as a regular file (#2760): the state dir
+# can never exist under it, so the wrapper must fail closed per its
+# contract instead of skipping every guard and running the command.
+BAD_PARENT="$SIM/bad-barrier-parent"
+printf 'not a directory\n' >"$BAD_PARENT"
+: >"$SOURCE_EVENTS"
+OPENCODE_DB_BARRIER_STATE="$BAD_PARENT/deploy-control" "$BASH_BIN" "$SOURCE_WRAPPER" sh -c 'printf "DIRECT_SOURCE_OPEN\n" >>"$1"' sh "$SOURCE_EVENTS" >"$SIM/bad-parent-out" 2>&1
+bad_parent_rc=$?
+[ "$bad_parent_rc" -eq 0 ] && ! grep -q '^DIRECT_SOURCE_OPEN$' "$SOURCE_EVENTS" && grep -q 'barrier parent' "$SIM/bad-parent-out" \
+  && ok "direct source wrapper: non-directory barrier parent fails closed" \
+  || fail "direct source wrapper ran under a non-directory barrier parent (rc=$bad_parent_rc)"
 if [ -n "${EVAL_PAUSE_WRAPPER:-}" ]; then
   if grep -qF '@coreutils@' "$EVAL_PAUSE_WRAPPER" \
       || ! grep -qF '/nix/store/' "$EVAL_PAUSE_WRAPPER" \

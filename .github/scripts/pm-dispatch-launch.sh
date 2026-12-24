@@ -27,6 +27,26 @@ set -euo pipefail
 # own terminal error path. 540s leaves a minute of the 600s job
 # timeout for runner setup and shell overhead.
 budget_seconds="${PM_DISPATCH_BUDGET_SECONDS:-540}"
+# Validate the budget before any fetch (#2758): it feeds bash arithmetic
+# directly, so a non-numeric value errors/misreads mid-run (08 is an
+# octal error, abc an unset-variable error under set -u), and a value
+# above 540 silently defeats the bound that keeps retries inside the
+# 600s job timeout. Plain decimal 1..540 only; 08 means 8.
+case "$budget_seconds" in
+  ''|*[!0-9]*)
+    echo "::error::agents dispatch: PM_DISPATCH_BUDGET_SECONDS must be a plain decimal from 1 to 540 (got '$budget_seconds'); refusing to dispatch." >&2
+    exit 1
+    ;;
+esac
+if [ "${#budget_seconds}" -gt 3 ]; then
+  echo "::error::agents dispatch: PM_DISPATCH_BUDGET_SECONDS must be a plain decimal from 1 to 540 (got '$budget_seconds'); refusing to dispatch." >&2
+  exit 1
+fi
+budget_seconds=$((10#$budget_seconds))
+if [ "$budget_seconds" -lt 1 ] || [ "$budget_seconds" -gt 540 ]; then
+  echo "::error::agents dispatch: PM_DISPATCH_BUDGET_SECONDS must be a plain decimal from 1 to 540 (got '$budget_seconds'); refusing to dispatch." >&2
+  exit 1
+fi
 started_at=$SECONDS
 remaining_seconds() { echo $(( budget_seconds - (SECONDS - started_at) )); }
 capped_max_time() { # $1 per-call cap -> min(cap, remaining), at least 1

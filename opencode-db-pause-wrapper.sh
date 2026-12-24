@@ -53,9 +53,15 @@ log_skip() {
   echo "$("$coreutils_date" -u +%Y-%m-%dT%H:%M:%SZ) opencode-db-pause-wrapper: $1; skipping $2 without opening database" >&2
 }
 
-if [ -L "$barrier_parent" ]; then
-  log_skip "barrier parent $barrier_parent is a symlink; failing closed" "$1"
-  exit 0
+if [ -e "$barrier_parent" ] || [ -L "$barrier_parent" ]; then
+  # The contract covers the parent too (#2760): a parent that exists as
+  # a regular file (or another uid's directory) means $barrier_dir can
+  # never exist under it, so checking only the state dir would skip
+  # every guard and run the command fail-open.
+  if [ -L "$barrier_parent" ] || [ ! -d "$barrier_parent" ] || [ ! -O "$barrier_parent" ]; then
+    log_skip "barrier parent $barrier_parent is invalid (symlink, non-dir, or wrong owner); failing closed" "$1"
+    exit 0
+  fi
 fi
 
 if [ -e "$barrier_dir" ] || [ -L "$barrier_dir" ]; then

@@ -51,13 +51,44 @@ for (let i = 0; i < args.length; i++) {
 path ??= join(homedir(), ".config/opencode/opencode.jsonc");
 const text = readFileSync(path, "utf8");
 const cfg = parseJsonc(text);
-if (
-  !cfg.experimental?.model_routes ||
-  Object.keys(cfg.experimental.model_routes).length === 0
-) {
-  console.error(`${path}: no model routes found; refusing an empty comparison`);
-  process.exit(1);
+// Shape-validate before any routing logic touches the config (#2757):
+// a null top level, a string/array model_routes, a null route, or a
+// null/non-string-model target used to crash with a raw TypeError (or
+// print garbage rows) instead of the named refusal below.
+const isPlainObject = (v) =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+function validateRoutes(config, configPath, requireRoutes = false) {
+  const refuse = (what) => {
+    console.error(`${configPath}: malformed config: ${what}; refusing`);
+    process.exit(1);
+  };
+  if (!isPlainObject(config)) refuse("top level is not an object");
+  if (
+    config.experimental !== undefined &&
+    !isPlainObject(config.experimental)
+  )
+    refuse("experimental is not an object");
+  const routes = config.experimental?.model_routes;
+  if (routes !== undefined && !isPlainObject(routes))
+    refuse("experimental.model_routes is not an object");
+  if (requireRoutes && (!routes || Object.keys(routes).length === 0)) {
+    console.error(
+      `${configPath}: no model routes found; refusing an empty comparison`,
+    );
+    process.exit(1);
+  }
+  for (const [name, route] of Object.entries(routes ?? {})) {
+    if (!isPlainObject(route)) refuse(`route ${name} is not an object`);
+    if (route.targets !== undefined && !Array.isArray(route.targets))
+      refuse(`route ${name} targets is not an array`);
+    for (const target of route.targets ?? []) {
+      if (typeof target === "string") continue;
+      if (!isPlainObject(target) || typeof target.model !== "string")
+        refuse(`route ${name} has a target without a string model`);
+    }
+  }
 }
+validateRoutes(cfg, path, true);
 
 if (diffPath) {
   // Key order and formatting are not routing: compare canonical JSON.
@@ -82,6 +113,7 @@ if (diffPath) {
     model_routes: c.experimental?.model_routes ?? {},
   });
   const other = parseJsonc(readFileSync(diffPath, "utf8"));
+  validateRoutes(other, diffPath);
   const [a, b] = [routing(cfg), routing(other)];
   const differences = [];
   for (const key of Object.keys(a).filter((k) => k !== "model_routes")) {

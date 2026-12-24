@@ -133,11 +133,20 @@ def append_event(source, event, **fields):
     }
     record.update({k: v for k, v in fields.items() if v is not None})
     try:
+        # #2729: serialize before touching the log, inside the guard.
+        # A non-JSON-serializable field value (set, object, circular)
+        # used to raise TypeError/ValueError out of append_event,
+        # breaking the never-raise contract monitor.py relies on.
+        line = json.dumps(record, sort_keys=False) + "\n"
+    except (TypeError, ValueError) as exc:
+        print(f"service-event: cannot serialize event for {LOG}: {exc}", file=sys.stderr)
+        return False
+    try:
         os.makedirs(LOG_DIR, exist_ok=True)
         with _append_critical_section():
             rotate(LOG, LOG_BYTES, LOG_KEEP)
             with open(LOG, "a") as fh:
-                fh.write(json.dumps(record, sort_keys=False) + "\n")
+                fh.write(line)
     except OSError as exc:
         # #934: report failure to the caller (the CLI turns it into a
         # non-zero exit) but never raise — monitor.py imports this and

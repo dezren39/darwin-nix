@@ -224,6 +224,18 @@ def _canonicalize_target(raw_path: str, *, allow_missing: bool) -> str:
         raise SpotlightError("target path must not be empty")
     expanded = os.path.expanduser(raw_path)
     leaf_check = _strip_trailing_sep(expanded)
+    if allow_missing:
+        # Remove mode is stale-entry cleanup (#2728): the excluded
+        # directory may since have been deleted (already allowed),
+        # replaced by a regular file, or replaced by a symlink. None
+        # of those may block removing the entry. Resolve only the
+        # parent and join the leaf verbatim -- resolving a leaf
+        # symlink would name its target and remove the target's
+        # exclusion instead of this path's stale entry.
+        parent, leaf = os.path.split(leaf_check)
+        if leaf in ("", ".", ".."):
+            return os.path.realpath(expanded)
+        return os.path.join(os.path.realpath(parent or "."), leaf)
     if os.path.islink(leaf_check):
         raise SpotlightError(f"refusing symlinked target path: {raw_path}")
     if not os.path.exists(expanded):

@@ -487,5 +487,38 @@ def _concurrent_append_probes():
 
 _concurrent_append_probes()
 
+
+def _append_serialize_probes():
+    # #2729: append_event never raises -- a non-JSON-serializable field
+    # value returns False with a named stderr line and writes nothing;
+    # a serializable control still appends.
+    with tempfile.TemporaryDirectory() as d:
+        saved = (_event.LOG_DIR, _event.LOG)
+        _event.LOG_DIR = d
+        _event.LOG = os.path.join(d, "events.jsonl")
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                ok = _event.append_event("probe", "probe.event", bad={1, 2})
+            check("2729 unserializable field returns False", ok is False, repr(ok))
+            check(
+                "2729 unserializable field named on stderr",
+                "cannot serialize" in err.getvalue(),
+                err.getvalue(),
+            )
+            check(
+                "2729 unserializable field writes nothing",
+                not os.path.exists(_event.LOG),
+            )
+            check(
+                "2729 serializable control appends",
+                _event.append_event("probe", "probe.event", seq=1) is True,
+            )
+        finally:
+            _event.LOG_DIR, _event.LOG = saved
+
+
+_append_serialize_probes()
+
 print(f"\n{'ALL PASS' if not FAILURES else 'FAILURES: ' + ', '.join(FAILURES)}")
 sys.exit(1 if FAILURES else 0)

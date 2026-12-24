@@ -348,6 +348,27 @@ run_preflight OPENCODE_LITESTREAM_INITIAL_MULT=2 OPENCODE_LITESTREAM_EXISTING_MU
   && ok "L4: preflight refuses inverted EXISTING_MULT > INITIAL_MULT" \
   || fail "inverted multipliers rc=$rc: $out"
 
+# Symlinked DB path (#2829): the WAL lives beside the resolved target,
+# so sizing "<link>-wal" undercounted the source by the whole WAL and
+# the intermediate-band budget below passed. With the WAL counted the
+# same free space refuses at the 4x initial budget (empty replica).
+ln -s "$PDB" "$PCASE/link.db"
+run_preflight OPENCODE_DB_PATH="$PCASE/link.db" \
+  OPENCODE_LITESTREAM_REPLICA_DIR="$PCASE/mount-empty/litestream" \
+  OPENCODE_LITESTREAM_AVAIL_BYTES_OVERRIDE="$P_INTER"
+[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'mult=4x' \
+  && ok "L4: symlinked DB path counts the target WAL in the source size" \
+  || fail "symlinked DB wal undercount rc=$rc: $out"
+
+# Replica path that exists as a regular file (#2829) refuses by name
+# instead of passing on its parent filesystem's capacity.
+printf 'not a directory\n' >"$PCASE/replica-file"
+run_preflight OPENCODE_LITESTREAM_REPLICA_DIR="$PCASE/replica-file" \
+  OPENCODE_LITESTREAM_AVAIL_BYTES_OVERRIDE=50000000
+[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'not a directory' \
+  && ok "L4: replica path that is a regular file refuses" \
+  || fail "replica-file rc=$rc: $out"
+
 # --- 3b. B1: never open L9 content outside the 2x..4x band; skip dataless ----
 # A Python audit hook (via the documented OPENCODE_LITESTREAM_PYTHON seam)
 # records every real `open` event; we assert on actual opens of ltx/9 files,

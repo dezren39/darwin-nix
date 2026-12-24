@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs"
+import { chmodSync, lstatSync, mkdirSync } from "node:fs"
 
 /**
  * Move the shell's temp directory off the macOS per-user temp path.
@@ -45,7 +45,30 @@ export default {
     }
     const DURABLE_TMP = `${home}/.local/share/opencode/tmp`
     try {
-      mkdirSync(DURABLE_TMP, { recursive: true })
+      // Private by construction (#2827): the path is predictable and
+      // advertised for worktrees, so create it 0700 rather than at
+      // the umask default. A pre-existing directory from an older
+      // install (typically 0755) is tightened to 0700 before it is
+      // exported; a symlink (lstat is not a directory) is refused
+      // instead of followed, failing closed like the mkdir path.
+      mkdirSync(DURABLE_TMP, { recursive: true, mode: 0o700 })
+      let st = lstatSync(DURABLE_TMP)
+      if (!st.isDirectory()) {
+        console.warn(
+          `durable-tmpdir: ${DURABLE_TMP} is not a directory, leaving inherited temp directory in place`,
+        )
+        return
+      }
+      if ((st.mode & 0o777) !== 0o700) {
+        chmodSync(DURABLE_TMP, 0o700)
+        st = lstatSync(DURABLE_TMP)
+      }
+      if ((st.mode & 0o777) !== 0o700) {
+        console.warn(
+          `durable-tmpdir: ${DURABLE_TMP} is not a private directory (mode ${(st.mode & 0o777).toString(8)}), leaving inherited temp directory in place`,
+        )
+        return
+      }
     } catch (err) {
       // Fail closed (#2033): a swallowed mkdir error used to leave the
       // hook registered anyway, exporting a temp path that was never

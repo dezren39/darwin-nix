@@ -177,6 +177,13 @@ force_separate_fs = os.environ.get("OPENCODE_LITESTREAM_FORCE_SEPARATE_FS", "") 
 
 if not replica_dir:
     die("OPENCODE_LITESTREAM_REPLICA_DIR must be set")
+if os.path.lexists(replica_dir) and not os.path.isdir(replica_dir):
+    # An existing regular file / broken symlink at the replica path
+    # (#2829) used to pass via its parent filesystem's capacity and
+    # replicate then failed against a non-directory. A symlink to a
+    # directory is fine (isdir follows it); anything else that
+    # exists there is named now, before any capacity arithmetic.
+    die(f"replica path exists and is not a directory: {replica_dir}")
 if mount_root and not os.path.isdir(mount_root):
     die(f"mount root {mount_root} does not exist")
 if not os.path.isfile(db):
@@ -187,7 +194,13 @@ if not stat.S_ISREG(db_st.st_mode) or db_st.st_size <= 0:
     die(f"source database missing or empty: {db}")
 db_bytes = db_st.st_size
 
-wal_path = db + "-wal"
+# The WAL lives beside the resolved database file (#2829): with a
+# symlinked OPENCODE_DB_PATH, "<link>-wal" names nothing and the
+# source size undercounted by the whole WAL, green-lighting a
+# volume the budgets were meant to refuse.
+wal_path = os.path.realpath(db) + "-wal"
+if os.path.lexists(wal_path) and not os.path.isfile(wal_path):
+    die(f"source WAL exists and is not a regular file: {wal_path}")
 wal_bytes = os.path.getsize(wal_path) if os.path.isfile(wal_path) else 0
 source_bytes = db_bytes + wal_bytes
 

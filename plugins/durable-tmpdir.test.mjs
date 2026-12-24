@@ -5,7 +5,7 @@
 // never touched.
 
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { chmodSync, existsSync, statSync } from "node:fs"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -41,6 +41,7 @@ await test("setup creates the durable dir and registers create.before", async ()
   const ctx = { shell: { hook: async (name, fn) => hooks.set(name, fn) } }
   await plugin.setup(ctx)
   assert.equal(existsSync(DURABLE), true)
+  assert.equal(statSync(DURABLE).mode & 0o777, 0o700, "created private (#2827)")
   assert.deepEqual([...hooks.keys()], ["create.before"])
 
   const input = { env: {} }
@@ -123,6 +124,28 @@ await test("unset/empty/relative HOME warns and registers no hook (#2793)", asyn
   }
   assert.equal(existsSync(join(process.cwd(), "undefined")), false, "no cwd-relative undefined/ temp dir")
   assert.equal(existsSync(join(process.cwd(), "relative-home")), false, "no cwd-relative HOME temp dir")
+})
+
+await test("group/other-writable durable dir is tightened to 0700 before export (#2827)", async () => {
+  chmodSync(DURABLE, 0o777)
+  try {
+    const { default: laxPlugin } = await import("./durable-tmpdir.ts?lax-mode-2827")
+    const warnings = []
+    const origWarn = console.warn
+    console.warn = (...args) => warnings.push(args.join(" "))
+    const hooks = new Map()
+    const ctx = { shell: { hook: async (name, fn) => hooks.set(name, fn) } }
+    try {
+      await laxPlugin.setup(ctx)
+    } finally {
+      console.warn = origWarn
+    }
+    assert.deepEqual([...hooks.keys()], ["create.before"])
+    assert.equal(warnings.length, 0)
+    assert.equal(statSync(DURABLE).mode & 0o777, 0o700)
+  } finally {
+    chmodSync(DURABLE, 0o700)
+  }
 })
 
 await rm(FAKE_HOME, { recursive: true, force: true })

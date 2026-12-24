@@ -457,6 +457,23 @@ check "symlinked chrome: no brew install" out_has -v "brew install"
 rm "$tmp/apps/Google Chrome.app"
 mkdir -p "$tmp/apps/Google Chrome.app"
 
+# 22. Symlinked OneDrive bundle (#2763): [ -d ] follows the link, so
+# PlistBuddy would read the target's Info.plist and the downgrade
+# guard would judge a bundle outside the applications dir. Fail
+# closed: exit 1, refusal named, no bundle handoff.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+mkdir -p "$tmp/elsewhere/OneDrive.app"
+rm -rf "$tmp/apps/OneDrive.app"
+ln -s "$tmp/elsewhere/OneDrive.app" "$tmp/apps/OneDrive.app"
+run
+check "symlinked onedrive: exit 1" test $rc -eq 1
+check "symlinked onedrive: refusal named" out_has "is a symlink, not the OneDrive bundle"
+check "symlinked onedrive: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+rm "$tmp/apps/OneDrive.app"
+mkdir -p "$tmp/apps/OneDrive.app"
+
 if [ $failures -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   echo "--- captured script output ---" >&2

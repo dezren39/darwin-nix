@@ -196,6 +196,10 @@ class CoreServicesBackend:
             self._cf_release(arr)
 
     def set_exclusion(self, path: str, excluded: bool) -> None:
+        if "\x00" in path:
+            # CFStringCreateWithCString would truncate at the NUL
+            # and exclude the prefix instead (#2764).
+            raise SpotlightError(f"path contains a NUL byte: {path!r}")
         try:
             encoded = path.encode("utf-8")
         except UnicodeEncodeError as exc:
@@ -222,7 +226,20 @@ def _strip_trailing_sep(path: str) -> str:
 def _canonicalize_target(raw_path: str, *, allow_missing: bool) -> str:
     if not raw_path or not raw_path.strip():
         raise SpotlightError("target path must not be empty")
+    if "\x00" in raw_path:
+        # CFStringCreateWithCString stops at the NUL (#2764): the
+        # backend would exclude the prefix path, not the named one.
+        raise SpotlightError(f"target path contains a NUL byte: {raw_path!r}")
     expanded = os.path.expanduser(raw_path)
+    if not allow_missing and os.path.realpath(expanded) == os.sep:
+        # The filesystem root (#2764) is never a per-directory
+        # Search Privacy exclusion; "/", "/.", "//" and symlink
+        # routes to it all realpath here. Remove mode
+        # (allow_missing) stays allowed so a root entry that somehow
+        # exists can still be cleaned up.
+        raise SpotlightError(
+            f"refusing to exclude the filesystem root: {raw_path}"
+        )
     leaf_check = _strip_trailing_sep(expanded)
     if allow_missing:
         # Remove mode is stale-entry cleanup (#2728): the excluded

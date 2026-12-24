@@ -89,10 +89,31 @@ def bun_versions(lock_path: Path) -> dict[str, str]:
     #   "name": ["name@<version>", "", {...}, "sha512-..."]
     text = read_text(lock_path)
     versions = {}
-    for name, version in re.findall(
-        r'"(@?[^"/]+(?:/[^"/]+)?)": \["(?:@?[^"@/]+(?:/[^"@/]+)?)@([^"]+)"', text
+    for name, inner, version in re.findall(
+        r'"(@?[^"/]+(?:/[^"/]+)?)": \["(@?[^"@/]+(?:/[^"@/]+)?)@([^"]+)"', text
     ):
-        versions.setdefault(name, version)
+        # The inner resolution must name the key (#2765): an entry
+        # "foo": ["bar@1.0.0", ...] contains no foo resolution, but
+        # the old extraction reported foo at 1.0.0 and could print
+        # "in sync" against package-lock.json. Duplicate keys must
+        # agree too -- first-wins hid a conflicting second entry.
+        # Both are malformed input (exit 2 via main()), not drift.
+        if inner != name:
+            raise ValueError(
+                f"{lock_path}: entry '{name}' resolves '{inner}@{version}'"
+                " -- inner name does not match the key"
+            )
+        if any(ch.isspace() for ch in version):
+            raise ValueError(
+                f"{lock_path}: entry '{name}' version {version!r}"
+                " contains whitespace"
+            )
+        if name in versions and versions[name] != version:
+            raise ValueError(
+                f"{lock_path}: duplicate entry '{name}' resolves both"
+                f" {versions[name]} and {version}"
+            )
+        versions[name] = version
     return versions
 
 

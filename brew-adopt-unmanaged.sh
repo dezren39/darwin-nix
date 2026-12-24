@@ -219,6 +219,20 @@ if [ -n "$vendored_version" ] && [ -n "$upstream_version" ] &&
   log "onedrive: upstream cask ($upstream_version) has caught up with the vendored cask ($vendored_version) — retire homebrew-local and switch casks.nix back to plain \"onedrive\" (#1791)"
 fi
 
+# A symlinked OneDrive bundle is not the bundle (#2763), the OneDrive
+# form of the Chrome refusal (#2744): [ -d ] follows the link, so
+# PlistBuddy would read the target's Info.plist outside $APPLICATIONS
+# and the downgrade guard would judge a bundle that is not the
+# installed OneDrive.app -- a link to an old-version bundle passes
+# the guard while brew bundle installs the vendored pkg over the
+# link. Fail closed before any PlistBuddy or brew step for it.
+if [ -L "$APPLICATIONS/OneDrive.app" ]; then
+  log "ERROR: $APPLICATIONS/OneDrive.app is a symlink, not the OneDrive bundle; refusing to judge or adopt through it."
+  log "ERROR: remedy: replace the link with the real OneDrive.app bundle, then re-run ./s."
+  log "ERROR: aborting before brew bundle so the failure is this message, not a downgrade guard passed on the link target."
+  exit 1
+fi
+
 if brew_has_cask dezren39/local/onedrive; then
   log "onedrive: already brew-managed via the vendored cask (dezren39/local/onedrive); nothing to do"
 elif [ -d "$APPLICATIONS/OneDrive.app" ]; then

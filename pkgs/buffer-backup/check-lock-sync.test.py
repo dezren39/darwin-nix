@@ -351,6 +351,37 @@ def main():
             os.path.join("package.json"),
         )
 
+        # Inner-name mismatch (#2765): "example-dep" resolving
+        # "other-dep@1.0.0" contains no example-dep resolution, but
+        # the old extraction reported 1.0.0 and printed in sync.
+        # Malformed: exit 2 naming bun.lock, never exit 0 or 1.
+        inner_mismatch = os.path.join(tmp, "inner-mismatch")
+        seed_package(inner_mismatch)
+        write(
+            os.path.join(inner_mismatch, "bun.lock"),
+            '"example-dep": ["other-dep@1.0.0", "", {}, "sha512-x"]',
+        )
+        expect_invocation_error(
+            "bun.lock inner name mismatch",
+            run(inner_mismatch),
+            os.path.join(inner_mismatch, "bun.lock"),
+        )
+
+        # Duplicate keys with conflicting versions (#2765):
+        # first-wins hid the second entry; malformed, exit 2.
+        duplicate_conflict = os.path.join(tmp, "duplicate-conflict")
+        seed_package(duplicate_conflict)
+        write(
+            os.path.join(duplicate_conflict, "bun.lock"),
+            '"example-dep": ["example-dep@1.0.0", "", {}, "sha512-x"],\n'
+            '"example-dep": ["example-dep@2.0.0", "", {}, "sha512-y"]',
+        )
+        expect_invocation_error(
+            "bun.lock duplicate conflicting entries",
+            run(duplicate_conflict),
+            os.path.join(duplicate_conflict, "bun.lock"),
+        )
+
     # Baselines on the real tree: no-arg and single-dir calls exit 0.
     for name, args in (("no-arg baseline", ()), ("dir baseline", (HERE,))):
         result = run(*args)

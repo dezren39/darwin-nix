@@ -18,6 +18,24 @@
 #     issue_url, the keys the Summarize step consumes.
 # Error messages and exit codes are unchanged from the inline version.
 set -euo pipefail
+# Total elapsed budget (#2697): per-call caps alone summed past the
+# caller's 10-minute job timeout (prompt 60 + 6x(OIDC 60 + POST 60)
+# + 230s backoff = 1010s), so GitHub could kill the job mid-retry
+# before the bounded final diagnostic. Every call's --max-time is
+# capped at the time remaining in this budget, and no backoff sleep
+# starts unless it fits inside it, so the script always reaches its
+# own terminal error path. 540s leaves a minute of the 600s job
+# timeout for runner setup and shell overhead.
+budget_seconds="${PM_DISPATCH_BUDGET_SECONDS:-540}"
+started_at=$SECONDS
+remaining_seconds() { echo $(( budget_seconds - (SECONDS - started_at) )); }
+capped_max_time() { # $1 per-call cap -> min(cap, remaining), at least 1
+  local remaining cap=$1
+  remaining=$(remaining_seconds)
+  if [ "$remaining" -lt 1 ]; then remaining=1; fi
+  if [ "$cap" -gt "$remaining" ]; then cap=$remaining; fi
+  echo "$cap"
+}
 # Inlined pm-dispatch-start (#1367): launch a tracked
 # OpenCode session via pm-dispatch (POST /v1/sessions).
 # Every request has a connect and total deadline shorter than the caller's
@@ -32,7 +50,7 @@ set -euo pipefail
 # digest covers the exact bytes served, not a shell-trimmed copy.
 prompt_file="$(mktemp)"
 trap 'rm -f "$prompt_file"' EXIT
-if ! curl -fsS --connect-timeout 10 --max-time 60 -o "$prompt_file" "$INPUT_PROMPT_URL"; then
+if ! curl -fsS --connect-timeout 10 --max-time "$(capped_max_time 60)" -o "$prompt_file" "$INPUT_PROMPT_URL"; then
   echo "::error::agents dispatch: failed to fetch prompt for task '$INPUT_TASK': $INPUT_PROMPT_URL" >&2
   exit 1
 fi
@@ -79,14 +97,15 @@ body=""
 # the 502-family retry set did not cover, so the run failed on the
 # first attempt (#2580). Retry only transient responses/transport
 # failures, matching pm-dispatch-start's bounded policy. A 60-second
-# per-attempt cap plus the backoff stays below this workflow's
-# 10-minute job timeout.
+# per-attempt cap is additionally bounded by the total elapsed
+# budget above (#2697), which is what keeps the whole retry loop
+# below this workflow's 10-minute job timeout.
 attempt=1
 max_attempts=6
 while :; do
   # GitHub Actions OIDC tokens are short-lived. The bounded retry backoff
   # can outlast one token, so mint a fresh token for every POST attempt.
-  if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  if ! oidc_response="$(curl -sS --connect-timeout 10 --max-time "$(capped_max_time 60)" -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=pm-dispatch")"; then
     echo "::error::agents dispatch: OIDC token request failed or timed out (audience pm-dispatch)." >&2
     exit 1
@@ -97,7 +116,7 @@ while :; do
     exit 1
   fi
   curl_rc=0
-  response="$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
+  response="$(curl -sS --connect-timeout 10 --max-time "$(capped_max_time 60)" -w $'\n%{http_code}' -X POST "https://dispatch.security.cab/v1/sessions" \
     -H "Authorization: Bearer $oidc_token" \
     -H "Content-Type: application/json" \
     -H "Idempotency-Key: $idempotency_key" \
@@ -124,6 +143,10 @@ while :; do
   if [ "$attempt" -eq 3 ]; then delay=30; fi
   if [ "$attempt" -eq 4 ]; then delay=60; fi
   if [ "$attempt" -ge 5 ]; then delay=120; fi
+  if [ "$delay" -ge "$(remaining_seconds)" ]; then
+    echo "::warning::agents dispatch: retry budget (${budget_seconds}s) exhausted after attempt $attempt/$max_attempts; not sleeping ${delay}s past the deadline (#2697)" >&2
+    break
+  fi
   echo "::warning::agents dispatch: pm-dispatch POST /v1/sessions attempt $attempt/$max_attempts failed (HTTP $http_code); retrying in ${delay}s" >&2
   sleep "$delay"
   attempt=$(( attempt + 1 ))

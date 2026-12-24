@@ -294,6 +294,24 @@ grep -q 'OIDC token request failed or timed out' "$work/err"; check "hung OIDC r
 rc=$(run_launch STUB_HANG=dispatch)
 grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 000)' "$work/err"; check "hung dispatch POST names the stage" "$?"
 
+# --- cumulative retry budget (#2697) ------------------------------------------
+# Per-call caps alone summed to 1010s > the 600s job timeout. With a
+# 3s total budget the first 5s backoff cannot fit, so exactly one
+# attempt runs and the script reaches its own final diagnostic
+# instead of being killed mid-retry by the job timeout.
+rc=$(run_launch STUB_TRANSIENT_FAILURES=6 STUB_TRANSIENT_HTTP_CODE=502 PM_DISPATCH_BUDGET_SECONDS=3)
+[ "$rc" -eq 1 ]; check "budget-exhausted retries exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 1 ]; check "backoff that cannot fit the budget is not slept" "$?"
+grep -q 'retry budget (3s) exhausted' "$work/err"; check "budget exhaustion is named" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 502)' "$work/err"
+check "budget exhaustion preserves the final HTTP error" "$?"
+# Cumulative oracle: worst-case declared spend fits the default budget
+# only because caps shrink to remaining time; pin the arithmetic so a
+# future cap/backoff raise must revisit the budget with it.
+worst=$(( 60 + 6 * (60 + 60) + 5 + 15 + 30 + 60 + 120 ))
+[ "$worst" -eq 1010 ]; check "declared worst case is 1010s uncapped (budget caps it)" "$?"
+grep -q 'PM_DISPATCH_BUDGET_SECONDS:-540' "$SCRIPT"; check "default budget 540s < 600s job timeout" "$?"
+
 if [ "$failures" -gt 0 ]; then
   echo "FAILURES: $failures"
   exit 1

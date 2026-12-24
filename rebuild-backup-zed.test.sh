@@ -492,7 +492,7 @@ cp "$SELF_DIR/backup-zed.sh" "$MISSING_WORK/backup-zed.sh"
 run_script "$MISSING_WORK" backup-zed.sh
 expect_rc "backup-zed.sh with missing .zed exits 0" 0
 check "backup-zed.sh with missing .zed creates it and copies settings" \
-  grep -q '"fixture": "settings"' "$MISSING_WORK/.zed/settings.json"
+  cmp -s "$HOME_DIR/.config/zed/settings.json" "$MISSING_WORK/.zed/settings.json"
 check "backup-zed.sh with missing .zed lists installed extensions" \
   grep -qx "ext-a" "$MISSING_WORK/.zed/installed.txt"
 

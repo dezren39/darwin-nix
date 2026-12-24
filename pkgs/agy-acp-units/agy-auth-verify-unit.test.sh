@@ -24,6 +24,9 @@
 #      appends nothing (#2617)                       -> exit 1 (no verdict)
 #   I  two lines appended during one run (interleaved writer)
 #                                                       -> exit 1 (ambiguous)
+#   J  FAIL verdict whose reason contains " OK " (#2737)
+#                                                       -> exit 1 (not OK)
+#   K  bare "OK" with no timestamp field (#2737)      -> exit 1 (not OK)
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -169,6 +172,19 @@ STUB
 chmod +x "$TMP_ROOT/i-two.sh"
 run_wrapper "$home" "$TMP_ROOT/i-two.sh"
 expect "I two-appended-lines-is-ambiguous fails" 1 "expected exactly 1"
+
+# J: FAIL verdict mentioning OK in its reason must not pass (#2737).
+# The old substring match for " OK " exited 0 on this line.
+home="$TMP_ROOT/j"
+stub_appending "$TMP_ROOT/j-verify.sh" "$TS FAIL login not OK: token expired" 1
+run_wrapper "$home" "$TMP_ROOT/j-verify.sh"
+expect "J fail-verdict-mentioning-ok fails" 1 "is not OK"
+
+# K: bare OK with no timestamp field is not a verdict line (#2737).
+home="$TMP_ROOT/k"
+stub_appending "$TMP_ROOT/k-verify.sh" "OK" 0
+run_wrapper "$home" "$TMP_ROOT/k-verify.sh"
+expect "K bare-ok-no-timestamp fails" 1 "is not OK"
 
 if [ "$failures" -gt 0 ]; then
   echo "agy-auth-verify-unit.test.sh: $failures scenario(s) failed" >&2

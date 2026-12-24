@@ -71,7 +71,16 @@ if [ "$lines_after" -ne $((lines_before + 1)) ]; then
 fi
 
 last="$(tail -n 1 "$log")"
+# Judge only the verdict field (#2737): the format is "<ts> OK ..." /
+# "<ts> FAIL ...", so the verdict is the second field. A substring
+# match for " OK " passed a FAIL verdict whose reason mentioned OK
+# ("FAIL login not OK: token expired") -- a dead login passing the
+# unit. A line with no timestamp field has no verdict at all.
+verdict=""
 case "$last" in
-  *" OK "*) exit 0 ;;
+  *" "*) verdict="${last#* }" ;;
+esac
+case "$verdict" in
+  OK|OK\ *) exit 0 ;;
   *) echo "agy-auth-verify: last verdict is not OK: $last" >&2; exit 1 ;;
 esac

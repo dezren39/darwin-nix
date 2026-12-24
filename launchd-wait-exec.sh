@@ -41,6 +41,63 @@ while :; do
       interp=${rest%%[ $tab]*}
       if [ -z "$interp" ] || [ ! -x "$interp" ]; then
         ready=0
+      elif [ "${interp##*/}" = env ]; then
+        # #2747: env itself is a stock tool and always executable, so
+        # judging readiness on it declares an env-shebang script ready
+        # while its real interpreter (often a store path) is still
+        # unreachable. Parse past env's options and VAR=value
+        # assignments to the command env would exec, and judge that.
+        rest=${rest#"$interp"}
+        interp=
+        end_opts=0
+        while :; do
+          while :; do
+            case $rest in
+              " "*|"$tab"*) rest=${rest#?} ;;
+              *) break ;;
+            esac
+          done
+          [ -n "$rest" ] || break
+          token=${rest%%[ $tab]*}
+          rest=${rest#"$token"}
+          if [ "$end_opts" = 1 ]; then
+            interp=$token
+            break
+          fi
+          case $token in
+            --) end_opts=1 ;;
+            -u|-C|--unset|--chdir)
+              # These take the next token as their argument.
+              while :; do
+                case $rest in
+                  " "*|"$tab"*) rest=${rest#?} ;;
+                  *) break ;;
+                esac
+              done
+              skip=${rest%%[ $tab]*}
+              rest=${rest#"$skip"}
+              ;;
+            -S?*) interp=${token#-S}; break ;;
+            --split-string=?*) interp=${token#--split-string=}; break ;;
+            -*) ;;
+            *=*) ;;
+            *) interp=$token; break ;;
+          esac
+        done
+        if [ -z "$interp" ]; then
+          ready=0
+        else
+          case $interp in
+            */*) [ -x "$interp" ] || ready=0 ;;
+            *)
+              found=$(command -v "$interp" 2>/dev/null)
+              case $found in
+                */*) [ -x "$found" ] || ready=0 ;;
+                *) ready=0 ;;
+              esac
+              ;;
+          esac
+        fi
       fi
     fi
   fi

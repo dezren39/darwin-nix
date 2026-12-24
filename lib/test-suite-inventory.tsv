@@ -48,6 +48,7 @@ pkgs/adopt/adopt.test.sh	harness	bash suite sources the shared test harness
 pkgs/brew-repair/brew-repair.test.sh	harness	bash suite sources the shared test harness
 pkgs/buffer-backup/check-lock-sync.test.py	interpreter-named	suite is run through python
 pkgs/buffer-backup/cleanup-count.test.mjs	interpreter-named	suite is run through node
+pkgs/codedb/auto-mcp.test.mjs	interpreter-named	suite is run through node --test by the codedb package check
 pkgs/bun-bin/check-pin-sync.test.py	interpreter-named	suite is run through python
 pkgs/check-tool-pins.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
 pkgs/flake-tidy/tests/test_cli.py	interpreter-named	suite is run through python

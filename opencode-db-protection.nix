@@ -19,9 +19,11 @@
 #      credential rotation. Home Manager's `opencodeBackupBarrierResume` runs
 #      after `openchamberDeploy`: deferred activations leave jobs paused until
 #      explicit verified resume; ordinary switches resume ONLY after proving
-#      the selected expected Core build, PID/start birth/ancestry, sole DB
-#      ownership (+ owner.json sidecar when supported), and authenticated
-#      GET /api/info identity. Canonical 3 plist sources remain rooted in
+#      the selected expected Core build, PID/start birth/ancestry, the
+#      normal post-health DB-holder rule (the selected Core must hold the
+#      DB; an extra holder is permitted only for a verified draining store
+#      generation; unknown holders refuse; + owner.json sidecar when
+#      supported), and authenticated GET /api/info identity. Canonical 3 plist sources remain rooted in
 #      `canonicalPlistBundle` -> `barrierManager` even under legacy
 #      `environment.userLaunchAgents."<label>.plist".enable = false`.
 #   1. opencode-db-guard-watch (every 5 min): detects damage, writes QUARANTINE
@@ -99,11 +101,17 @@ let
   # Dependency-free entry wrapper for the exact 3 timed jobs. Has ZERO
   # reference to barrierManager or canonicalPlistBundle so the Nix DAG is
   # strictly acyclic: pauseWrapper -> plists -> canonicalPlistBundle -> barrierManager.
-  pauseWrapper = pkgs.runCommandLocal "opencode-db-pause-wrapper" { } ''
-    mkdir -p $out/bin
-    cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
-    chmod +x $out/bin/opencode-db-pause-wrapper
-  '';
+  pauseWrapper =
+    pkgs.runCommandLocal "opencode-db-pause-wrapper"
+      {
+        nativeBuildInputs = [ pkgs.bash ];
+      }
+      ''
+        mkdir -p $out/bin
+        cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
+        chmod +x $out/bin/opencode-db-pause-wrapper
+        patchShebangs $out/bin/opencode-db-pause-wrapper
+      '';
 
   # Requests graceful shutdown (SIGTERM) of configured writers on a genuine
   # incident. Checks whether optional org.nixos.opencode-litestream is loaded

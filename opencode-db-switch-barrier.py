@@ -149,6 +149,7 @@ def cfg_env() -> dict[str, str]:
         "chamber_port": os.environ.get("OPENCODE_BARRIER_CHAMBER_PORT", str(CHAMBER_PORT)),
         "launchctl": os.environ.get("OPENCODE_BARRIER_LAUNCHCTL", "/bin/launchctl"),
         "ps": os.environ.get("OPENCODE_BARRIER_PS", "/bin/ps"),
+        "pidpath": os.environ.get("OPENCODE_BARRIER_PIDPATH", ""),
         "lsof": os.environ.get("OPENCODE_BARRIER_LSOF", "/usr/sbin/lsof"),
         "sysctl": os.environ.get("OPENCODE_BARRIER_SYSCTL", "/usr/sbin/sysctl"),
         "hostname_override": os.environ.get("OPENCODE_BARRIER_HOSTNAME_OVERRIDE", ""),
@@ -407,17 +408,26 @@ def ps_single(cfg: dict[str, str], pid: int) -> dict[str, Any] | None:
         raise RuntimeError(
             f"ps inspection failed for pid {pid} (rc={res.returncode}): {res.stderr.strip()}"
         )
-    for line in res.stdout.splitlines():
-        m = PS_ROW_RE.match(line)
-        if m and int(m.group(1)) == pid:
-            return {
-                "pid": pid,
-                "ppid": int(m.group(2)),
-                "uid": int(m.group(3)),
-                "lstart": re.sub(r"\s+", " ", m.group(4).strip()),
-                "args": m.group(5).strip(),
-            }
-    return None
+    lines = res.stdout.splitlines()
+    matches = [PS_ROW_RE.match(line) for line in lines]
+    if len(lines) == 1 and matches[0] and int(matches[0].group(1)) == pid:
+        m = matches[0]
+        return {
+            "pid": pid,
+            "ppid": int(m.group(2)),
+            "uid": int(m.group(3)),
+            "lstart": re.sub(r"\s+", " ", m.group(4).strip()),
+            "args": m.group(5).strip(),
+        }
+    # ps exited 0 but did not produce exactly one parseable identity row for
+    # this pid (empty, malformed, a different pid, or extra output). That is an ambiguous
+    # inspection result, NOT proof the process is gone: the only "gone"
+    # verdict is the clean rc=1/no-output case above. Fail closed so a
+    # worker is never reported quiesced on ambiguous evidence (#2582).
+    raise RuntimeError(
+        f"ps inspection for pid {pid} succeeded (rc=0) without a matching identity row; "
+        "refusing to treat ambiguous output as proof the process is gone"
+    )
 
 
 def collect_descendants(procs: dict[int, dict[str, Any]], root_pid: int) -> list[dict[str, Any]]:
@@ -800,6 +810,73 @@ def cmdline_matches_expected_executable(
     return False
 
 
+def loaded_image_path(cfg: dict[str, str], pid: int) -> str | None:
+    """Return the kernel-loaded executable image path for `pid`.
+
+    This is the process's actual loaded image, not its command line: a
+    selected path appearing in another process's argv proves nothing
+    (#2582). Sources, in order:
+
+    - `cfg["pidpath"]`: an explicit helper executable (the stubbed OS
+      boundary used by the test suite) invoked as `<helper> <pid>` and
+      printing the image path on stdout. Any failure (nonzero exit,
+      stderr output, empty stdout) raises: unreadable process identity
+      must never establish — or deny by silence — the selected build.
+    - Darwin: `libproc.proc_pidpath` via ctypes. A non-positive return
+      (ESRCH, permission, ...) raises for the same reason.
+    - Any other platform without a helper: returns None (no native
+      source available; callers fall back to command-line evidence).
+    """
+    helper = cfg.get("pidpath", "")
+    if helper:
+        res = run_cmd([helper, str(pid)])
+        if res.returncode != 0 or res.stderr.strip() or not res.stdout.strip():
+            raise RuntimeError(
+                f"loaded-image lookup failed for pid {pid} (rc={res.returncode}): "
+                f"{res.stderr.strip()}"
+            )
+        lines = res.stdout.splitlines()
+        if len(lines) != 1 or not lines[0].strip():
+            raise RuntimeError(
+                f"loaded-image lookup for pid {pid} returned ambiguous multi-line output"
+            )
+        return lines[0].strip()
+    if sys.platform == "darwin":
+        import ctypes
+
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        buf = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        ret = libproc.proc_pidpath(pid, buf, len(buf))
+        if ret <= 0:
+            err = ctypes.get_errno()
+            raise RuntimeError(
+                f"libproc.proc_pidpath failed for pid {pid} (ret={ret}, errno={err})"
+            )
+        return buf.value.decode("utf-8", "surrogateescape")
+    return None
+
+
+def prove_expected_executable(
+    cfg: dict[str, str],
+    pid: int,
+    args: str,
+    expected_executable: str,
+    expected_wrapper: str,
+) -> bool:
+    """Prove pid runs the selected build.
+
+    When kernel-loaded image evidence is available it is authoritative
+    and the command line is NOT consulted: a selected path appearing in
+    another process's argv must not establish the selected build. Only
+    where no native loaded-image source exists (non-Darwin, no helper)
+    does this fall back to the historical command-line comparison.
+    """
+    image = loaded_image_path(cfg, pid)
+    if image is not None:
+        return cmdline_matches_expected_executable(image, expected_executable, expected_wrapper)
+    return cmdline_matches_expected_executable(args, expected_executable, expected_wrapper)
+
+
 def verify_owner_sidecar(
     cfg: dict[str, str],
     *,
@@ -940,7 +1017,7 @@ def verify_selected_core_once(cfg: dict[str, str]) -> dict[str, Any]:
         raise RuntimeError(f"active Core pid={core_pid} args do not match managed 'opencode serve'")
     if not re.search(rf"(?:^|\s)--port(?:=|\s+){core_port}(?:\s|$)", proc["args"]):
         raise RuntimeError(f"active Core pid={core_pid} args do not name --port {core_port}")
-    if not cmdline_matches_expected_executable(proc["args"], expected_executable, expected_wrapper):
+    if not prove_expected_executable(cfg, core_pid, proc["args"], expected_executable, expected_wrapper):
         raise RuntimeError(
             f"active Core pid={core_pid} executable does not match selected build {expected_executable!r}"
         )

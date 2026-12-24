@@ -43,7 +43,8 @@ sounds/                Star Trek notification sounds (opencode-notifier); deploy
                        ~/.config/opencode/sounds by homeUser.nix (#2060)
 themes/                Active TUI theme (vibrant-ink.json)
 justfile               Task runner (rebuild, tidy, share, link-git, mcp logins)
-rebuild.sh r / simple-rebuild.sh s / clean(.sh)   Rebuild + cleanup scripts (each sets its nix PATH inline)
+rebuild.sh r / simple-rebuild.sh s / clean(.sh)   Python switch launchers + cleanup scripts (nix PATH inline)
+scripts/darwin_switch*.py    Host-driven guarded build/switch; docs/darwin-switch.md
 symlinker.sh           Large bash symlink manager (source for pkgs/symlinker)
 .aerospace.toml        AeroSpace tiling WM config
 mcpx.config.nix        Every MCP server, and how mcpx pools it
@@ -94,7 +95,7 @@ LocalHostName` (`hosts = { MGM9JJ4V3R = { ... }; }`). `darwinSystemConfiguration
   (plugins/*.test.mjs), `opencode-db-pids-tests` on every supported system; the Sidepulse
   package build/test and setup smoke test run on Darwin only.
 - **apps:** `flake-tidy`, `mcpx`, `opencode`, `openchamber`, `opencode-share`,
-  `symlinker`, `adopt`; Sidepulse apps are Darwin-only.
+  `symlinker`, `adopt`, `darwin-switch`; Sidepulse apps are Darwin-only.
 - **devShell:** opencode, flake-tidy, symlinker, just, nixfmt, git, gh (with a
   version-printing shellHook); Sidepulse tools are added on Darwin only.
 
@@ -271,9 +272,12 @@ opencode-db-backup` (APFS clone), `opencode-db-check`, `opencode-db-pending`.
 ## 6. Dev workflow
 
 - **Rebuild:** `just rebuild` / `./rebuild.sh` / `./r` (flake update + switch);
-  `just switch` / `./simple-rebuild.sh` / `./s` (switch only). Both `git add .`,
-  run `nix-darwin switch --flake .`, fix repo ownership, auto-commit an empty
-  commit tagged with hostname + generation.
+  `just switch` / `./simple-rebuild.sh` / `./s` (switch only). The Python
+  controller builds as the user, activates only the exact guarded result through
+  a sealed root worker, and records a private timed log. Neither stages,
+  auto-commits nor rewrites ownership. OpenCode/Chamber replacements require
+  the reviewed deploy lane; unrelated switches work on legacy generations too.
+  Flags, postwork defaults and recovery: [docs/darwin-switch.md](docs/darwin-switch.md).
 - **Format:** `just fmt` (nixfmt + flake-tidy); treefmt via `nix fmt`.
 - **Flake input hygiene:** `just tidy` / `tidy-dry` / `tidy-check` (flake-tidy);
   tests via `just tidy-test`.

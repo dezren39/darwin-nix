@@ -806,6 +806,34 @@ else
   echo "ok: #2405 fresh blob is pruned by the single-worktree deep control"
 fi
 
+# ─── Tab in a repository path survives discovery parsing (#2490) ──────
+# git-discover-repos guarantees a tab-containing path byte-for-byte
+# (#1921), but the consumer split the record with `cut -f2`, so the
+# tab repo was planned under its truncated, nonexistent prefix and
+# silently never maintained. The record's path is the remainder after
+# the kind field; the dry-run plan must list both repos exactly.
+TABSCAN="$TMP_ROOT/tabscan"
+tab_repo="$TABSCAN/repo"$'\t'"tab"
+mkdir -p "$TABSCAN/plain" "$tab_repo"
+git init -q "$TABSCAN/plain"
+git init -q "$tab_repo"
+run --no-system --path "$TABSCAN" --dry-run
+[ "$STATUS" -eq 0 ] || fail "#2490 dry-run exited $STATUS (stderr: $ERR)"
+case "$OUT" in
+  *"2 repos"*) echo "ok: #2490 dry-run counts both repos" ;;
+  *) fail "#2490 dry-run did not count 2 repos (got: $OUT)" ;;
+esac
+if printf '%s\n' "$OUT" | grep -qF "    $tab_repo"; then
+  echo "ok: #2490 dry-run plan lists the tab repo under its exact path"
+else
+  fail "#2490 dry-run plan does not list the exact tab path (got: $OUT)"
+fi
+if printf '%s\n' "$OUT" | grep -qF "    $TABSCAN/plain"; then
+  echo "ok: #2490 dry-run plan lists the plain repo"
+else
+  fail "#2490 dry-run plan does not list the plain repo (got: $OUT)"
+fi
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all git-maintain-repos flag-shaped-value checks passed"
 harness_summary

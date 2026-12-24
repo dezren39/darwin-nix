@@ -62,5 +62,32 @@ class ContextDietBudgetTest(unittest.TestCase):
             self.assertIn(f"{COLLIDING}: ", result.stdout)
 
 
+    def test_differing_instruction_keys_refused_by_name(self):
+        # #2846: before-only key used to KeyError; after-only was omitted.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            stub = root / "stub"
+            stub.mkdir()
+            (stub / "tiktoken.py").write_text(
+                "class _Enc:\n"
+                "    def encode(self, s):\n"
+                "        return list(s)\n"
+                "def get_encoding(name):\n"
+                "    return _Enc()\n"
+            )
+            before = capture(root, "before", [{"key": "only-before", "text": "x"}])
+            after = capture(root, "after", [{"key": "only-after", "text": "x"}])
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), before, after],
+                env={**os.environ, "PYTHONPATH": str(stub)},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Incomparable instruction rows", result.stderr)
+            self.assertIn("only-before", result.stderr)
+            self.assertIn("only-after", result.stderr)
+            self.assertNotIn("KeyError", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,8 +47,13 @@ counts = collections.Counter()
 ledger_rows = []
 for file in sorted(ledger.glob('*.jsonl')):
     for line in file.open():
-        row = json.loads(line)
-        if row.get('server') == 'codedb':
+        if not line.strip():
+            continue  # blank retained line (#2848): skip, don't abort
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get('server') == 'codedb':
             counts[row.get('tool')] += 1
             ledger_rows.append({key: row.get(key) for key in ['ts', 'tool', 'outcome']})
 
@@ -62,7 +67,12 @@ invocations = []
 matched_records = 0
 for sid, timestamp, raw in rows:
     matched_records += 1
-    part = json.loads(raw)
+    try:
+        part = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        continue
+    if not isinstance(part, dict) or not isinstance(part.get('state', {}), dict):
+        continue  # malformed retained record (#2848)
     inp = part.get('state', {}).get('input', {})
     if isinstance(inp, str):
         try:

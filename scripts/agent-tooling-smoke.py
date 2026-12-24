@@ -30,8 +30,14 @@ class Mcp:
         def read():
             for line in self.proc.stdout:
                 try:
-                    self.responses.put(json.loads(line))
+                    reply = json.loads(line)
                 except json.JSONDecodeError:
+                    reply = None
+                # A JSON array/scalar line is not a JSON-RPC response
+                # (#2849): route it to the named failure, not reply.get.
+                if isinstance(reply, dict):
+                    self.responses.put(reply)
+                else:
                     self.responses.put({"unexpected_stdout": line[:160]})
             self.responses.put({"eof": True})
 

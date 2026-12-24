@@ -248,6 +248,28 @@ def installer_probes():
             raised is not None and "DEFAULT_VERSION" in str(raised),
             str(raised),
         )
+
+        # #2855: a body truncated mid-transfer raises
+        # http.client.IncompleteRead from resp.read() -- not an
+        # OSError -- and used to escape as a traceback at exit 1.
+        # It is an invocation error like any other unreadable upstream.
+        class TruncatedResponse(StubResponse):
+            def read(self, size=-1):
+                raise mod.http.client.IncompleteRead(b"partial", 100)
+
+        mod.urllib.request.urlopen = (
+            lambda url, timeout=None: TruncatedResponse(b"")
+        )
+        try:
+            REAL_TWG_UPSTREAM()
+            raised = None
+        except mod.InvocationError as exc:
+            raised = exc
+        check(
+            "truncated installer body raises InvocationError",
+            raised is not None and "cannot read twg installer" in str(raised),
+            str(raised),
+        )
     finally:
         mod.urllib.request.urlopen = real_urlopen
 

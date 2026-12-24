@@ -14,6 +14,7 @@ argument, a pin file missing, unreadable, or malformed, or upstream that
 cannot be read. Invocation errors are one line on stderr naming the file.
 """
 
+import http.client
 import json
 import re
 import subprocess
@@ -86,7 +87,12 @@ def twg_upstream() -> str:
     try:
         with urllib.request.urlopen(INSTALLER_URL, timeout=30) as resp:
             body = resp.read(INSTALLER_MAX_BYTES + 1)
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
+        # IncompleteRead (#2855): a body truncated mid-transfer raises
+        # http.client.IncompleteRead from resp.read() -- an
+        # HTTPException, not an OSError -- so it used to escape as a
+        # traceback at exit 1 (the drift signal) instead of this
+        # invocation error.
         raise InvocationError(f"cannot read twg installer: {exc}")
     if len(body) > INSTALLER_MAX_BYTES:
         raise InvocationError(

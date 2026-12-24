@@ -98,6 +98,15 @@ def npm_versions(lock_path: Path) -> dict[str, str]:
                     f"{lock_path}: 'packages' entry '{key}'"
                     " 'version' must be a string"
                 )
+            # Empty/whitespace version (#2854): a corrupt lockfile, not
+            # drift -- it used to compare unequal to bun.lock and exit
+            # 1 with regenerate advice. The bun side rejects a
+            # whitespace-bearing version the same way (#2765).
+            if not version or any(ch.isspace() for ch in version):
+                raise ValueError(
+                    f"{lock_path}: 'packages' entry '{key}'"
+                    f" 'version' must be a non-empty version, got {version!r}"
+                )
             versions[key.removeprefix("node_modules/")] = version
     return versions
 

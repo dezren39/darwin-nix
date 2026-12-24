@@ -280,7 +280,16 @@ const rows = cases.map((c, ci) => {
   const answeredOnly = runs.filter(
     (r) => r.skills.length === 0 && r.refused.length === 0,
   ).length;
-  const correct = c.expect ? loaded : runs.length - loaded;
+  // A load_instead near miss is only correct when that skill actually
+  // loaded (#2853): loading neither skill used to count as a correct,
+  // unflagged trial, so the eval could score perfectly while the
+  // expected-instead skill never loaded.
+  const correct = runs.filter((r) =>
+    c.expect
+      ? r.skills.includes(skill)
+      : !r.skills.includes(skill) &&
+        (c.loadInstead === undefined || r.skills.includes(c.loadInstead)),
+  ).length;
   hits += correct;
   total += runs.length;
   return {

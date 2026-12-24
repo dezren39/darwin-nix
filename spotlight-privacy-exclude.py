@@ -316,13 +316,18 @@ def reconcile_paths(
         print(f"spotlight-privacy-exclude: {exc}", file=stderr)
         return EXIT_ERROR
 
-    # Remember each entry's stored spelling (#2787): remove must name
+    # Remember each entry's stored spellings (#2787): remove must name
     # the entry as stored (e.g. with its trailing separator) for the
-    # backend to drop that entry.
-    stored_spelling: dict[str, str] = {}
+    # backend to drop that entry. One exclusion can be stored under
+    # several spellings at once ("/path" and "/path/", #2852); keep
+    # them all, or remove drops only the first and the readback still
+    # contains the rest, failing every rerun the same way.
+    stored_spellings: dict[str, list[str]] = {}
     for entry in initial:
-        stored_spelling.setdefault(_normalize_entry(entry), entry)
-    current = set(stored_spelling)
+        spellings = stored_spellings.setdefault(_normalize_entry(entry), [])
+        if entry not in spellings:
+            spellings.append(entry)
+    current = set(stored_spellings)
     target_set = {canon for _, canon in resolved}
     # Every pre-existing Search Privacy entry outside the paths being removed
     # must still be present after each mutation.
@@ -381,7 +386,10 @@ def reconcile_paths(
         if canon not in current:
             continue
         try:
-            backend.set_exclusion(stored_spelling.get(canon, canon), False)
+            # Drop every stored spelling of this exclusion (#2852),
+            # not just the first one remembered.
+            for spelling in stored_spellings.get(canon, [canon]):
+                backend.set_exclusion(spelling, False)
             after = backend.list_exclusions()
         except UnsupportedSpotlightAPIError as exc:
             print(f"spotlight-privacy-exclude: unsupported: {exc}", file=stderr)

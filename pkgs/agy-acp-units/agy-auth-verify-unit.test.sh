@@ -20,6 +20,10 @@
 #                                                       the #2365 regression)
 #   F  stale OK last line, stub appends a FAIL line  -> exit 1 (not OK)
 #   G  missing verify script, stale OK last line     -> exit 1 (no verdict)
+#   H  concurrent wrapper appends OK while this run's verifier
+#      appends nothing (#2617)                       -> exit 1 (no verdict)
+#   I  two lines appended during one run (interleaved writer)
+#                                                       -> exit 1 (ambiguous)
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -121,6 +125,50 @@ mkdir -p "$home/.local/state/fleet"
 printf '%s OK login verified\n' "$TS" >"$home/.local/state/fleet/agy-auth-verify.log"
 run_wrapper "$home" "$TMP_ROOT/no-such-verify.sh"
 expect "G missing-script fails" 1 "left no verdict"
+
+# H: concurrent invocation's verdict must not satisfy this run (#2617).
+# First wrapper: verifier sleeps, then appends OK. Second wrapper
+# started during that sleep: its verifier appends nothing. Without
+# the lock the second run snapshots before the OK lands and passes
+# on the first run's line; with it, the second run waits, snapshots
+# after, and fails with no verdict of its own.
+home="$TMP_ROOT/h"
+mkdir -p "$home/.local/state/fleet"
+cat >"$TMP_ROOT/h-slow-ok.sh" <<'STUB'
+#!/bin/sh
+sleep 2
+echo "2026-11-29T00:00:00Z OK concurrent invocation" >>"$HOME/.local/state/fleet/agy-auth-verify.log"
+exit 0
+STUB
+chmod +x "$TMP_ROOT/h-slow-ok.sh"
+stub_appending "$TMP_ROOT/h-none.sh" "" 0
+HOME="$home" bash "$SCRIPT" "$TMP_ROOT/h-slow-ok.sh" >"$home/out1" 2>"$home/err1" &
+first_pid=$!
+sleep 1
+run_wrapper "$home" "$TMP_ROOT/h-none.sh"
+expect "H concurrent-ok-does-not-satisfy-verdictless-run fails" 1 "left no verdict"
+wait "$first_pid"; first_rc=$?
+[ "$first_rc" -eq 0 ]; check_h=$?
+if [ "$check_h" -ne 0 ]; then
+  echo "FAIL: H first concurrent run should pass on its own OK (exit $first_rc)" >&2
+  failures=$((failures + 1))
+else
+  echo "PASS: H first concurrent run passes on its own OK"
+fi
+
+# I: interleaved writer appends alongside this run's verdict.
+home="$TMP_ROOT/i"
+mkdir -p "$home/.local/state/fleet"
+cat >"$TMP_ROOT/i-two.sh" <<'STUB'
+#!/bin/sh
+log="$HOME/.local/state/fleet/agy-auth-verify.log"
+echo "2026-11-29T00:00:00Z OK other writer" >>"$log"
+echo "2026-11-29T00:00:01Z OK own verdict" >>"$log"
+exit 0
+STUB
+chmod +x "$TMP_ROOT/i-two.sh"
+run_wrapper "$home" "$TMP_ROOT/i-two.sh"
+expect "I two-appended-lines-is-ambiguous fails" 1 "expected exactly 1"
 
 if [ "$failures" -gt 0 ]; then
   echo "agy-auth-verify-unit.test.sh: $failures scenario(s) failed" >&2

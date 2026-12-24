@@ -421,8 +421,28 @@ write_registry() { # core_pid owner_pid core_lstart owner_lstart
 EOF
 }
 
+# Loaded-image helper seam (#2582): scenario pids are fixture stubs, so on
+# Darwin the manager's native libproc.proc_pidpath raises ESRCH for them
+# (flake run 51592984908). Route every scenario run through the explicit
+# OPENCODE_BARRIER_PIDPATH helper, deriving the loaded image from the same
+# stubbed OS state the ps stub serves; an unknown pid exits nonzero, which
+# the manager treats as unreadable identity (fail-closed), matching ESRCH.
+cat >"$SIM/bin/pidpath" <<EOF
+#!$PYTHON3
+import json, sys
+pid = int(sys.argv[1])
+st = json.load(open("$STATE_JSON"))
+for proc in st.get("procs", []):
+    if proc.get("pid") == pid:
+        print(proc["args"].split()[0])
+        sys.exit(0)
+sys.exit(1)
+EOF
+chmod +x "$SIM/bin/pidpath"
+
 base_env() {
   echo \
+    OPENCODE_BARRIER_PIDPATH="$SIM/bin/pidpath" \
     OPENCODE_DB_BARRIER_STATE="$SIM/barrier-state" \
     OPENCODE_DB_PATH="$SIM_DB" \
     OPENCODE_BARRIER_MANAGED_STORE="$SIM/store/store.json" \

@@ -3,7 +3,7 @@
 """Regenerate bounded warming evidence; never print log lines, prompts or credentials.
 Oracle: explicit `warming session` log markers, not null assistant ids alone.
 """
-import argparse, bisect, collections, datetime, json, pathlib, re, sqlite3, time
+import argparse, bisect, collections, datetime, json, pathlib, re, sqlite3, time, urllib.parse
 p = argparse.ArgumentParser()
 p.add_argument('--db', default=str(pathlib.Path.home()/'.local/share/opencode/opencode.db'))
 p.add_argument('--log', action='append')
@@ -25,7 +25,9 @@ for name in logs:
             m = pattern.search(line)
             if m: (markers if m[2]=='warming session' else generations)[(m[3],at)] = True
 if not markers: raise SystemExit('No explicit warming markers: refuse an empty-premise measurement')
-c=sqlite3.connect('file:'+a.db+'?mode=ro',uri=True); c.row_factory=sqlite3.Row
+# Percent-encode (#2847, cf. #2723): a '?mode=rwc' or '#' in --db must
+# not change URI parsing or break the read-only open.
+c=sqlite3.connect('file:'+urllib.parse.quote(a.db)+'?mode=ro',uri=True); c.row_factory=sqlite3.Row
 rows=[dict(r) for r in c.execute('SELECT id,time_started,time_ended,session_id,assistant_message_id,provider_id,model_id,outcome,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write,cost_usd FROM route_attempt WHERE time_started>=? AND time_started<? ORDER BY time_started',(start,end))]
 by_session=collections.defaultdict(list)
 for r in rows: by_session[r['session_id']].append(r)

@@ -31,6 +31,7 @@ def load(prefix):
       'whole serialized request (includes preceding rows)':tokens(compact(req))}
     return ctx,req,counts
 b,br,bc=load(a.before);z,zr,zc=load(a.after)
+assert set(bc)==set(zc), ('Incomparable instruction rows; before-only: '+', '.join(sorted(set(bc)-set(zc)))+'; after-only: '+', '.join(sorted(set(zc)-set(bc))))
 moved=set(b['tools'])-set(z['tools'])
 assert moved==set(a.allow_moved), 'Unexpected moved tools; explicitly enumerate the placement change'
 assert not set(z['tools'])-set(b['tools']), 'Unexpected added native tools'

@@ -2,6 +2,7 @@
 """Fixture tests for agent-tooling-smoke.py fake API recording (issue #2799)."""
 import importlib.util
 import pathlib
+import sys
 import threading
 import unittest
 import urllib.error
@@ -40,6 +41,14 @@ class FakeApiTest(unittest.TestCase):
             ("PUT", "/api/v1/namespaces/default/secrets"),
             ("DELETE", "/api/v1/namespaces/default/secrets"),
         ])
+
+
+class NonObjectReplyTest(unittest.TestCase):
+    def test_array_line_is_named_failure_not_attribute_error(self):
+        # #2849: a JSON array line used to crash reply.get in call().
+        with self.assertRaises(AssertionError) as caught:
+            module.Mcp([sys.executable, "-c", "print('[1,2]')"])
+        self.assertIn("not an MCP response", str(caught.exception))
 
 
 if __name__ == "__main__":

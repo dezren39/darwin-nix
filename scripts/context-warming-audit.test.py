@@ -14,7 +14,7 @@ BASE = datetime.datetime(2026, 12, 24, tzinfo=datetime.timezone.utc)
 BASE_MS = int(BASE.timestamp() * 1000)
 
 
-def run_audit(rows, marker_offset_ms=0):
+def run_audit(rows, marker_offset_ms=0, db_name="opencode.db"):
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         log = root / "opencode.log"
@@ -22,7 +22,7 @@ def run_audit(rows, marker_offset_ms=0):
         log.write_text(
             f'timestamp={stamp} message="warming session" sessionID=s1\n'
         )
-        db = root / "opencode.db"
+        db = root / db_name
         con = sqlite3.connect(db)
         con.execute(
             "CREATE TABLE route_attempt (id TEXT, time_started INT, time_ended INT,"
@@ -68,6 +68,15 @@ class WarmingAuditTest(unittest.TestCase):
         ], marker_offset_ms=400_000)
         self.assertEqual(
             report["cached_primary_with_warm_and_gap_over_5m_candidates"]["requests"], 1)
+
+
+    def test_db_path_with_uri_metacharacters_opens_readonly(self):
+        # #2847: '?'/'#' in --db must not change sqlite URI parsing.
+        report = run_audit(
+            [row("warm", 1000, 1500, None)],
+            db_name="opencode?mode=rwc#x.db",
+        )
+        self.assertEqual(report["explicit_warm_markers"], 1)
 
 
 if __name__ == "__main__":

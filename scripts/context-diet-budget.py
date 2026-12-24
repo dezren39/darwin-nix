@@ -12,7 +12,13 @@ def compact(obj):return json.dumps(obj,ensure_ascii=False,separators=(',',':'))
 def load(prefix):
     ctx=json.loads(pathlib.Path(prefix+'.context.json').read_text());req=json.loads(pathlib.Path(prefix+'.request.json').read_text())
     if not ctx.get('sessionID') or not ctx.get('tools') or not req.get('tools'): raise ValueError('Empty capture: no measurement')
-    instructions={entry['key']:tokens(entry['text']) for s in ctx['system'] for entry in s.get('metadata',{}).get('experimental',{}).get('instructions',[])}
+    summary_labels={'serialized request excluding user messages','all system parts (includes instruction rows)','native descriptions','native input schemas','serialized provider tools (includes descriptions and schemas)','whole serialized request (includes preceding rows)'}
+    instructions={}
+    for s in ctx['system']:
+        for entry in s.get('metadata',{}).get('experimental',{}).get('instructions',[]):
+            key=entry['key']
+            while key in summary_labels: key+=' (instruction)'
+            instructions[key]=instructions.get(key,0)+tokens(entry['text'])
     auto=json.loads(json.dumps(req))
     fields=[field for field in ['input','messages'] if isinstance(auto.get(field),list)]
     if not fields:raise ValueError('Unsupported wire format: cannot partition user messages honestly')

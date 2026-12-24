@@ -102,6 +102,7 @@ case "$1" in
       pipe-artifact) printf 'alpha\n' ;;
       info-fail|info-garbage) echo "foo" ;;
       info-partial) printf 'foo\nbar\n' ;;
+      info-malformed|info-malformed-target) echo "foo" ;;
       empty) : ;;
       failing) echo "Error: brew is broken" >&2; exit 1 ;;
     esac
@@ -116,6 +117,8 @@ case "$1" in
       info-fail) echo "Error: brew info is broken" >&2; exit 1 ;;
       info-garbage) printf '%s' 'this is not json' ;;
       info-partial) printf '%s' '{"casks":[{"token":"foo","artifacts":[{"app":["Foo.app"]}]}]}' ;;
+      info-malformed) printf '%s' '{"casks":[{"token":"foo","artifacts":"Foo.app"}]}' ;;
+      info-malformed-target) printf '%s' '{"casks":[{"token":"foo","artifacts":[{"app":["Foo.app",{"target":"/"}]}]}]}' ;;
       *) echo "brew stub: info must not run in mode $STUB_BREW_MODE" >&2; exit 1 ;;
     esac
     ;;
@@ -343,6 +346,16 @@ check "missing brew names the step on stderr" \
 check "missing brew reports no findings" \
   bash -c "! grep -qx -e foo -e bar '$TMP_ROOT/out'"
 
+
+# --- #2768: malformed artifacts are a loud enumeration failure ---------------
+for mode in info-malformed info-malformed-target; do
+  run_search "$mode"
+  expect_rc "malformed brew info ($mode) exits 1" 1
+  check "malformed brew info ($mode) names the step on stderr" \
+    grep -q "brew info" "$TMP_ROOT/err"
+  check "malformed brew info ($mode) reports no findings" \
+    bash -c "! grep -qx -e foo -e bar '$TMP_ROOT/out'"
+done
 
 # --- #1875: a bundle name containing the old delimiter is preserved ---------
 APPS3="$TMP_ROOT/Applications3"

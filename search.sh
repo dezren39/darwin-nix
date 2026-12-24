@@ -101,9 +101,33 @@ returned = [c.get('token') if isinstance(c, dict) else None for c in casks]
 if set(returned) != set(sys.argv[1:]):
     sys.exit(2)
 for c in casks:
-    for a in c.get('artifacts', []):
+    # Malformed artifact shapes are a partial inventory, not an empty
+    # one (#2768): artifacts as a string/dict/null, an app value that
+    # is neither string nor list, non-string/non-options elements, or
+    # a target with no basename used to be silently skipped while the
+    # cask still counted as accounted for, so its real app was falsely
+    # reported as not brew-installed. Fail closed like #2720.
+    artifacts = c.get('artifacts', [])
+    if not isinstance(artifacts, list):
+        sys.exit(2)
+    for a in artifacts:
         if isinstance(a, dict) and 'app' in a:
-            elements = a['app'] if isinstance(a['app'], list) else [a['app']]
+            if isinstance(a['app'], str):
+                elements = [a['app']]
+            elif isinstance(a['app'], list):
+                elements = a['app']
+            else:
+                sys.exit(2)
+            for e in elements:
+                if isinstance(e, str):
+                    if not e:
+                        sys.exit(2)
+                elif isinstance(e, dict):
+                    if 'target' in e and (not isinstance(e['target'], str)
+                                          or not os.path.basename(e['target'])):
+                        sys.exit(2)
+                else:
+                    sys.exit(2)
             targets = [os.path.basename(e['target']) for e in elements
                        if isinstance(e, dict) and isinstance(e.get('target'), str)]
             apps = targets if targets else [e for e in elements if isinstance(e, str)]
@@ -112,6 +136,8 @@ for c in casks:
                 if base.lower().endswith('.app'):
                     base = base[:-4]
                 lower = base.lower()
+                if not lower:
+                    sys.exit(2)
                 print(lower)
 " "${TOKENS[@]}"); then
         echo "search: error: could not parse 'brew info --cask' output -- installed cask artifacts could not be enumerated" >&2

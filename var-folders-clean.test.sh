@@ -319,6 +319,27 @@ if ! grep -qF "refusing to sweep symlinked root: $TMP_ROOT/linkroot" "$TMP_ROOT/
 if [ ! -e "$linkroot_target/keep-me" ] || [ ! -e "$linkroot_target/zz/keep-me-too" ]; then fail "symlinked root: target contents were deleted"; fi
 if [ ! -L "$TMP_ROOT/linkroot" ]; then fail "symlinked root: link was removed"; fi
 
+# Filesystem root (#2767): "/" (or a path resolving to it) is not a
+# var/folders root -- sweeping it would rm -rf every top-level entry
+# except zz. Refused by name, non-zero, before any deletion. The
+# refusal is checked against the real "/" only for the message and
+# exit code; nothing is deleted because the guard runs first.
+rc=0
+bash "$HELPER" / >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -eq 0 ]; then fail "filesystem root: expected non-zero exit, got 0"; fi
+if ! grep -qF "refusing to sweep filesystem root: /" "$TMP_ROOT/err"; then fail "filesystem root: refusal not named on stderr"; fi
+# A ".." path that resolves to "/" is refused too. Only invoke it
+# when it really resolves to "/" -- invoking a non-root ancestor
+# would sweep that ancestor.
+dotdot="$TMP_ROOT"
+while [ "$(cd "$dotdot/.." && pwd -P)" != "/" ]; do dotdot="$dotdot/.."; done
+dotdot="$dotdot/.."
+rc=0
+bash "$HELPER" "$dotdot" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -eq 0 ]; then fail "filesystem root via ..: expected non-zero exit, got 0"; fi
+if ! grep -qF "refusing to sweep filesystem root:" "$TMP_ROOT/err"; then fail "filesystem root via ..: refusal not named on stderr"; fi
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "PASS: /private/var/folders cleaning logic verified successfully."
 harness_summary
+

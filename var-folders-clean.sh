@@ -74,6 +74,18 @@ if [ -L "$folders" ]; then
   echo "var-folders-clean.sh: refusing to sweep symlinked root: $folders" >&2
   exit 1
 fi
+# The filesystem root is not a var/folders root (#2767): "/" -- or a
+# path resolving to it, e.g. /tmp/.. -- passes the checks above, so
+# the sweep would rm -rf every top-level entry except zz. Refuse by
+# name before any deletion (sibling spotlight-privacy-exclude.py
+# refuses the root the same way, #2764).
+if [ -d "$folders" ]; then
+  physical="$(cd "$folders" 2>/dev/null && pwd -P)"
+  if [ "$physical" = "/" ]; then
+    echo "var-folders-clean.sh: refusing to sweep filesystem root: $folders" >&2
+    exit 1
+  fi
+fi
 if [ ! -d "$folders" ]; then
   echo "var-folders-clean.sh: $folders does not exist (nothing to do)"
 fi

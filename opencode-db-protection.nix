@@ -98,7 +98,7 @@ let
     (builtins.readFile ./launchd-wait-exec.sh)
   ];
 
-  # Dependency-free entry wrapper for the exact 3 timed jobs. Has ZERO
+  # Coreutils-backed entry wrapper for the exact 3 timed jobs. Has ZERO
   # reference to barrierManager or canonicalPlistBundle so the Nix DAG is
   # strictly acyclic: pauseWrapper -> plists -> canonicalPlistBundle -> barrierManager.
   pauseWrapper =
@@ -109,6 +109,8 @@ let
       ''
         mkdir -p $out/bin
         cp ${./opencode-db-pause-wrapper.sh} $out/bin/opencode-db-pause-wrapper
+        substituteInPlace $out/bin/opencode-db-pause-wrapper \
+          --replace-fail '@coreutils@' ${pkgs.coreutils}
         chmod +x $out/bin/opencode-db-pause-wrapper
         patchShebangs $out/bin/opencode-db-pause-wrapper
       '';

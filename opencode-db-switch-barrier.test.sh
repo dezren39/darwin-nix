@@ -46,6 +46,7 @@ trap cleanup EXIT
 PYTHON3="$(command -v python3)"
 BASH_BIN="$(command -v bash)"
 WRAPPER="${EVAL_PAUSE_WRAPPER:-$PWD/opencode-db-pause-wrapper.sh}"
+SOURCE_WRAPPER="$PWD/opencode-db-pause-wrapper.sh"
 MANAGER_SCRIPT="$PWD/opencode-db-switch-barrier.py"
 MANAGER_BIN="${EVAL_BARRIER_MANAGER:-}"
 
@@ -126,6 +127,40 @@ SIM="$WORK/sim"
 mkdir -p "$SIM/bin" "$SIM/state" "$SIM/la" "$SIM/bundle/plists" "$SIM/ctl" "$SIM/store" "$SIM/dbdir" "$SIM/core-v1/bin" "$SIM/core-v2/bin"
 chmod 700 "$SIM/ctl"
 SIM_DB="$SIM/dbdir/opencode.db"
+
+# Pin the checked-in wrapper's source contract even when this suite is running
+# inside the Nix check, which normally points WRAPPER at the packaged copy.
+# Invoke the source with the known Bash binary because the Nix Linux sandbox
+# does not provide the /usr/bin/env path used by its portable shebang. A
+# private barrier dir is accepted and runs the command; adding PAUSED blocks
+# it before the command can touch the database.
+SOURCE_STATE="$SIM/direct-source-barrier"
+SOURCE_EVENTS="$SIM/direct-source-events"
+mkdir -p "$SOURCE_STATE"
+chmod 700 "$SOURCE_STATE"
+OPENCODE_DB_BARRIER_STATE="$SOURCE_STATE" "$BASH_BIN" "$SOURCE_WRAPPER" sh -c 'printf "DIRECT_SOURCE_OPEN\n" >>"$1"' sh "$SOURCE_EVENTS" >/dev/null 2>&1
+source_open_rc=$?
+[ "$source_open_rc" -eq 0 ] && grep -q '^DIRECT_SOURCE_OPEN$' "$SOURCE_EVENTS" \
+  && ok "direct source wrapper: valid unpaused barrier executes the command" \
+  || fail "direct source wrapper did not execute an unpaused command (rc=$source_open_rc)"
+: >"$SOURCE_EVENTS"
+: >"$SOURCE_STATE/PAUSED"
+OPENCODE_DB_BARRIER_STATE="$SOURCE_STATE" "$BASH_BIN" "$SOURCE_WRAPPER" sh -c 'printf "DIRECT_SOURCE_OPEN\n" >>"$1"' sh "$SOURCE_EVENTS" >/dev/null 2>&1
+source_paused_rc=$?
+[ "$source_paused_rc" -eq 0 ] && ! grep -q '^DIRECT_SOURCE_OPEN$' "$SOURCE_EVENTS" \
+  && ok "direct source wrapper: PAUSED marker blocks the command" \
+  || fail "direct source wrapper did not block a paused command (rc=$source_paused_rc)"
+if [ -n "${EVAL_PAUSE_WRAPPER:-}" ]; then
+  if grep -qF '@coreutils@' "$EVAL_PAUSE_WRAPPER" \
+      || ! grep -qF '/nix/store/' "$EVAL_PAUSE_WRAPPER" \
+      || ! grep -qF '/bin/date' "$EVAL_PAUSE_WRAPPER" \
+      || ! grep -qF '/bin/ls' "$EVAL_PAUSE_WRAPPER"; then
+    fail "packaged pause wrapper must use substituted Nix store-path date and ls"
+  else
+    ok "packaged pause wrapper uses substituted Nix store-path date and ls"
+  fi
+fi
+
 printf 'sqlite-fixture-bytes' >"$SIM_DB"
 printf '#!%s\nexit 0\n' "$BASH_BIN" >"$SIM/core-v1/bin/opencode"
 printf '#!%s\nexit 0\n' "$BASH_BIN" >"$SIM/core-v2/bin/opencode"

@@ -120,6 +120,34 @@ check "event-write failure is diagnosed" contains \
   "$tmp/log-failure.err"
 check "event-write failure is not reported as recorded" test ! -e "$tmp/log-failure.events"
 
+# A helper name carrying spaces would corrupt the space-separated
+# service-events record, and an empty name/event command must be
+# refused before the command runs (#2735): exit 2, command not run,
+# no event recorded.
+for bad_helper in 'evil scope=root' '' 'a/b'; do
+  rm -f "$tmp/bad-helper.ran" "$tmp/bad-helper.events"
+  if run_wrapper "$tmp/bad-helper.events" 0 "$bad_helper" user "$tmp/bin/service-event" \
+    bash -c "touch $tmp/bad-helper.ran; exit 3" \
+    >"$tmp/bad-helper.out" 2>"$tmp/bad-helper.err"; then
+    status=0
+  else
+    status=$?
+  fi
+  check "bad helper name '$bad_helper' exits 2" test "$status" -eq 2
+  check "bad helper name '$bad_helper' does not run the command" test ! -e "$tmp/bad-helper.ran"
+  check "bad helper name '$bad_helper' records no event" test ! -e "$tmp/bad-helper.events"
+done
+rm -f "$tmp/bad-event.ran"
+if run_wrapper "$tmp/bad-event.events" 0 git-maintain-repos user '' \
+  bash -c "touch $tmp/bad-event.ran; exit 3" \
+  >"$tmp/bad-event.out" 2>"$tmp/bad-event.err"; then
+  status=0
+else
+  status=$?
+fi
+check "empty service-event command exits 2" test "$status" -eq 2
+check "empty service-event command does not run the command" test ! -e "$tmp/bad-event.ran"
+
 # The user-scope helpers and their event writer run through
 # `launchctl asuser UID sudo -u USER`. Without -H, sudo keeps root's
 # HOME (/var/root): git-maintain-repos and service-event then write

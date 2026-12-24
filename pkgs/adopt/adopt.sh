@@ -215,6 +215,13 @@ for existing in $(list_hosts); do
   fi
 done
 
+# The hosts map must exist for either run (#2734): without this check
+# --dry-run printed "would add" and exited 0 for a flake the real run
+# then refused ("no 'hosts = {' map found"), green-lighting an edit
+# that cannot land. Dry-run and real run must agree.
+grep -q '^    hosts = {$' "$flake" ||
+  { echo "adopt: no 'hosts = {' map found in $flake" >&2; exit 1; }
+
 block="$(make_block "$template" "$host")"
 
 if (( dry_run )); then

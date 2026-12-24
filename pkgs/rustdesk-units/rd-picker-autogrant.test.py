@@ -84,6 +84,26 @@ result, clicks, _ = run_case("already-there", 5, [5], picker_gone_result=True)
 check(result is True, "ws=5/cur=5: grant returns True when picker closes")
 check(len(clicks) > 0, "ws=5/cur=5: grant does click on the confirmed workspace")
 
+# Case 4 (#2733): malformed geometry must not raise (main() would
+# retry every tick) and must not click: missing at, short size, and
+# zero width all return False with zero ydotool calls.
+for name, picker in (
+        ("missing-at", {"pid": 4242, "size": [400, 300],
+                        "workspace": {"id": 5}}),
+        ("short-size", {"pid": 4242, "at": [100, 100], "size": [400],
+                        "workspace": {"id": 5}}),
+        ("zero-width", {"pid": 4242, "at": [100, 100], "size": [0, 300],
+                        "workspace": {"id": 5}})):
+    calls = []
+    mod.ydotool = lambda *a: calls.append(a) or True
+    mod.active_ws = lambda: 5
+    try:
+        result = mod.grant(picker)
+    except Exception as e:
+        result = f"raised {e!r}"
+    check(result is False, f"{name}: grant returns False, does not raise")
+    check(calls == [], f"{name}: zero ydotool calls")
+
 if failures:
     print(f"{len(failures)} check(s) failed", file=sys.stderr)
     sys.exit(1)

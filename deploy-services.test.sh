@@ -669,6 +669,19 @@ check "non-store target with opt-in exits 0" test "$rc" -eq 0
 check "non-store target with opt-in repoints the link" link_is "$oc_link" "$new_target"
 check "non-store target with opt-in restarts once" test "$(restart_count)" -eq 1
 
+# A traversal spelling must not sneak past the store guard (#2732):
+# /nix/store/../../..$new_target passes the bare prefix check and
+# resolves to the fixture outside the store. Without the opt-in it is
+# refused before anything is touched, like any non-store target.
+reset_state
+mkdir -p "$(dirname "$oc_link")"
+ln -s "$old_target" "$oc_link"
+TEST_ALLOW_NON_STORE=0 run_deploy openchamber openchamber.service openchamber/start "/nix/store/../../..$new_target"
+check "traversal target without opt-in exits non-zero" test "$rc" -ne 0
+check "traversal refusal names the '..' component" grep -q "'\.\.' component" "$out"
+check "traversal refusal leaves the link alone" link_is "$oc_link" "$old_target"
+check "traversal refusal does not restart" test "$(restart_count)" -eq 0
+
 # --- scenario: marked opencode config refuses an openchamber deploy (#2352) --
 #
 # A live opencode.jsonc carrying conflict markers silently disables

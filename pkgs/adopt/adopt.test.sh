@@ -28,6 +28,8 @@
 #      (#1746): a bare 3DPrinter key makes the whole flake fail to
 #      parse, so adopt writes "3DPrinter", a second run is a no-op,
 #      and copying the quoted entry under an ordinary name works
+#   S  --dry-run on a flake with no hosts map fails like the real run
+#      instead of reporting "would add" (#2734)
 #   Q  host selection falls back to hostname -s when scutil fails or
 #      returns an empty name (#1856); when both sources fail the run
 #      fails loudly with a useful error and changes nothing, and a
@@ -366,6 +368,16 @@ for i in 1 2 3 4 5; do
   [[ -e "$TMP_ROOT/r$i/flake.nix.adopt.lock" ]] && r_lost=1
 done
 (( r_lost == 0 )) && ok "R: concurrent additions both survive, lock cleaned up" || fail "R: a concurrent addition was lost or the lock leaked"
+
+# S: a flake with no hosts map (#2734): --dry-run must fail with the
+# same error as the real run, not print "would add" and exit 0.
+mkdir -p "$TMP_ROOT/s"
+printf '{\n  outputs = { ... }: { };\n}\n' > "$TMP_ROOT/s/flake.nix"
+cp "$TMP_ROOT/s/flake.nix" "$TMP_ROOT/s/before"
+out="$(cd "$TMP_ROOT/s" && bash "$SCRIPT" --dry-run 2>&1)"; rc=$?
+(( rc != 0 )) && ok "S: dry-run without a hosts map exits nonzero" || fail "S: dry-run without a hosts map exited 0: $out"
+[[ "$out" == *"no 'hosts = {' map found"* ]] && ok "S: dry-run names the missing hosts map" || fail "S: dry-run error does not name the missing map: $out"
+diff -q "$TMP_ROOT/s/before" "$TMP_ROOT/s/flake.nix" >/dev/null && ok "S: failed dry-run changed nothing" || fail "S: failed dry-run changed the flake"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all adopt tests passed"

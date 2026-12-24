@@ -48,14 +48,22 @@ def workflow_bun_version(root: Path) -> str | None:
     # match at all (None -- the false could-not-read branch, exit 1).
     # As in YAML, a comment must be separated from the value by
     # whitespace.
-    match = re.search(
+    matches = re.findall(
         r"""^\s*bun-version:\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))(?:[ \t]+#.*)?[ \t]*$""",
         text,
         re.MULTILINE,
     )
-    if match is None:
+    # A duplicate pin is ambiguous, not in sync (#2770): re.search
+    # judged only the first bun-version line, so a second, drifted
+    # pin read as agreement. Malformed, exit 2 via main().
+    if len(matches) > 1:
+        raise ValueError(
+            f"duplicate 'bun-version' pins ({len(matches)} found)"
+        )
+    if not matches:
         return None
-    version = next(group for group in match.groups() if group is not None)
+    match = matches[0]
+    version = next(group for group in match if group)
     # A quoted empty/whitespace pin (or one containing whitespace) is
     # malformed, not drift (#2721) -- same class as the hashes side.
     if not version.strip() or any(ch.isspace() for ch in version):
@@ -64,7 +72,21 @@ def workflow_bun_version(root: Path) -> str | None:
 
 
 def hashes_bun_version(root: Path) -> str | None:
-    data = json.loads((root / HASHES).read_text())
+    # Duplicate keys are ambiguous, not in sync (#2770): plain
+    # json.loads keeps the last "version", so a duplicated pin read
+    # as whichever value came second. Reject any duplicate key as
+    # malformed (ValueError -> exit 2), like check-lock-sync (#2765).
+    def no_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    data = json.loads(
+        (root / HASHES).read_text(), object_pairs_hook=no_duplicate_keys
+    )
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")
     version = data.get("version")

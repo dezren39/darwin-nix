@@ -535,6 +535,35 @@ for n in a b c; do
 done
 ok "unparseable candidate timestamp fails in preflight with nothing deleted"
 
+# --- symlinked roots are refused before any deletion (#2769) --------------
+B="$WORK/root-link-target"; mkdir -p "$B"
+for d in 20260101T000000 20260201T000000; do mkdir -p "$B/$d"; echo fixture > "$B/$d/opencode.db"; done
+ln -s "$B" "$WORK/root-link"
+L4="$WORK/loose-root-link"; make_loose3 "$L4"
+out="$(bash "$PRUNE" --dir "$WORK/root-link" --db-dir "$L4" --keep 1 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 2 ] || fail "symlinked --dir exited $rc, expected 2: $out"
+printf '%s' "$out" | grep -q "backup path is a symlink: $WORK/root-link" \
+  || fail "symlinked --dir not named: $out"
+for d in 20260101T000000 20260201T000000; do
+  [ -d "$B/$d" ] || fail "symlinked --dir run deleted $d in the target"
+done
+for n in a b c; do
+  [ -f "$L4/opencode.db.bak-$n" ] || fail "symlinked --dir run deleted loose copy $n before refusing"
+done
+[ -L "$WORK/root-link" ] || fail "symlinked --dir run removed the link"
+ok "symlinked --dir refused in preflight, target and loose copies untouched"
+
+B2="$WORK/db-root-link-target"; make_loose3 "$B2"
+ln -s "$B2" "$WORK/db-root-link"
+out="$(bash "$PRUNE" --dir "$WORK/does-not-exist" --db-dir "$WORK/db-root-link" --keep 1 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 2 ] || fail "symlinked --db-dir exited $rc, expected 2: $out"
+printf '%s' "$out" | grep -q "database path is a symlink: $WORK/db-root-link" \
+  || fail "symlinked --db-dir not named: $out"
+for n in a b c; do
+  [ -f "$B2/opencode.db.bak-$n" ] || fail "symlinked --db-dir run deleted loose copy $n in the target"
+done
+ok "symlinked --db-dir refused, target untouched"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "opencode-db-backup-prune.test: all checks passed"
 harness_summary

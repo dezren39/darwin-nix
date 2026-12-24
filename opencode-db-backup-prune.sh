@@ -144,6 +144,18 @@ valid_backup_timestamp() {
 # after a timezone change), and dying on it inside the deletion loop
 # left a partial prune behind. The backup dir's shape is likewise
 # judged here, before the loose sweep deletes anything.
+# A symlinked root is not the named root (#2769): candidate symlinks
+# inside DIR are excluded (#1467), but [ -d ] follows a symlinked
+# --dir/--db-dir itself, so --apply would delete in the link target,
+# outside the named root. Refuse both by name here in preflight,
+# before the loose sweep deletes anything (the var-folders-clean
+# symlinked-root refusal, #2742).
+if [ -L "$DIR" ]; then
+  die "backup path is a symlink: $DIR"
+fi
+if [ "$DB_DIR_SET" -eq 1 ] && [ -L "$DB_DIR" ]; then
+  die "database path is a symlink: $DB_DIR"
+fi
 if [ -e "$DIR" ] || [ -L "$DIR" ]; then
   [ -d "$DIR" ] || die "backup path is not a directory: $DIR"
   if [ ! -r "$DIR" ] || [ ! -x "$DIR" ] || ! ls -A "$DIR" >/dev/null 2>&1; then

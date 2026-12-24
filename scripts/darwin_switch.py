@@ -479,6 +479,46 @@ def activation_signals(log):
             signal.signal(sig, handler)
 
 
+def untracked_referenced_inputs(repo, runner):
+    """Untracked files a tracked file references, by path or ancestor.
+
+    A Git-backed flake cannot see untracked files, and this switch
+    deliberately does no git staging, so a newly added input (the
+    #2517 shape: tracked flake.nix importing ./newpkg while
+    newpkg/default.nix is untracked) otherwise fails deep inside
+    nix build with a missing-input error that names neither the
+    cause nor the remedy. Ancestors include the final single-
+    component directory, which the retired bash staging loop
+    excluded. Unrelated untracked files are not reported.
+    """
+    def listing(*extra):
+        result = runner.capture(['git', 'ls-files', '-z', *extra], check=False)
+        if result.returncode:
+            return None
+        return [name for name in result.stdout.split('\0') if name]
+    tracked = listing()
+    untracked = listing('--others', '--exclude-standard')
+    if tracked is None or untracked is None or not untracked:
+        return []
+    corpus = []
+    for name in tracked:
+        path = repo / name
+        try:
+            if path.is_file() and path.stat().st_size <= 1_000_000:
+                corpus.append(path.read_text(errors='ignore'))
+        except OSError:
+            continue
+    text = '\n'.join(corpus)
+    found = []
+    for name in untracked:
+        parts = Path(name).parts
+        candidates = ['/'.join(parts[:i]) for i in range(1, len(parts) + 1)]
+        if any(candidate in text or './' + candidate in text
+               for candidate in candidates):
+            found.append(name)
+    return found
+
+
 def execute(args, runner, directory, run_id):
     with runner.log.phase('preflight'):
         if platform.system() != 'Darwin' or os.geteuid() == 0:
@@ -489,6 +529,13 @@ def execute(args, runner, directory, run_id):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*', hostname):
             raise Refused('LocalHostName is invalid; set it or use --hostname')
         runner.log.emit(f'repository: {args.repo}; host: {hostname}')
+        if args.activate_only is None:
+            missing = untracked_referenced_inputs(args.repo, runner)
+            if missing:
+                raise Refused(
+                    'untracked file(s) referenced by tracked files are invisible '
+                    'to the Git-backed flake (#2517): ' + ', '.join(missing) +
+                    '; git add them (intent-to-add is enough) and rerun')
         runner.log.emit('logs replace git marker commits; --no-commit remains accepted')
     best_effort(runner, 'token-refresh', lambda: refresh_token(runner, Path.home()), args.skip_token_refresh)
     if args.activate_only is None:

@@ -470,6 +470,30 @@ esac
   echo "ok: spotlight_mark refuses a directory marker with return 2"
 ) || fail "spotlight_mark directory-marker probe failed (see stderr above)"
 
+# ─── spotlight_mark chown failure is not "marked" (#2775) ───────────
+# A chown to a nonexistent owner fails on any platform; the marker
+# must count as failed (return 2 + warning naming owner), both when
+# freshly created and when already present (the retry the old code
+# never made). A chown to the current user is the control: marked /
+# already-present as before.
+(
+  # shellcheck source=lib/common.sh
+  . "$SELF_DIR/lib/common.sh"
+  d4="$TMP_ROOT/markfn-chown"; mkdir -p "$d4"
+  spotlight_mark "$d4" "no-such-user-lane-ig" 2>"$TMP_ROOT/markfn4.err"; rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL: spotlight_mark bad-owner create returned $rc (want 2)" >&2; exit 1; }
+  grep -q "cannot chown $d4/$MARKER to no-such-user-lane-ig" "$TMP_ROOT/markfn4.err" || { echo "FAIL: spotlight_mark bad-owner create gave no warning" >&2; exit 1; }
+  spotlight_mark "$d4" "no-such-user-lane-ig" 2>"$TMP_ROOT/markfn5.err"; rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL: spotlight_mark bad-owner existing returned $rc (want 2, not 1)" >&2; exit 1; }
+  grep -q "cannot chown" "$TMP_ROOT/markfn5.err" || { echo "FAIL: spotlight_mark bad-owner existing gave no warning" >&2; exit 1; }
+  d5="$TMP_ROOT/markfn-chown-ok"; mkdir -p "$d5"
+  spotlight_mark "$d5" "$(id -un)" 2>"$TMP_ROOT/markfn6.err"; rc=$?
+  [ "$rc" -eq 0 ] || { echo "FAIL: spotlight_mark own-user create returned $rc (want 0)" >&2; exit 1; }
+  spotlight_mark "$d5" "$(id -un)" 2>"$TMP_ROOT/markfn7.err"; rc=$?
+  [ "$rc" -eq 1 ] || { echo "FAIL: spotlight_mark own-user existing returned $rc (want 1)" >&2; exit 1; }
+  echo "ok: spotlight_mark chown failure returns 2 with a warning, create and existing (#2775)"
+) || fail "spotlight_mark chown probe failed (see stderr above)"
+
 # ─── Tab in a repository path survives discovery parsing (#2490) ──────
 # The record loop split records into fields (IFS read f1 f2 f3 f4), so
 # a repo path containing a tab was truncated at the tab and its object

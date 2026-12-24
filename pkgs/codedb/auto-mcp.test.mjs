@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RepoPool, argumentsForRepo } from './auto-mcp.mjs';
+import { RepoPool, RpcWorker, argumentsForRepo } from './auto-mcp.mjs';
 import { createServer } from 'node:http';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -47,6 +47,13 @@ test('indexing failures are surfaced and retryable, never converted to empty suc
 });
 test('zero or invalid idle deadlines are rejected', () => { for (const idleMs of [0, -1, NaN, 1.5]) assert.throws(() => fake({ idleMs }), /positive integer/); });
 test('zero or invalid worker bounds are rejected', () => { for (const maxWorkers of [0, -1, NaN, 1.5]) assert.throws(() => fake({ maxWorkers }), /maxWorkers must be a positive integer/); });
+test('calls on a dead worker reject at once with the exit error, not after the timeout', async () => {
+  const worker = new RpcWorker('false', '/repo', 5000);
+  await assert.rejects(worker.ready, /exited|EPIPE/i);
+  const started = Date.now();
+  await assert.rejects(worker.call('tools/list', {}), /exited|EPIPE/i);
+  assert.ok(Date.now() - started < 1000, 'dead-worker call must fail fast');
+});
 test('context defaults to local-only, hosted embedding requires explicit hybrid', () => {
   const original = { name: 'codedb_context', arguments: { project: '/repo', task: 'private code' } };
   assert.deepEqual(argumentsForRepo(original), { task: 'private code', semantic: 'local' });

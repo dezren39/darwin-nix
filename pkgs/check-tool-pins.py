@@ -40,15 +40,29 @@ class InvocationError(Exception):
     pass
 
 
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def pinned_version(root: Path, rel: Path) -> str:
     path = root / rel
     try:
-        data = json.loads(path.read_text())
+        # Duplicate keys are malformed, never last-wins (#2774): a pin
+        # file two readers can read differently must not be compared
+        # against upstream as if it named one version.
+        data = json.loads(path.read_text(), object_pairs_hook=_no_duplicate_keys)
     except OSError as exc:
         raise InvocationError(f"{rel}: {exc.strerror or exc}")
     except UnicodeDecodeError as exc:
         raise InvocationError(f"{rel}: not valid UTF-8: {exc}")
     except ValueError as exc:
+        if str(exc).startswith("duplicate key"):
+            raise InvocationError(f"{rel}: {exc}")
         raise InvocationError(f"{rel}: invalid JSON: {exc}")
     if not isinstance(data, dict):
         raise InvocationError(f"{rel}: expected a JSON object")

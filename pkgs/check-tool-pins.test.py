@@ -87,6 +87,22 @@ def main_probes():
             f"got {code}: {err}",
         )
 
+    # #2774: duplicate keys (top-level version, or nested in hashes)
+    # are malformed -- exit 2 naming the file and the duplicate --
+    # never silently last-wins.
+    for raw in (
+        '{"version": "1.4.6", "version": "1.4.6", "hashes": {}}',
+        '{"version": "1.4.6", "hashes": {"a": "1", "a": "2"}}',
+    ):
+        dup = make_repo("1.4.6", "0.2.5864")
+        (dup / "pkgs" / "twg-cli" / "hashes.json").write_text(raw)
+        code, _, err = run(dup, "1.4.6", "0.2.5864")
+        check(
+            f"duplicate-key pin {raw[:40]}... exits 2",
+            code == 2 and "pkgs/twg-cli/hashes.json" in err and "duplicate key" in err,
+            f"got {code}: {err}",
+        )
+
     missing = Path(tempfile.mkdtemp())
     code, _, err = run(missing, "1.4.6", "0.2.5864")
     check("missing pin files exit 2", code == 2, f"got {code}")

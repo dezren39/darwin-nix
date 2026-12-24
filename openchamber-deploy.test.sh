@@ -422,6 +422,27 @@ ln -sfn "$true_bin" "$b_bin/true"
   && [ "$rc" -eq 0 ] && [ ! -e "$b_bin/sleeps" ]
 check "bootstrap: compiled binary without a shebang is exec'd without waiting" $?
 
+# 2i-env. An env shebang is judged on the command env would exec, not on
+# env itself (#2747): a missing real interpreter waits boundedly and
+# exits 1 without running; a present one (past a VAR=value assignment)
+# runs immediately.
+b_env_missing="$work/boot-env-missing"
+mkdir -p "$b_env_missing/state"
+printf '#!/usr/bin/env %s\necho ran-target > "$ROOT/ran.log"\n' "$b_env_missing/missing-store-interp" > "$b_env_missing/store-start"
+chmod +x "$b_env_missing/store-start"
+ln -sfn "$b_env_missing/store-start" "$b_env_missing/state/start"
+rc=$(run_boot "$b_env_missing")
+[ "$rc" -eq 1 ] && [ ! -e "$b_env_missing/ran.log" ] && [ "$(cat "$b_env_missing/sleeps" 2>/dev/null)" = 120 ]
+check "bootstrap: env shebang waits for the real interpreter, not env itself" $?
+b_env_ready="$work/boot-env-ready"
+mkdir -p "$b_env_ready/state"
+printf '#!/usr/bin/env BOOT_ENV_MARKER=present /bin/sh\necho "$BOOT_ENV_MARKER" > "$ROOT/ran.log"\n' > "$b_env_ready/store-start"
+chmod +x "$b_env_ready/store-start"
+ln -sfn "$b_env_ready/store-start" "$b_env_ready/state/start"
+rc=$(run_boot "$b_env_ready")
+[ "$rc" -eq 0 ] && [ "$(cat "$b_env_ready/ran.log" 2>/dev/null)" = present ] && [ ! -e "$b_env_ready/sleeps" ]
+check "bootstrap: env shebang with a present interpreter runs immediately" $?
+
 # 2j. OpenChamber-only barrier guard + shared bootstrap (the openchamber
 # agent's exact argv). Either defer marker in any form blocks the start.
 new_nonce() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }

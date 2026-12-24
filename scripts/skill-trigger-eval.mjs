@@ -26,7 +26,13 @@
 // so a request meant for a repository's own skill is tested outside that
 // repository.
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -91,8 +97,12 @@ const cases = [
   })),
 ];
 
-const sandbox = join(tmpdir(), `skill-trigger-eval-${skill}-${process.pid}`);
-mkdirSync(join(sandbox, ".opencode"), { recursive: true });
+// #2748: mkdtemp, never a predictable PID name — a pre-planted symlink
+// at a guessed path would be followed by the config write below and
+// emptied by the final recursive delete. mkdtemp creates a unique
+// mode-0700 directory that no planted link can redirect.
+const sandbox = mkdtempSync(join(tmpdir(), `skill-trigger-eval-${skill}-`));
+mkdirSync(join(sandbox, ".opencode"));
 writeFileSync(
   join(sandbox, ".opencode", "opencode.jsonc"),
   JSON.stringify(

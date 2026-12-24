@@ -391,6 +391,25 @@ migrations|2|m2" ] || fail "URI-metachar parent $suffix published backup content
   [ "$failures" -eq "$before" ] && ok "a database under a parent named $suffix backs up and verifies"
 done
 
+# --- locked-session SQL error publishes nothing (#2749) ----------------
+# A database missing the session table makes the locked session's
+# first count select fail. Without .bail on, sqlite3 carried on,
+# printed counts-done, and the partial counts matched the staged
+# copy's partial counts, so the run published with a success line.
+before=$failures
+D="$WORK/nosession"
+mkdir -p "$D"
+"$SQLITE3" "$D/opencode.db" \
+  "CREATE TABLE migration(id TEXT PRIMARY KEY); INSERT INTO migration VALUES('m1');" \
+  >/dev/null || fail "fixture: could not create $D/opencode.db"
+out="$(run_backup "$D" "$WORK/cp-ok")"
+rc=$?
+[ "$rc" -ne 0 ] || fail "missing-session-table run exited 0: $out"
+printf '%s' "$out" | grep -q '^backup:' && fail "missing-session-table run still printed the success line: $out"
+[ "$(ts_dirs "$D/backup")" -eq 0 ] || fail "missing-session-table run left a timestamp dir behind"
+[ "$(partial_dirs "$D/backup")" -eq 0 ] || fail "missing-session-table run left a staging dir behind"
+[ "$failures" -eq "$before" ] && ok "a locked-session SQL error fails the run and publishes nothing"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-db-backup tests passed"
 harness_summary

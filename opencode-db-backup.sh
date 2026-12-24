@@ -138,7 +138,15 @@ lock_pid=$!
 # closing fd 9 still delivers EOF to the session, because this shell
 # is the only writer.
 exec 9<>"$lock_fifo"
+# .bail on (#2749): without it a SQL error in this session (BEGIN
+# IMMEDIATE failing after the busy timeout, a count select failing on
+# schema drift) does not stop sqlite3 — the remaining statements run,
+# counts-done is still printed, and the clones are taken and compared
+# against partial counts with no lock held. With bail, the first
+# error ends the session and the liveness check below fails the run
+# unpublished.
 printf '%s\n' \
+  ".bail on" \
   ".timeout 120000" \
   "BEGIN IMMEDIATE;" \
   "select 'sessions', count(*) from session;" \

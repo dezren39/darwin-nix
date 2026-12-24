@@ -26,6 +26,21 @@ fi
 # the default is exactly the historical hardcoded path.
 APP_DIR="${VSCODE_INSIDERS_APP_DIR:-/Applications/Visual Studio Code - Insiders.app}"
 CSS_FILE="$APP_DIR/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.css"
+JS_FILE="$APP_DIR/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js"
+
+# #2750: refuse a symlinked workbench file before patching anything.
+# The atomic write below renames a temp file onto the bundle path, so
+# a symlink there would be replaced by a detached regular file while
+# its target kept the unpatched bytes — and the run would still
+# report the patches applied. Fail closed, naming the link, with
+# link and target untouched.
+for target in "$CSS_FILE" "$JS_FILE"; do
+  if [ -L "$target" ]; then
+    echo "ERROR: VSCode Insiders workbench file is a symlink, refusing to patch through it:" >&2
+    echo "  $target -> $(readlink "$target")" >&2
+    exit 1
+  fi
+done
 
 if [ ! -f "$CSS_FILE" ]; then
   echo "ERROR: VSCode Insiders CSS file not found at:"
@@ -143,7 +158,6 @@ if missing:
 " || status=1
 
 # Patch JS file to set title/header/footer height to 0
-JS_FILE="$APP_DIR/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js"
 
 if [ -f "$JS_FILE" ]; then
   echo "Patching VSCode Insiders workbench JS..."

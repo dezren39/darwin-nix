@@ -2,6 +2,10 @@
   lib,
   stdenvNoCC,
   fetchurl,
+  nodejs,
+  makeWrapper,
+  git,
+  writableTmpDirAsHomeHook,
 }:
 
 let
@@ -33,11 +37,32 @@ stdenvNoCC.mkDerivation {
 
   dontUnpack = true;
   dontStrip = true;
+  nativeBuildInputs = [ makeWrapper ];
 
   installPhase = ''
     runHook preInstall
     install -Dm755 "$src" "$out/bin/codedb"
+    install -Dm644 ${./auto-mcp.mjs} "$out/libexec/codedb/auto-mcp.mjs"
+    makeWrapper ${nodejs}/bin/node "$out/bin/codedb-mcp-auto" \
+      --add-flags "$out/libexec/codedb/auto-mcp.mjs" \
+      --set CODEDB_BIN "$out/bin/codedb" \
+      --prefix PATH : ${lib.makeBinPath [ git ]}
     runHook postInstall
+  '';
+
+  doInstallCheck = true;
+  nativeInstallCheckInputs = [
+    nodejs
+    git
+    writableTmpDirAsHomeHook
+  ];
+  installCheckPhase = ''
+    mkdir -p auto-tests
+    cp ${./auto-mcp.mjs} auto-tests/auto-mcp.mjs
+    cp ${./auto-mcp.test.mjs} auto-tests/auto-mcp.test.mjs
+    # CodeDB intentionally refuses the temporary Nix build root. The native
+    # integration test stays opt-in for a durable repository outside the sandbox.
+    node --test auto-tests/auto-mcp.test.mjs
   '';
 
   meta = {

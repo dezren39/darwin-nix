@@ -19,6 +19,18 @@ threshold=${CONTROLUP_KICK_THRESHOLD_BYTES:-4294967296}
 log=${CONTROLUP_KICK_LOG:-/var/log/controlup-kick.log}
 launchctl=${CONTROLUP_KICK_LAUNCHCTL:-/bin/launchctl}
 
+# The threshold feeds a bash arithmetic comparison, where a
+# non-numeric value is read as a variable name (unset = 0): an
+# unvalidated CONTROLUP_KICK_THRESHOLD_BYTES=abc would make every
+# positive footprint "exceed" it and kick CoreAgent (#2711).
+# Reject anything but a plain decimal of at most 18 digits before
+# any reading or kick.
+if [[ ! $threshold =~ ^[0-9]{1,18}$ ]]; then
+  echo "controlup-memory-kick: invalid CONTROLUP_KICK_THRESHOLD_BYTES '${threshold}'; not kicked" >&2
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) invalid threshold '${threshold}'; not kicked" >>"$log"
+  exit 1
+fi
+
 # "28M", "7008K", "61G", "1024B", "3.5G+" -> bytes; empty on anything else.
 to_bytes() {
   local value=${1%[+-]}

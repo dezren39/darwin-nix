@@ -80,7 +80,11 @@ if [ -d "$folders" ]; then
         sweep_ok=1
         continue
       fi
-      if [ "$(basename "$i")" != "zz" ] && ! rm -rf "$i" 2>/dev/null; then
+      # A symlinked zz is not the zz directory (#2712): keeping it
+      # and emptying through it would delete the target's contents,
+      # outside the named root. Remove the link itself (rm -rf on a
+      # symlink never follows it); only a real zz dir is kept.
+      if { [ "$(basename "$i")" != "zz" ] || [ -L "$i" ]; } && ! rm -rf "$i" 2>/dev/null; then
         failed=$((failed + 1))
         echo "var-folders-clean.sh: failed to delete: $i" >&2
       fi
@@ -89,7 +93,7 @@ if [ -d "$folders" ]; then
       failed=$((failed + 1))
       echo "var-folders-clean.sh: failed to enumerate: $folders" >&2
     fi
-    if [ -d "$folders/zz" ]; then
+    if [ -d "$folders/zz" ] && [ ! -L "$folders/zz" ]; then
       if ! find "$folders/zz" -mindepth 1 -maxdepth 1 -print0 2>/dev/null >/dev/null; then
         failed=$((failed + 1))
         echo "var-folders-clean.sh: failed to enumerate: $folders/zz" >&2

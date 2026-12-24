@@ -74,6 +74,7 @@ case "$1" in
       substring) printf '%s\n' 1password 1password-cli alpha ;;
       rename) printf '%s\n' docker alpha ;;
       delimiter) printf '%s\n' alpha ;;
+      empty-app) printf '%s\n' alpha ;;
       *) printf '%s\n' alpha beta ;;
     esac ;;
   info)
@@ -85,6 +86,7 @@ case "$1" in
       substring) printf '%s\n' '{"casks":[{"token":"1password","artifacts":[{"app":["OnePassword.app"]}]},{"token":"alpha","artifacts":[{"app":["Alpha.app"]}]}]}' ;;
       rename) printf '%s\n' '{"casks":[{"token":"docker-desktop","old_tokens":["docker"],"artifacts":[{"app":["Docker.app"]}]},{"token":"alpha","artifacts":[{"app":["Alpha.app"]}]}]}' ;;
       delimiter) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":["Odd|Name.app"]}]}]}' ;;
+      empty-app) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":[""]}]}]}' ;;
       *) printf '%s\n' '{"casks":[{"token":"alpha","artifacts":[{"app":["Alpha.app"]}]},{"token":"beta","artifacts":[{"app":["Beta.app"]}]}]}' ;;
     esac ;;
   reinstall)
@@ -408,6 +410,20 @@ rc_w=$?
 [[ $rc_w -eq 0 ]] || fail "W: masked rename run exited $rc_w"
 grep -q "All cask apps are healthy!" <<<"$out_w" || fail "W: masked rename run lost the healthy verdict"
 [[ $failures -eq $start ]] && ok "W: rename scenario passes with Bash 4 builtins masked (#1886)"
+
+# ─── Scenario X (#2716): empty app artifact name is not healthy ────────────
+# A cask whose only app artifact is "" used to count as healthy: the
+# parser emitted the empty name and the shell check skipped it, so zero
+# bundles were verified behind an exit-0 healthy verdict. The scan must
+# fail, naming the artifact, with no healthy verdict and no reinstall.
+start=$failures
+out_x="$(BREW_STUB_MODE=empty-app run_brew_repair -n)"
+rc_x=$?
+[[ $rc_x -eq 1 ]] || fail "X: expected exit 1, got $rc_x"
+grep -q "no usable app name" "$TMP_ROOT/stderr" || fail "X: empty app artifact not named on stderr"
+grep -q "All cask apps are healthy" <<<"$out_x" && fail "X: healthy verdict printed for an empty app artifact"
+[[ $(reinstall_count) -eq 0 ]] || fail "X: reinstall proposed for an unverifiable cask"
+[[ $failures -eq $start ]] && ok "X: empty app artifact fails the scan, exit 1, no healthy verdict"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all brew-repair tests passed"

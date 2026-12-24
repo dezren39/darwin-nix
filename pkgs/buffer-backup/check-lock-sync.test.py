@@ -292,6 +292,65 @@ def main():
             f"(rc={result.returncode}, stderr={result.stderr!r})",
         )
 
+        # optionalDependencies are compared too (#2717): both lockfiles
+        # resolve them, so an optional-only desync is drift (exit 1),
+        # an optional-only sync counts in the agreement total, and a
+        # wrong-shaped optionalDependencies field is exit 2 like the
+        # other dependency fields.
+        def seed_optional(dirpath, bun_version):
+            os.makedirs(dirpath, exist_ok=True)
+            write(
+                os.path.join(dirpath, "package.json"),
+                json.dumps(
+                    {"optionalDependencies": {"example-dep": "^1.0.0"}}
+                ),
+            )
+            write(
+                os.path.join(dirpath, "package-lock.json"),
+                json.dumps(
+                    {"packages": {
+                        "node_modules/example-dep": {"version": "1.0.0"}}}
+                ),
+            )
+            write(
+                os.path.join(dirpath, "bun.lock"),
+                '"example-dep": ["example-dep@%s", "", {}, "sha512-x"]'
+                % bun_version,
+            )
+
+        optional_desynced = os.path.join(tmp, "optional-desynced")
+        seed_optional(optional_desynced, "2.0.0")
+        result = run(optional_desynced)
+        check(
+            "optional-only desync exits 1",
+            result.returncode == 1
+            and "example-dep" in result.stderr
+            and "lockfiles out of sync" in result.stderr,
+            f"(rc={result.returncode}, stderr={result.stderr!r})",
+        )
+
+        optional_synced = os.path.join(tmp, "optional-synced")
+        seed_optional(optional_synced, "1.0.0")
+        result = run(optional_synced)
+        check(
+            "optional-only sync exits 0 and counts the dependency",
+            result.returncode == 0
+            and "1 dependencies agree" in result.stdout,
+            f"(rc={result.returncode}, stdout={result.stdout!r})",
+        )
+
+        optional_wrong_shape = os.path.join(tmp, "optional-wrong-shape")
+        seed_optional(optional_wrong_shape, "1.0.0")
+        write(
+            os.path.join(optional_wrong_shape, "package.json"),
+            json.dumps({"optionalDependencies": []}),
+        )
+        expect_invocation_error(
+            "package.json optionalDependencies is a list",
+            run(optional_wrong_shape),
+            os.path.join("package.json"),
+        )
+
     # Baselines on the real tree: no-arg and single-dir calls exit 0.
     for name, args in (("no-arg baseline", ()), ("dir baseline", (HERE,))):
         result = run(*args)

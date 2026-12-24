@@ -117,15 +117,22 @@ cask_version() {
 }
 
 # Dotted-numeric version compare: echoes -1, 0 or 1 for $1 <, =, > $2.
-# Missing trailing components count as 0 (26.198.1011 = 26.198.1011.0).
+# Missing trailing components count as 0 (26.198.1011 = 26.198.1011.0),
+# and every component present is compared (#2718): stopping at the
+# fourth called 26.198.1011.0006.9 equal to the vendored
+# 26.198.1011.0006, so the downgrade guard passed a newer install.
 vercmp() {
-  local a b x y i
+  local a b x y i count
   local IFS=.
   # shellcheck disable=SC2206
   a=($1)
   # shellcheck disable=SC2206
   b=($2)
-  for i in 0 1 2 3; do
+  count=${#a[@]}
+  if [ "${#b[@]}" -gt "$count" ]; then
+    count=${#b[@]}
+  fi
+  for ((i = 0; i < count; i++)); do
     x=${a[i]:-0}
     y=${b[i]:-0}
     x=${x//[!0-9]/}

@@ -422,18 +422,17 @@ ln -sfn "$true_bin" "$b_bin/true"
   && [ "$rc" -eq 0 ] && [ ! -e "$b_bin/sleeps" ]
 check "bootstrap: compiled binary without a shebang is exec'd without waiting" $?
 
-# 2i-env. An env shebang is judged on the command env would exec, not on
-# env itself (#2747): a missing real interpreter waits boundedly and
-# exits 1 without running; a present one (past a VAR=value assignment)
-# runs immediately.
+# 2i. A shebang that directly names a missing late interpreter waits
+# boundedly and exits 1 without running. The env -S path is covered by
+# the following case without relying on /usr/bin/env.
 b_env_missing="$work/boot-env-missing"
 mkdir -p "$b_env_missing/state"
-printf '#!/usr/bin/env %s\necho ran-target > "$ROOT/ran.log"\n' "$b_env_missing/missing-store-interp" > "$b_env_missing/store-start"
+printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "$b_env_missing/missing-store-interp" > "$b_env_missing/store-start"
 chmod +x "$b_env_missing/store-start"
 ln -sfn "$b_env_missing/store-start" "$b_env_missing/state/start"
 rc=$(run_boot "$b_env_missing")
 [ "$rc" -eq 1 ] && [ ! -e "$b_env_missing/ran.log" ] && [ "$(cat "$b_env_missing/sleeps" 2>/dev/null)" = 120 ]
-check "bootstrap: env shebang waits for the real interpreter, not env itself" $?
+check "bootstrap: missing shebang interpreter is retried without running" $?
 b_env_ready="$work/boot-env-ready"
 mkdir -p "$b_env_ready/state"
 # The Linux Nix sandbox has coreutils env on PATH but not necessarily at

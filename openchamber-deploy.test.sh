@@ -426,9 +426,11 @@ check "bootstrap: compiled binary without a shebang is exec'd without waiting" $
 # env itself (#2747): a missing real interpreter waits boundedly and
 # exits 1 without running; a present one (past a VAR=value assignment)
 # runs immediately.
+env_bin=$(command -v env)
 b_env_missing="$work/boot-env-missing"
 mkdir -p "$b_env_missing/state"
-printf '#!/usr/bin/env %s\necho ran-target > "$ROOT/ran.log"\n' "$b_env_missing/missing-store-interp" > "$b_env_missing/store-start"
+# Resolve env from PATH; Nix sandboxes do not guarantee host /usr/bin/env.
+printf '#!%s %s\necho ran-target > "$ROOT/ran.log"\n' "$env_bin" "$b_env_missing/missing-store-interp" > "$b_env_missing/store-start"
 chmod +x "$b_env_missing/store-start"
 ln -sfn "$b_env_missing/store-start" "$b_env_missing/state/start"
 rc=$(run_boot "$b_env_missing")
@@ -439,7 +441,6 @@ mkdir -p "$b_env_ready/state"
 # The Linux Nix sandbox has coreutils env on PATH but not necessarily at
 # /usr/bin/env. Use the resolved executable so this fixture tests env -S
 # parsing and execution without depending on a host filesystem path.
-env_bin=$(command -v env)
 printf '#!%s -S BOOT_ENV_MARKER=present /bin/sh\necho "$BOOT_ENV_MARKER" > "$ROOT/ran.log"\n' "$env_bin" > "$b_env_ready/store-start"
 chmod +x "$b_env_ready/store-start"
 ln -sfn "$b_env_ready/store-start" "$b_env_ready/state/start"

@@ -973,6 +973,10 @@ rec {
               mkdir -p pkgs/rustdesk-units scripts
               cp $src/pkgs/check-tool-pins.py $src/pkgs/check-tool-pins.test.py pkgs/
               cp $src/pkgs/rustdesk-units/rd-picker-autogrant.py $src/pkgs/rustdesk-units/rd-picker-autogrant.test.py $src/pkgs/rustdesk-units/test_rd_picker_autogrant.py pkgs/rustdesk-units/
+              cp $src/scripts/agent-tooling-smoke.py $src/scripts/agent-tooling-smoke.test.py scripts/
+              cp $src/scripts/codedb-history-audit.py $src/scripts/codedb-history-audit.test.py scripts/
+              cp $src/scripts/context-diet-budget.py $src/scripts/context-diet-budget.test.py scripts/
+              cp $src/scripts/context-warming-audit.py $src/scripts/context-warming-audit.test.py scripts/
               cp $src/scripts/sidepulse-led-demo.py $src/scripts/sidepulse-led-demo.test.py scripts/
               chmod -R u+w pkgs scripts
               export HOME="$TMPDIR/home"
@@ -980,6 +984,10 @@ rec {
               python3 pkgs/check-tool-pins.test.py
               python3 pkgs/rustdesk-units/rd-picker-autogrant.test.py
               python3 pkgs/rustdesk-units/test_rd_picker_autogrant.py
+              python3 -I scripts/agent-tooling-smoke.test.py
+              python3 -I scripts/codedb-history-audit.test.py
+              python3 -I scripts/context-diet-budget.test.py
+              python3 -I scripts/context-warming-audit.test.py
               python3 scripts/sidepulse-led-demo.test.py
               touch $out
             '';

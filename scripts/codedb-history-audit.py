@@ -5,8 +5,41 @@ import datetime
 import json
 import pathlib
 import re
+import shlex
 import sqlite3
 import time
+
+def cli_semantic(rest):
+    """Token-level flag parse: only exact flags count, never substrings."""
+    try:
+        tokens = shlex.split(rest, posix=False)  # keep quotes: '--local' quoted is a value, not a flag
+    except ValueError:
+        tokens = rest.split()
+    semantic = '(omitted: upstream hybrid default)'
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == '--':
+            break
+        if tok == '--local':
+            semantic = 'local'
+        elif tok == '--local=true':
+            semantic = 'local'
+        elif tok == '--local=false':
+            semantic = 'hybrid'
+        elif tok == '--semantic' and i + 1 < len(tokens):
+            i += 1
+            value = tokens[i].strip('\"\'')
+            if value in ('local', 'hybrid'):
+                semantic = value
+        elif tok.startswith('--semantic='):
+            value = tok.split('=', 1)[1].strip('\"\'')
+            if value in ('local', 'hybrid'):
+                semantic = value
+        elif tok.startswith('--') and '=' not in tok and i + 1 < len(tokens) and not tokens[i + 1].startswith('-'):
+            i += 1  # presumed option value, e.g. --query '--local'
+        i += 1
+    return semantic
 
 home = pathlib.Path.home()
 ledger = home / '.local/state/mcpx/call-ledger'
@@ -14,8 +47,13 @@ counts = collections.Counter()
 ledger_rows = []
 for file in sorted(ledger.glob('*.jsonl')):
     for line in file.open():
-        row = json.loads(line)
-        if row.get('server') == 'codedb':
+        if not line.strip():
+            continue  # blank retained line (#2848): skip, don't abort
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get('server') == 'codedb':
             counts[row.get('tool')] += 1
             ledger_rows.append({key: row.get(key) for key in ['ts', 'tool', 'outcome']})
 
@@ -29,7 +67,12 @@ invocations = []
 matched_records = 0
 for sid, timestamp, raw in rows:
     matched_records += 1
-    part = json.loads(raw)
+    try:
+        part = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        continue
+    if not isinstance(part, dict) or not isinstance(part.get('state', {}), dict):
+        continue  # malformed retained record (#2848)
     inp = part.get('state', {}).get('input', {})
     if isinstance(inp, str):
         try:
@@ -53,5 +96,5 @@ for sid, timestamp, raw in rows:
         for command in source.splitlines():
             match = re.match(r'^codedb\s+(\S+)\s+context\b(.*)', command)
             if match:
-                invocations.append({'session': sid, 'time': datetime.datetime.fromtimestamp(timestamp / 1000, datetime.timezone.utc).isoformat(), 'surface': name, 'project': match.group(1), 'semantic': 'local' if '--local' in match.group(2) else '(omitted: upstream hybrid default)'})
+                invocations.append({'session': sid, 'time': datetime.datetime.fromtimestamp(timestamp / 1000, datetime.timezone.utc).isoformat(), 'surface': name, 'project': match.group(1), 'semantic': cli_semantic(match.group(2))})
 print(json.dumps({'ledger_files': len(list(ledger.glob('*.jsonl'))), 'ledger_tool_counts': dict(counts), 'ledger_rows': ledger_rows, 'session_window_hours': 720, 'matching_tool_records': matched_records, 'literal_context_invocations': invocations, 'limits': 'Literal invocations only; dynamically constructed calls and external CLI history are not proof of network traffic. Ledger stores no project or semantic arguments.'}, indent=2))

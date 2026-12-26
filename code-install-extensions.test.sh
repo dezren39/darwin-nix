@@ -176,6 +176,29 @@ case "$ERR" in
 esac
 check_all_attempted "two failures"
 
+# ─── Missing VS Code CLI fails fast (#2523) ──────────────────────────
+# No `code` executable on PATH: one actionable diagnostic, non-zero
+# exit, no per-extension failure summary, and zero install attempts
+# (pre-fix this emitted 705 "command not found" errors and reported
+# all 691 extensions as failed).
+NO_CODE_DIR="$TMP_ROOT/no-code-bin"
+mkdir -p "$NO_CODE_DIR"
+CALL_LOG="$TMP_ROOT/calls.log"; RAW_CALLS="$TMP_ROOT/raw-calls.log"
+: >"$CALL_LOG"; : >"$RAW_CALLS"
+OUT="$(CODE_STUB_LOG="$CALL_LOG" CODE_STUB_CALLS="$RAW_CALLS" PATH="$NO_CODE_DIR" "$(command -v bash)" "$SCRIPT" 2>"$TMP_ROOT/err")"; STATUS=$?
+ERR="$(cat "$TMP_ROOT/err")"
+[ "$STATUS" -ne 0 ] || fail "missing CLI exited 0 (want non-zero)"
+case "$ERR" in
+  *"VS Code CLI 'code' not found on PATH"*) ok "missing CLI: one actionable diagnostic names the missing 'code' CLI" ;;
+  *) fail "missing CLI: diagnostic missing (got: $ERR)" ;;
+esac
+case "$ERR" in
+  *"extension(s) failed to install"*) fail "missing CLI: per-extension failure summary was emitted" ;;
+  *) ok "missing CLI: no per-extension failure summary" ;;
+esac
+[ "$(wc -l <"$TMP_ROOT/err" | tr -d ' ')" = 1 ] || fail "missing CLI: expected exactly 1 stderr line (got: $ERR)"
+check_no_attempts "missing CLI"
+
 # ─── --help prints usage and installs nothing (#1319) ────────────────
 run_args --help
 [ "$STATUS" -eq 0 ] || fail "--help exited $STATUS (want 0, stderr: $ERR)"

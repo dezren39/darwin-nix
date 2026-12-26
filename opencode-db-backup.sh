@@ -124,11 +124,29 @@ trap cleanup EXIT
 # with the write lock still held while the clones are taken.
 counts="$staging/.counts"
 lock_fifo="$staging/.lock-fifo"
-mkfifo "$lock_fifo"
+mkfifo "$lock_fifo" \
+  || die "cannot create the locked session FIFO at $lock_fifo; backup not published"
 "$sqlite3_bin" "$db" <"$lock_fifo" >"$counts" &
 lock_pid=$!
-exec 9>"$lock_fifo"
+# Open the FIFO read-write, not write-only (#2496): a write-only open
+# blocks until a reader appears, and the only reader is the session
+# above — if sqlite3 exits before opening it (a binary that fails to
+# exec, a crash on startup), the script would hang in this open
+# forever, before the liveness check in the counts loop or the cleanup
+# trap could fire. A read-write open never blocks, so a session that
+# never starts is caught promptly by that liveness check instead; and
+# closing fd 9 still delivers EOF to the session, because this shell
+# is the only writer.
+exec 9<>"$lock_fifo"
+# .bail on (#2749): without it a SQL error in this session (BEGIN
+# IMMEDIATE failing after the busy timeout, a count select failing on
+# schema drift) does not stop sqlite3 — the remaining statements run,
+# counts-done is still printed, and the clones are taken and compared
+# against partial counts with no lock held. With bail, the first
+# error ends the session and the liveness check below fails the run
+# unpublished.
 printf '%s\n' \
+  ".bail on" \
   ".timeout 120000" \
   "BEGIN IMMEDIATE;" \
   "select 'sessions', count(*) from session;" \

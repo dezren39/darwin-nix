@@ -30,15 +30,21 @@ def parse_interval(raw):
     and busy-looped the samplers at 0. Fail at startup instead, naming the
     variable and the offending value, so a typo is visible in the agent's
     stderr log rather than a silent crash-loop.
+
+    #2819: the bounds matter at both ends, not just finiteness: a tiny
+    positive value busy-loops the samplers exactly like 0 did, and a huge
+    finite value (1e100) raises OverflowError in the unprotected
+    time.sleep() in main(). Sampling faster than once a second or slower
+    than once a day is a typo, not a configuration.
     """
     try:
         value = float(raw)
     except (TypeError, ValueError):
         value = math.nan
-    if not math.isfinite(value) or value <= 0:
+    if not math.isfinite(value) or not 1 <= value <= 86400:
         print(
             f"service-monitor: invalid SERVICE_EVENTS_INTERVAL={raw!r}: "
-            "must be a positive finite number of seconds",
+            "must be a number of seconds between 1 and 86400",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -70,7 +76,7 @@ ROTATE_BYTES = 20 * 1024 * 1024
 ROTATE_KEEP = 3
 
 
-def run(argv):
+def run(argv, clean_no_match=False):
     """Stdout of argv, or None if the sampler failed.
 
     #1380: a sampler that fails to run (missing binary), times out, or
@@ -79,14 +85,43 @@ def run(argv):
     failed launchctl/ps/lsof sample read as "everything is gone" and
     tick() fabricated service.exit/process.exit/conn.drop/conn.close
     events for still-running services.
+
+    #2537: with clean_no_match, exactly one nonzero shape is instead a
+    successful empty sample: exit 1 with empty stdout AND empty stderr.
+    That is lsof's documented no-match result (an empty search exits
+    nonzero; see the -Q description in lsof(8)) when the watched
+    processes simply have no TCP sockets. Any diagnostic output, any
+    other exit code, and every other sampler keep the #1380 failure
+    behaviour — the flag is only passed for the lsof call.
     """
     try:
         out = subprocess.run(argv, capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
+        if clean_no_match and out.returncode == 1 and not out.stdout and not out.stderr:
+            return out.stdout
         return None
     return out.stdout
+
+
+def parse_pid(raw, allow_zero=False):
+    """Bounded pid parse (#2777): ASCII decimal in 1..2147483647, else None.
+
+    The isascii/isdigit guard (#1613/#1659) still let an unbounded digit
+    string reach int(): past Python's int-string digit cap that raises
+    ValueError out of the sampler and aborts every tick, and a merely
+    huge value (or 0) is not a real pid. Leading zeros are data (000123
+    is pid 123); ppid alone may be 0.
+    """
+    if not raw.isascii() or not raw.isdigit():
+        return None
+    digits = raw.lstrip("0")
+    if not digits:
+        return 0 if allow_zero else None
+    if len(digits) > 10 or int(digits) > 2147483647:
+        return None
+    return int(digits)
 
 
 def launchd_jobs():
@@ -101,11 +136,9 @@ def launchd_jobs():
             continue
         pid, status, label = parts
         if label in LABELS or label.startswith(LABEL_PREFIXES):
-            # #1613: isascii() first, as in processes() below -- a bare
-            # isdigit() is also true for Unicode digits int() rejects
-            # (superscript/subscript digits, the #935 class), and the
-            # ValueError aborted every monitor tick.
-            jobs[label] = (int(pid) if pid.isascii() and pid.isdigit() else None, status)
+            # #1613/#2777: bounded parse -- Unicode digits and oversized
+            # digit strings read as "no pid", never a ValueError tick abort.
+            jobs[label] = (parse_pid(pid), status)
     return jobs
 
 
@@ -147,16 +180,17 @@ def processes():
         # lines that cannot carry a watched process are rejected here
         # or by classify()'s hint scan before any regex search runs.
         parts = line.split(None, 2)
-        if len(parts) != 3 or not (
-            parts[0].isascii() and parts[0].isdigit()
-            and parts[1].isascii() and parts[1].isdigit()
-        ):
+        if len(parts) != 3:
+            continue
+        pid = parse_pid(parts[0])
+        ppid = parse_pid(parts[1], allow_zero=True)
+        if pid is None or ppid is None:
             continue
         role = classify(parts[2])
         if role:
             # The desktop app's path has a space ("Nix Apps"); name it outright.
             program = "OpenChamber" if role == "openchamber-desktop" else os.path.basename(parts[2].split(" ")[0])
-            procs[int(parts[0])] = (role, int(parts[1]), program)
+            procs[pid] = (role, ppid, program)
     return procs
 
 
@@ -170,7 +204,10 @@ def sockets(pids):
     result = {pid: (set(), set()) for pid in pids}
     if not pids:
         return result
-    out = run(["lsof", "-nP", "-a", "-p", ",".join(map(str, pids)), "-iTCP", "-F", "pnT"])
+    out = run(
+        ["lsof", "-nP", "-a", "-p", ",".join(map(str, pids)), "-iTCP", "-F", "pnT"],
+        clean_no_match=True,
+    )
     if out is None:
         return None
     pid = None
@@ -180,7 +217,7 @@ def sockets(pids):
         if tag == "p":
             # Skip malformed lsof records; clearing pid prevents their n/T
             # fields from being attributed to the preceding valid process.
-            pid = int(value) if value.isascii() and value.isdigit() else None
+            pid = parse_pid(value)
             name = None
         elif tag == "n":
             name = value

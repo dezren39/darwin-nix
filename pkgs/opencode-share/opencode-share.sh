@@ -236,6 +236,22 @@ do_mount() {
     fi
   fi
 
+  # NOTE (#2730): the plans overlay gets the same foreign-source guard
+  # as the base mount (#2244). An overlay already mounted from some
+  # other directory (stale overlay, manual bindfs) used to be kept
+  # silently: "Already fully mounted" / exit 0 while plans resolved
+  # to the foreign directory, not $target_plans. Error naming both,
+  # before any overlay or source mutation. An empty/unparseable live
+  # source stays fail-open, mirroring the base guard.
+  if is_mounted "$target_opencode/plans"; then
+    local live_plans_source
+    live_plans_source="$(mount_source "$target_opencode/plans")"
+    if [[ -n "$live_plans_source" && "$live_plans_source" != "$target_plans" ]]; then
+      err "Plans overlay at $target_opencode/plans serves a different directory: mounted source is $live_plans_source, expected project plans at $target_plans (unmount it first with: $PROG --unmount $target)"
+      return 1
+    fi
+  fi
+
   # If already fully mounted, skip
   if is_mounted "$target_opencode" && is_mounted "$target_opencode/plans"; then
     log "Already fully mounted: $target_opencode (skipping)"

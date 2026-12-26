@@ -129,4 +129,42 @@ json_a_reordered="$(run_extraction_json)"
 [[ "$json_a_reordered" == "$json_a" ]] ||
   fail "case 4: ordering-only difference changed the JSON encoding ('$json_a' vs '$json_a_reordered')"
 
+# ─── Case 5 (#2738): duplicate failed job names collapse. The output is
+# a set; the same name returned twice (across pages) must encode exactly
+# like once, in both forms, or one breakage splits across Breakage-IDs.
+TOTAL_JOBS=4
+page_jobs 1 2 -- "1 failure alpha" "2 failure beta" > "$work/fixtures/page1.json"
+page_jobs 3 2 -- "3 failure alpha" > "$work/fixtures/page2.json"
+got="$(run_extraction)"
+[[ "$got" == "alpha,beta" ]] ||
+  fail "case 5: expected duplicates collapsed to 'alpha,beta', got '$got'"
+got_json="$(run_extraction_json)"
+[[ "$got_json" == '["alpha","beta"]' ]] ||
+  fail "case 5: expected duplicates collapsed to '[\"alpha\",\"beta\"]', got '$got_json'"
+
+# ─── Case 6 (#2780): argument contract. Extra arguments, a repo that is
+# not exactly <owner>/<name>, and a non-numeric run-id (path traversal
+# included) exit 2 naming the offender, before any gh call.
+: > "$work/gh-args.log"
+for bad in \
+  "dezren39/darwin-nix 42056207854 extra" \
+  "darwin-nix 42056207854" \
+  "../darwin-nix 42056207854" \
+  "./darwin-nix 42056207854" \
+  "dezren39/. 42056207854" \
+  "dezren39/darwin-nix ../../actions/runs/1" \
+  "dezren39/darwin-nix abc" \
+  "dezren39/darwin-nix"; do
+  # shellcheck disable=SC2086
+  if PATH="$work/bin:$PATH" bash "$repo/.github/scripts/failing-jobs.sh" $bad \
+      >"$work/bad.out" 2>"$work/bad.err"; then
+    fail "case 6: bad arguments '$bad' were accepted"
+  else
+    [[ $? -eq 2 ]] || fail "case 6: bad arguments '$bad' exited $?, want 2"
+  fi
+  [[ -s "$work/bad.err" ]] || fail "case 6: bad arguments '$bad' named nothing on stderr"
+done
+[[ ! -s "$work/gh-args.log" ]] ||
+  fail "case 6: gh was called despite bad arguments"
+
 echo "PASS: failing-jobs extraction reads all pages, includes timed_out, is empty when nothing failed, and encodes comma-bearing sets unambiguously as JSON"

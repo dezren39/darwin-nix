@@ -28,6 +28,8 @@
 #      (#1746): a bare 3DPrinter key makes the whole flake fail to
 #      parse, so adopt writes "3DPrinter", a second run is a no-op,
 #      and copying the quoted entry under an ordinary name works
+#   S  --dry-run on a flake with no hosts map fails like the real run
+#      instead of reporting "would add" (#2734)
 #   Q  host selection falls back to hostname -s when scutil fails or
 #      returns an empty name (#1856); when both sources fail the run
 #      fails loudly with a useful error and changes nothing, and a
@@ -347,6 +349,45 @@ new_flake "$TMP_ROOT/q4"
 out="$(cd "$TMP_ROOT/q4" && PATH="$TMP_ROOT/qwin:$PATH" bash "$SCRIPT" --dry-run 2>&1)"; rc=$?
 (( rc == 0 )) && ok "Q: successful scutil run exits 0" || fail "Q: successful scutil run exited $rc, want 0: $out"
 [[ "$out" == *"SCUTILMAC = {"* && "$out" != *"HOSTNAMEMAC = {"* ]] && ok "Q: scutil result wins over hostname fallback" || fail "Q: scutil result did not win: $out"
+
+# R: concurrent additions for different hosts must both survive (#2535).
+# Before the lock, both invocations snapshotted the same flake and the
+# later rename dropped the other host while both reported success.
+# Repeat the pair so a lost-update race cannot slip through by timing.
+r_lost=0
+for i in 1 2 3 4 5; do
+  new_flake "$TMP_ROOT/r$i"
+  (cd "$TMP_ROOT/r$i" && bash "$SCRIPT" --host ALPHA >/dev/null 2>&1) &
+  pid_a=$!
+  (cd "$TMP_ROOT/r$i" && bash "$SCRIPT" --host BETA >/dev/null 2>&1) &
+  pid_b=$!
+  wait "$pid_a" || r_lost=1
+  wait "$pid_b" || r_lost=1
+  grep -q '^      ALPHA = {$' "$TMP_ROOT/r$i/flake.nix" || r_lost=1
+  grep -q '^      BETA = {$' "$TMP_ROOT/r$i/flake.nix" || r_lost=1
+  [[ -e "$TMP_ROOT/r$i/flake.nix.adopt.lock" ]] && r_lost=1
+done
+(( r_lost == 0 )) && ok "R: concurrent additions both survive, lock cleaned up" || fail "R: a concurrent addition was lost or the lock leaked"
+
+# S: a flake with no hosts map (#2734): --dry-run must fail with the
+# same error as the real run, not print "would add" and exit 0.
+mkdir -p "$TMP_ROOT/s"
+printf '{\n  outputs = { ... }: { };\n}\n' > "$TMP_ROOT/s/flake.nix"
+cp "$TMP_ROOT/s/flake.nix" "$TMP_ROOT/s/before"
+out="$(cd "$TMP_ROOT/s" && bash "$SCRIPT" --dry-run 2>&1)"; rc=$?
+(( rc != 0 )) && ok "S: dry-run without a hosts map exits nonzero" || fail "S: dry-run without a hosts map exited 0: $out"
+[[ "$out" == *"no 'hosts = {' map found"* ]] && ok "S: dry-run names the missing hosts map" || fail "S: dry-run error does not name the missing map: $out"
+diff -q "$TMP_ROOT/s/before" "$TMP_ROOT/s/flake.nix" >/dev/null && ok "S: failed dry-run changed nothing" || fail "S: failed dry-run changed the flake"
+
+# T: a second same-indent hosts map must not receive the entry (#2754).
+new_flake "$TMP_ROOT/t"
+cat >> "$TMP_ROOT/t/flake.nix" <<'EOF'
+    hosts = {
+    };
+EOF
+out="$(cd "$TMP_ROOT/t" && bash "$SCRIPT" --host GAMMA 2>&1)"; rc=$?
+(( rc == 0 )) && ok "T: adopt with a second hosts map exits 0" || fail "T: adopt exited $rc: $out"
+[[ $(grep -c '^      GAMMA = {$' "$TMP_ROOT/t/flake.nix") -eq 1 ]] && ok "T: entry inserted exactly once" || fail "T: entry inserted $(grep -c '^      GAMMA = {$' "$TMP_ROOT/t/flake.nix") times"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all adopt tests passed"

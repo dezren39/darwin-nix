@@ -153,11 +153,12 @@ rec {
     # in that nixpkgs, and a different bun can lay node_modules out
     # differently and miss the fixed-output hash.
     openchamber = {
-      url = "github:developing-today-forks/openchamber";
-      # No overrides: consume the fork's tested openchamber -> opencode ->
-      # mcpx-src chain together. Updating only this input preserves the
-      # matching Bun, node_modules hashes and mcpx/Go pairing. Do not float
-      # mcpx-src to code main independently of that chain.
+      url = "github:developing-today-forks/openchamber/5ec6fe28afce01c04640cad3f7d9afcf13d2f02a";
+      # Keep the deployed Chamber source exact while moving only its Core pin
+      # to the reviewed logger merge. Preserve every other locked input,
+      # including the matching Bun, node_modules hashes and mcpx/Go pairing.
+      # Do not float either producer main or mcpx-src independently.
+      inputs.opencode.url = "github:developing-today-forks/opencode/1c91642c57abac0b9e3fee70f68af4e68a436be9";
     };
     sidepulse-src = {
       url = "github:inteliwear/sidepulse/ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb";
@@ -262,6 +263,10 @@ rec {
         # inherits default system "aarch64-darwin"
         # extraModules = [ ];
         # extraSpecialArgs = { };
+      };
+      # Drewry's second Mac; all machine selection remains LocalHostName-driven.
+      YW20NCW40V = {
+        extraModules = [ ./hosts/YW20NCW40V.nix ];
       };
     };
     # Default darwin system configuration shared by all hosts
@@ -370,6 +375,18 @@ rec {
         # LOCAL_EMBED_SNAPSHOT: a reproducible local Arctic snapshot, loaded only
         # on an embeddings call; an explicit operator override still wins.
         arctic-snapshot = pkgs.callPackage ./pkgs/arctic-snapshot/package.nix { };
+        #
+        # Managed single-server attach (opencode-managed-cli.mjs): OpenCode's
+        # CLI (dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34) has no server-URL env
+        # var, so bare client invocations fall through to Service.ensure() and
+        # spawn a second `opencode serve --service` on the same forced
+        # OPENCODE_DB, triggering SessionRestart.resumeSuspendedSessions against
+        # OpenChamber's live busy sessions. The Node 24 helper dynamically reads
+        # OpenChamber's active store.json generation, validates PID/port via
+        # ps, injects --server <url> at the command-valid position with
+        # OPENCODE_PASSWORD in child env only, fails closed on stale/ambiguous
+        # state, passes serve/meta/local/explicit overrides through, and hands
+        # off in place via POSIX process.execve (see docs/opencode-managed-cli.md).
         opencode =
           pkgs.runCommandLocal "opencode-${opencode-unwrapped.version}"
             {
@@ -381,9 +398,26 @@ rec {
               };
             }
             ''
-              mkdir -p $out/bin
+              mkdir -p $out/bin $out/libexec
               ln -s ${opencode-unwrapped}/share $out/share
-              makeShellWrapper ${opencode-unwrapped}/bin/opencode $out/bin/opencode \
+              cp ${./opencode-managed-cli.mjs} $out/libexec/opencode-managed-cli.mjs
+              # Root both runtime inputs in this wrapper's closure. The switch
+              # controller separately hash-guards the existing global plugin.
+              ln -s "${./plugins/tool-definitions.ts}" "$out/libexec/opencode-tool-definitions.ts"
+              # Drewry, 2026-12-15 08:03Z: disable the Code Mode destination
+              # restriction on this machine, including private/LAN/link-local
+              # and metadata addresses. Scope the operator opt-in to OpenCode's
+              # wrapper, never the interactive shell; no runtime fork is needed.
+              # macOS agent shells inherit Seatbelt, which rejects setuid /bin/ps.
+              # Use the same non-setuid BSD ps input as the managed-CLI check.
+              makeShellWrapper ${pkgs.nodejs_24}/bin/node $out/bin/opencode \
+                --add-flags "$out/libexec/opencode-managed-cli.mjs" \
+                --set OPENCODE_MANAGED_CLI_TARGET "${opencode-unwrapped}/bin/opencode" \
+                --set OPENCODE_MANAGED_PS_BIN "${
+                  if pkgs.stdenv.isDarwin then "${pkgs.ps}/bin/ps" else "${pkgs.procps}/bin/ps"
+                }" \
+                --set OPENCODE_CODEMODE_ALLOW_PRIVATE_NETWORK 1 \
+                --set TOOL_DEFINITIONS_DIR "${./tool-definitions}" \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \
                 --run '${pkgs.coreutils}/bin/mkdir -p "$TMPDIR"' \
@@ -495,6 +529,7 @@ rec {
           inherit pkgs;
           lib = pkgs.lib;
         };
+        darwin-switch = import ./pkgs/darwin-switch { inherit pkgs; };
         codedb = pkgs.callPackage ./pkgs/codedb/package.nix { };
         flake-tidy = import ./pkgs/flake-tidy { inherit pkgs; };
         twg-cli = pkgs.callPackage ./pkgs/twg-cli/package.nix { };
@@ -582,6 +617,48 @@ rec {
               pytest -q -p no:cacheprovider
               touch $out
             '';
+        atuin-zsh-init-tests =
+          let
+            programs =
+              (import ./homePrograms.nix {
+                inherit inputs pkgs;
+                system = pkgs.stdenv.hostPlatform.system;
+              }).programs;
+            snippet = import ./atuin-zsh-init.nix {
+              inherit (pkgs) lib;
+              package = programs.atuin.package;
+              flags = programs.atuin.flags;
+            };
+            snippetFile = pkgs.writeText "atuin-zsh-init" snippet;
+          in
+          assert !programs.atuin.enableZshIntegration;
+          # Regex comparison cannot carry store context. Only this assertion
+          # drops it; the production init and snippetFile still root Atuin.
+          assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext snippet) (
+            builtins.unsafeDiscardStringContext programs.zsh.initContent
+          );
+          pkgs.runCommandLocal "atuin-zsh-init-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.zsh
+              ];
+              passthru = {
+                inherit snippet;
+                atuinPackage = programs.atuin.package;
+                zshPackage = pkgs.zsh;
+              };
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+              export XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state"
+              export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_DIRS="$HOME/config-dirs" XDG_DATA_DIRS="$HOME/data-dirs"
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS"
+              python3 ${./atuin-zsh-init.test.py} ${snippetFile} ${pkgs.zsh}/bin/zsh ${programs.atuin.package}/bin/atuin
+              touch $out
+            '';
         # #1873: tests/fmt-tidy-propagation.sh is the hermetic regression
         # for #1801 (`just fmt` swallowing a flake-tidy failure via
         # `|| true`). Nothing ran it: it lives outside pkgs/flake-tidy's
@@ -645,6 +722,26 @@ rec {
               bash tests/plannotator-setup-digest.sh
               touch $out
             '';
+        # tests/controlup-memory-kick.sh feeds the CoreAgent restart script
+        # fake footprint readings and a recording launchctl stand-in, so a
+        # wrong threshold or unit conversion fails here, not on the machine.
+        controlup-memory-kick-tests =
+          pkgs.runCommandLocal "controlup-memory-kick-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.gawk
+                pkgs.gnugrep
+              ];
+            }
+            ''
+              mkdir -p scripts tests
+              cp ${./scripts/controlup-memory-kick.sh} scripts/controlup-memory-kick.sh
+              cp ${./tests/controlup-memory-kick.sh} tests/controlup-memory-kick.sh
+              bash tests/controlup-memory-kick.sh "$PWD"
+              touch $out
+            '';
         # #1887: tests/failing-jobs-extraction.sh pins the main-broken
         # watcher's failing-jobs extraction (`.github/scripts/
         # failing-jobs.sh`) against saved jobs-JSON pages, so a copy
@@ -699,126 +796,33 @@ rec {
               bash tests/workflow-dispatch-timeouts.sh
               touch $out
             '';
-        # #1149: simple-rebuild.test.sh pins simple-rebuild.sh's
-        # mode-flag parser -- --build-only with --activate-only in
-        # either order and a repeated --activate-only exit 2 naming
-        # the flags instead of silently last-winning across the
-        # no-sudo/sudo privilege split, and valid invocations parse
-        # exactly as before. The suite extracts the real parser
-        # segment from the script and runs it under zsh (the script's
-        # interpreter), so it needs zsh but no build/activation.
-        simple-rebuild-tests =
-          pkgs.runCommandLocal "simple-rebuild-tests"
+        # Host policy is checked against sshd's effective configuration, not
+        # just matching source text; the primary Mac must stay unchanged.
+        second-laptop-ssh = import ./tests/second-laptop-ssh.nix {
+          inherit pkgs darwinConfigurations;
+        };
+        # Replaces shell-function extraction tests with the actual Python
+        # controller: parser/privilege ordering, fresh result, both pipeline
+        # statuses, token privacy, locks, replacement refusal and CLI wrappers.
+        darwin-switch-tests =
+          pkgs.runCommandLocal "darwin-switch-tests"
             {
               nativeBuildInputs = [
+                pkgs.python3
                 pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
-                # agent_answers isolates each cmd: probe in its own process
-                # group via perl setpgrp (#2221); perl is stock macOS on the
-                # laptop, but the sandbox needs it provided explicitly.
-                pkgs.perl
-              ]
-              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
-            }
-            ''
-              cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild.test.sh} simple-rebuild.test.sh
-              mkdir -p lib
-              cp ${./lib/test-harness.sh} lib/test-harness.sh
-              chmod u+w simple-rebuild.sh simple-rebuild.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./simple-rebuild.test.sh
-              touch $out
-            '';
-        # #2030: simple-rebuild-phase-build.test.sh pins phase_build's
-        # staleness guard -- a zero-exit build that leaves an old ./result
-        # is rejected, and only a link this build wrote is recorded. It
-        # extracts the real phase_build and stubs nix, so it needs no build.
-        simple-rebuild-phase-build-tests =
-          pkgs.runCommandLocal "simple-rebuild-phase-build-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
               ];
             }
             ''
+              mkdir -p scripts "$TMPDIR/home"
+              cp ${./scripts/darwin_switch.py} scripts/darwin_switch.py
+              cp ${./scripts/darwin_switch_root.py} scripts/darwin_switch_root.py
+              cp ${./scripts/darwin_switch.test.py} scripts/darwin_switch.test.py
               cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild-phase-build.test.sh} simple-rebuild-phase-build.test.sh
-              mkdir -p lib
-              cp ${./lib/test-harness.sh} lib/test-harness.sh
-              chmod u+w simple-rebuild.sh simple-rebuild-phase-build.test.sh
+              cp ${./rebuild.sh} rebuild.sh
+              ln -s simple-rebuild.sh s
+              ln -s rebuild.sh r
               export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./simple-rebuild-phase-build.test.sh
-              touch $out
-            '';
-        # #2052: simple-rebuild-token-race.test.sh pins
-        # refresh_nix_access_token()'s per-invocation temp file -- overlapping
-        # refreshes each exit 0 with an atomic single-line result and no temp
-        # debris, where the old shared temp path aborted colliding rebuilds
-        # under set -e. The suite extracts the real function from the script
-        # and runs it under zsh (the script's interpreter), so it needs zsh
-        # but no build/activation.
-        simple-rebuild-token-race-tests =
-          pkgs.runCommandLocal "simple-rebuild-token-race-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
-              ];
-            }
-            ''
-              cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild-token-race.test.sh} simple-rebuild-token-race.test.sh
-              mkdir -p lib
-              cp ${./lib/test-harness.sh} lib/test-harness.sh
-              chmod u+w simple-rebuild.sh simple-rebuild-token-race.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              export HARNESS_CHECK=1
-              bash ./simple-rebuild-token-race.test.sh
-              touch $out
-            '';
-        # #1864: simple-rebuild-staging.test.sh pins simple-rebuild.sh's
-        # scoped staging -- a valid run registers only the new flake
-        # inputs a tracked file references (intent-to-add, removed
-        # before any commit) and never stages unrelated tracked edits
-        # or untracked files, in normal and --no-commit modes. The
-        # suite drives the real script in a disposable repo, with the
-        # nix build invocation redirected to a stub that probes the
-        # flake's view with the real nix (the #1852 precedent).
-        simple-rebuild-staging-tests =
-          pkgs.runCommandLocal "simple-rebuild-staging-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gawk
-                pkgs.git
-                pkgs.nix
-              ];
-            }
-            ''
-              cp ${./simple-rebuild.sh} simple-rebuild.sh
-              cp ${./simple-rebuild-staging.test.sh} simple-rebuild-staging.test.sh
-              chmod u+w simple-rebuild.sh simple-rebuild-staging.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              bash ./simple-rebuild-staging.test.sh
+              python3 -I scripts/darwin_switch.test.py
               touch $out
             '';
         # #1804: install-determinate-nix.test.sh pins
@@ -889,6 +893,7 @@ rec {
             ''
               mkdir -p ./repo-src/plugins ./repo-src/.agents/skills
               cp -r $src/. ./repo-src/plugins/
+              cp $root/flake.nix ./repo-src/flake.nix
               cp -r $root/instructions $root/tool-definitions ./repo-src/
               cp -r $root/.agents/skills/delegate $root/.agents/skills/mcpx-scripts $root/.agents/skills/merge-first ./repo-src/.agents/skills/
               chmod -R u+w ./repo-src
@@ -921,6 +926,8 @@ rec {
             {
               nativeBuildInputs = [
                 pkgs.bash
+                # agy-auth-verify-unit.sh fails closed without flock (#2617)
+                pkgs.flock
                 pkgs.nix
               ];
               src = inputs.self;
@@ -944,6 +951,31 @@ rec {
               bash pkgs/alt-tab-debug.test.sh
               touch $out
             '';
+        # The context diagnostics are offline fixtures, not live provider probes.
+        # Stage their transitive imports too: capture loads the description plugin,
+        # and warming policy parsing invokes Node with the shared JSONC parser.
+        context-diagnostics-tests =
+          pkgs.runCommandLocal "context-diagnostics-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.nodejs_24
+                pkgs.python3
+              ];
+              src = inputs.self;
+            }
+            ''
+              mkdir -p scripts/context-diet-capture plugins .agents/skills/delegate/scripts
+              cp $src/scripts/context-diet-capture.test.mjs $src/scripts/context-warming-check.py $src/scripts/context-warming-check.test.py scripts/
+              cp $src/scripts/context-diet-capture/index.ts scripts/context-diet-capture/
+              cp $src/plugins/tool-definitions.ts plugins/
+              cp $src/.agents/skills/delegate/scripts/jsonc.mjs .agents/skills/delegate/scripts/
+              chmod -R u+w scripts plugins .agents
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              node scripts/context-diet-capture.test.mjs
+              python3 scripts/context-warming-check.test.py
+              touch $out
+            '';
         orphaned-python-suites-tests =
           pkgs.runCommandLocal "orphaned-python-suites-tests"
             {
@@ -954,6 +986,10 @@ rec {
               mkdir -p pkgs/rustdesk-units scripts
               cp $src/pkgs/check-tool-pins.py $src/pkgs/check-tool-pins.test.py pkgs/
               cp $src/pkgs/rustdesk-units/rd-picker-autogrant.py $src/pkgs/rustdesk-units/rd-picker-autogrant.test.py $src/pkgs/rustdesk-units/test_rd_picker_autogrant.py pkgs/rustdesk-units/
+              cp $src/scripts/agent-tooling-smoke.py $src/scripts/agent-tooling-smoke.test.py scripts/
+              cp $src/scripts/codedb-history-audit.py $src/scripts/codedb-history-audit.test.py scripts/
+              cp $src/scripts/context-diet-budget.py $src/scripts/context-diet-budget.test.py scripts/
+              cp $src/scripts/context-warming-audit.py $src/scripts/context-warming-audit.test.py scripts/
               cp $src/scripts/sidepulse-led-demo.py $src/scripts/sidepulse-led-demo.test.py scripts/
               chmod -R u+w pkgs scripts
               export HOME="$TMPDIR/home"
@@ -961,24 +997,55 @@ rec {
               python3 pkgs/check-tool-pins.test.py
               python3 pkgs/rustdesk-units/rd-picker-autogrant.test.py
               python3 pkgs/rustdesk-units/test_rd_picker_autogrant.py
+              python3 -I scripts/agent-tooling-smoke.test.py
+              python3 -I scripts/codedb-history-audit.test.py
+              python3 -I scripts/context-diet-budget.test.py
+              python3 -I scripts/context-warming-audit.test.py
               python3 scripts/sidepulse-led-demo.test.py
               touch $out
             '';
         orphaned-node-suites-tests =
+          let
+            # On macOS, /bin/ps is setuid-root and rejected with EPERM inside
+            # the Nix build sandbox; nixpkgs' pkgs.ps (adv_cmds) is a non-setuid
+            # store binary that supports `-p <pid> -o args=`.
+            psPkg = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.ps else pkgs.procps;
+            # Inspect the evaluated production recipe without building all of
+            # OpenCode just to test ps. psPkg remains an explicit runtime input.
+            managedWrapperRecipe = pkgs.writeText "opencode-managed-wrapper-recipe" (
+              builtins.unsafeDiscardStringContext (mkPackages pkgs).opencode.drvAttrs.buildCommand
+            );
+          in
           pkgs.runCommandLocal "orphaned-node-suites-tests"
             {
-              nativeBuildInputs = [ pkgs.nodejs ];
+              nativeBuildInputs = [
+                pkgs.nodejs_24
+                psPkg
+                pkgs.python3
+              ];
               src = inputs.self;
             }
             ''
-              mkdir -p scripts .agents/skills/delegate/scripts
+              mkdir -p scripts .agents/skills/delegate/scripts pkgs/codedb
+              cp $src/pkgs/codedb/auto-mcp.mjs $src/pkgs/codedb/auto-mcp.test.mjs pkgs/codedb/
               cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
               cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
-              chmod -R u+w scripts .agents
+              cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
+              cp $src/opencode-global.jsonc $src/opencode-pool-levels.test.mjs $src/opencode-managed-ps.test.py ./
+              chmod -R u+w scripts .agents opencode-managed-cli.mjs opencode-managed-cli.test.mjs
               export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
+              export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+              export XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state"
+              export XDG_RUNTIME_DIR="$HOME/runtime" XDG_CONFIG_DIRS="$HOME/config-dirs" XDG_DATA_DIRS="$HOME/data-dirs"
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+              export OPENCODE_MANAGED_PS_BIN="${psPkg}/bin/ps"
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS"
               node scripts/skill-trigger-eval.test.mjs
               node .agents/skills/delegate/scripts/pools.test.mjs
+              node --test opencode-managed-cli.test.mjs
+              node --test opencode-pool-levels.test.mjs
+              node --test pkgs/codedb/auto-mcp.test.mjs
+              python3 opencode-managed-ps.test.py ${managedWrapperRecipe} "${psPkg}/bin/ps"
               touch $out
             '';
         # #472: opencode-db-pids.test.sh (the #467 regression test for the
@@ -1146,6 +1213,368 @@ rec {
               mkdir -p "$HOME"
               export HARNESS_CHECK=1
               bash ./opencode-db-backup.test.sh
+              touch $out
+            '';
+        # 2026-12-15 incident: opencode-db-guard.test.sh drives the real
+        # guard (first-run gate, kernel fcntl.flock locking, SIGPIPE-safe
+        # error-storm detection, quarantine-first concurrency, non-lowering
+        # release, process diagnostics, shared strict proof validation,
+        # reserve-checked transactional offsite export) against WAL-mode
+        # fixture databases with every side effect stubbed. Self-contained.
+        opencode-db-guard-tests =
+          pkgs.runCommandLocal "opencode-db-guard-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.gawk
+                pkgs.gnutar
+                pkgs.python3
+                pkgs.sqlite
+                pkgs.zstd
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-db-guard.sh $src/opencode-db-snapshot.py $src/opencode-db-guard.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-db-guard.sh ./opencode-db-snapshot.py ./opencode-db-guard.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash ./opencode-db-guard.test.sh
+              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+                cp $src/opencode-db-first-start.py $src/opencode-db-first-start.test.py ./
+                python3 -I -B opencode-db-first-start.test.py
+              ''}
+              touch $out
+            '';
+        # Read-only SQLite online backup + fcntl.flock serialization +
+        # proof.json commit-last + strict proof-only UTC retention + SIGTERM
+        # cleanup (opencode-db-snapshot.py) against WAL-mode fixtures.
+        opencode-db-snapshot-tests =
+          pkgs.runCommandLocal "opencode-db-snapshot-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.python3
+                pkgs.sqlite
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-db-snapshot.py $src/opencode-db-snapshot.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-db-snapshot.py ./opencode-db-snapshot.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash ./opencode-db-snapshot.test.sh
+              touch $out
+            '';
+        # Real evaluated opencode-db-protection.nix proof (default OFF vs
+        # enabled ON, real built wrappers incl. L1 Nix sqlite3 on idle WAL DB,
+        # rendered JSON config), safe CLI wrapper path/case/traversal refusals,
+        # both-volume conservative preflight, and pinned Litestream 0.5.18
+        # fixture round-trip drill.
+        opencode-litestream-drill-tests =
+          let
+            evalMod =
+              extra:
+              pkgs.lib.evalModules {
+                specialArgs = { inherit pkgs; };
+                modules = [
+                  ./opencode-db-protection.nix
+                  (
+                    { config, lib, ... }:
+                    let
+                      plistEntry =
+                        { config, name, ... }:
+                        {
+                          options = {
+                            enable = lib.mkOption {
+                              type = lib.types.bool;
+                              default = true;
+                            };
+                            text = lib.mkOption {
+                              type = lib.types.lines;
+                              default = "";
+                            };
+                            source = lib.mkOption {
+                              type = lib.types.path;
+                            };
+                          };
+                          config.source = lib.mkDefault (pkgs.writeText name config.text);
+                        };
+                    in
+                    {
+                      options = {
+                        system.primaryUser = lib.mkOption { type = lib.types.str; };
+                        system.activationScripts.preActivation.text = lib.mkOption {
+                          type = lib.types.lines;
+                          default = "";
+                        };
+                        users.users = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+                        environment.systemPackages = lib.mkOption {
+                          type = lib.types.listOf lib.types.package;
+                          default = [ ];
+                        };
+                        environment.userLaunchAgents = lib.mkOption {
+                          type = lib.types.attrsOf (lib.types.submodule plistEntry);
+                          default = { };
+                        };
+                        launchd.user.agents = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                        home-manager.users = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                      };
+                      config = lib.mkMerge [
+                        {
+                          system.primaryUser = "fixtureuser";
+                          users.users.fixtureuser.home = "/Users/fixtureuser";
+                          environment.userLaunchAgents = lib.mapAttrs' (
+                            _: v:
+                            lib.nameValuePair "${v.serviceConfig.Label}.plist" {
+                              text = lib.generators.toPlist { escape = true; } v.serviceConfig;
+                            }
+                          ) config.launchd.user.agents;
+                        }
+                        extra
+                      ];
+                    }
+                  )
+                ];
+              };
+            defaultEval = evalMod { };
+            enabledEval = evalMod { services.opencode.litestream.enable = true; };
+            pkgByName = list: name: builtins.head (builtins.filter (p: (p.name or "") == name) list);
+            evalGuardPkg = pkgByName enabledEval.config.environment.systemPackages "opencode-db-guard";
+            evalCliPkg = pkgByName enabledEval.config.environment.systemPackages "opencode-litestream";
+            enabledLsStart = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-litestream.serviceConfig.ProgramArguments 3;
+            enabledHourly = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-backup-hourly.serviceConfig.ProgramArguments 4;
+            enabledOffsite = builtins.elemAt enabledEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 4;
+            defaultJson = pkgs.writeText "eval-default.json" (
+              builtins.toJSON {
+                agents = builtins.attrNames defaultEval.config.launchd.user.agents;
+                offsite_script = builtins.elemAt defaultEval.config.launchd.user.agents.opencode-db-offsite.serviceConfig.ProgramArguments 4;
+              }
+            );
+            enabledJson = pkgs.writeText "eval-enabled.json" (
+              builtins.toJSON {
+                agents = builtins.attrNames enabledEval.config.launchd.user.agents;
+                litestream_start_script = enabledLsStart;
+                hourly_script = enabledHourly;
+                offsite_script = enabledOffsite;
+                # Extracted from the real built opencode-litestream wrapper below at check runtime if needed;
+                # also realized directly by grep from enabledLsStart.
+                litestream_config = "__FROM_START_SCRIPT__";
+              }
+            );
+          in
+          pkgs.runCommandLocal "opencode-litestream-drill-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.findutils
+                pkgs.gawk
+                pkgs.litestream
+                pkgs.python3
+                pkgs.sqlite
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-litestream-cli.sh $src/opencode-litestream-preflight.sh $src/opencode-litestream-drill.test.sh $src/opencode-db-protection.nix ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-litestream-cli.sh ./opencode-litestream-preflight.sh ./opencode-litestream-drill.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              cfg_path="$(grep -Eo '/nix/store/[^ "]+-opencode-litestream\.yml' ${enabledLsStart} | head -n 1)"
+              [ -f "$cfg_path" ]
+              preflight_bin="$(grep -Eo '/nix/store/[^ "]+-opencode-litestream-preflight/bin/opencode-litestream-preflight' ${enabledLsStart} | head -n 1)"
+              [ -x "$preflight_bin" ]
+              python3 -I - ${enabledJson} "$cfg_path" "$TMPDIR/eval-enabled.json" <<'PY'
+              import json, sys
+              d = json.load(open(sys.argv[1]))
+              d["litestream_config"] = sys.argv[2]
+              json.dump(d, open(sys.argv[3], "w"))
+              PY
+              export EVAL_DEFAULT_JSON="${defaultJson}"
+              export EVAL_ENABLED_JSON="$TMPDIR/eval-enabled.json"
+              export EVAL_LITESTREAM_CONFIG="$cfg_path"
+              export EVAL_GUARD_WRAPPER="${evalGuardPkg}/bin/opencode-db-guard"
+              export EVAL_CLI_WRAPPER="${evalCliPkg}/bin/opencode-litestream"
+              export EVAL_PREFLIGHT_WRAPPER="$preflight_bin"
+              export HARNESS_CHECK=1
+              bash ./opencode-litestream-drill.test.sh
+              touch $out
+            '';
+        # Durable all-switch backup barrier (opencode-db-switch-barrier.py +
+        # opencode-db-pause-wrapper.sh + opencode-db-protection.nix hooks &
+        # canonical 3-plist closure retention under userLaunchAgents.*.enable=false).
+        opencode-db-backup-barrier-tests =
+          let
+            evalBarrier =
+              extra:
+              pkgs.lib.evalModules {
+                specialArgs = { inherit pkgs; };
+                modules = [
+                  ./opencode-db-protection.nix
+                  (
+                    { config, lib, ... }:
+                    let
+                      plistEntry =
+                        { config, name, ... }:
+                        {
+                          options = {
+                            enable = lib.mkOption {
+                              type = lib.types.bool;
+                              default = true;
+                            };
+                            text = lib.mkOption {
+                              type = lib.types.lines;
+                              default = "";
+                            };
+                            source = lib.mkOption {
+                              type = lib.types.path;
+                            };
+                          };
+                          config.source = lib.mkDefault (pkgs.writeText name config.text);
+                        };
+                    in
+                    {
+                      options = {
+                        system.primaryUser = lib.mkOption { type = lib.types.str; };
+                        system.activationScripts.preActivation.text = lib.mkOption {
+                          type = lib.types.lines;
+                          default = "";
+                        };
+                        users.users = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+                        environment.systemPackages = lib.mkOption {
+                          type = lib.types.listOf lib.types.package;
+                          default = [ ];
+                        };
+                        environment.userLaunchAgents = lib.mkOption {
+                          type = lib.types.attrsOf (lib.types.submodule plistEntry);
+                          default = { };
+                        };
+                        launchd.user.agents = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                        home-manager.users = lib.mkOption {
+                          type = lib.types.attrsOf lib.types.anything;
+                          default = { };
+                        };
+                      };
+                      config = lib.mkMerge [
+                        {
+                          system.primaryUser = "fixtureuser";
+                          users.users.fixtureuser.home = "/Users/fixtureuser";
+                          environment.userLaunchAgents = lib.mapAttrs' (
+                            _: v:
+                            lib.nameValuePair "${v.serviceConfig.Label}.plist" {
+                              text = lib.generators.toPlist { escape = true; } v.serviceConfig;
+                            }
+                          ) config.launchd.user.agents;
+                        }
+                        extra
+                      ];
+                    }
+                  )
+                ];
+              };
+            normalEval = evalBarrier { };
+            disabledFilesEval = evalBarrier {
+              environment.userLaunchAgents = {
+                "org.nixos.opencode-db-guard-watch.plist".enable = pkgs.lib.mkForce false;
+                "org.nixos.opencode-db-backup-hourly.plist".enable = pkgs.lib.mkForce false;
+                "org.nixos.opencode-db-offsite.plist".enable = pkgs.lib.mkForce false;
+              };
+            };
+            pkgByName = list: name: builtins.head (builtins.filter (p: (p.name or "") == name) list);
+            normalMgr = pkgByName normalEval.config.environment.systemPackages "opencode-db-switch-barrier";
+            disabledMgr = pkgByName disabledFilesEval.config.environment.systemPackages "opencode-db-switch-barrier";
+            pauseWrapperBin = builtins.elemAt normalEval.config.launchd.user.agents.opencode-db-guard-watch.serviceConfig.ProgramArguments 3;
+            hmMockLib = {
+              hm.dag.entryAfter = deps: data: { inherit deps data; };
+            };
+            hmRes = normalEval.config.home-manager.users.fixtureuser { lib = hmMockLib; };
+            hmAct = hmRes.home.activation.opencodeBackupBarrierResume;
+            disabledEnabledCount = builtins.length (
+              pkgs.lib.filter (f: f.enable) (
+                builtins.attrValues disabledFilesEval.config.environment.userLaunchAgents
+              )
+            );
+            evalJson = pkgs.writeText "eval-barrier.json" (
+              builtins.toJSON {
+                agents = builtins.attrNames normalEval.config.launchd.user.agents;
+                pre_activation = normalEval.config.system.activationScripts.preActivation.text;
+                hm_resume_after = hmAct.deps;
+                hm_resume_text = hmAct.data;
+                plist_bundle = "__FROM_MANAGER__";
+                disabled_user_launch_agents_enabled_count = disabledEnabledCount;
+                disabled_canonical_sources = {
+                  "org.nixos.opencode-db-guard-watch" =
+                    "${disabledFilesEval.config.environment.userLaunchAgents."org.nixos.opencode-db-guard-watch.plist".source
+                    }";
+                  "org.nixos.opencode-db-backup-hourly" =
+                    "${disabledFilesEval.config.environment.userLaunchAgents."org.nixos.opencode-db-backup-hourly.plist".source
+                    }";
+                  "org.nixos.opencode-db-offsite" =
+                    "${disabledFilesEval.config.environment.userLaunchAgents."org.nixos.opencode-db-offsite.plist".source
+                    }";
+                };
+              }
+            );
+          in
+          pkgs.runCommandLocal "opencode-db-backup-barrier-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.python3
+              ];
+              exportReferencesGraph = [
+                "barrier-closure"
+                disabledMgr
+              ];
+              src = inputs.self;
+            }
+            ''
+              unset OPENCODE_DB OPENCODE_DATA_DIR OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_TEST_SAFE_ROOT
+              cp $src/opencode-db-pause-wrapper.sh $src/opencode-db-switch-barrier.py $src/opencode-db-switch-barrier.test.sh ./
+              mkdir -p lib
+              cp $src/lib/test-harness.sh lib/
+              chmod u+w ./opencode-db-pause-wrapper.sh ./opencode-db-switch-barrier.py ./opencode-db-switch-barrier.test.sh
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              bundle_path="$(grep -Eo '/nix/store/[^ '"'"'"]+-opencode-db-backup-plists' ${normalMgr}/bin/opencode-db-switch-barrier | head -n 1)"
+              [ -d "$bundle_path/plists" ]
+              python3 -I - ${evalJson} "$bundle_path" "$TMPDIR/eval-barrier.json" <<'PY'
+              import json, sys
+              d = json.load(open(sys.argv[1]))
+              d["plist_bundle"] = sys.argv[2]
+              json.dump(d, open(sys.argv[3], "w"))
+              PY
+              export EVAL_BARRIER_JSON="$TMPDIR/eval-barrier.json"
+              export EVAL_DISABLED_CLOSURE_GRAPH="$PWD/barrier-closure"
+              export EVAL_PAUSE_WRAPPER="${pauseWrapperBin}"
+              export EVAL_BARRIER_MANAGER="${normalMgr}/bin/opencode-db-switch-barrier"
+              export HARNESS_CHECK=1
+              bash ./opencode-db-switch-barrier.test.sh
               touch $out
             '';
         # #557: var-folders-clean.test.sh (the #553 test for clean.sh's
@@ -1342,15 +1771,8 @@ rec {
               bash ./help-extra-args.test.sh
               touch $out
             '';
-        # #1190: rebuild-backup-zed.test.sh drives the real
-        # rebuild.sh and backup-zed.sh under zsh (their interpreter)
-        # -- PR #1169 added their no-argument guards alongside
-        # full-clean.sh's (removed 2026-12-08), but only the bash script got a test. The
-        # suite stubs git/nix/simple-rebuild.sh for rebuild.sh and
-        # uses a fixture HOME for backup-zed.sh, pinning --help/-h
-        # (exit 0, usage, no side effects), unknown arguments
-        # (exit 2, argument named, no side effects), and no-argument
-        # controls for both scripts.
+        # Zed backup regressions remain independent; rebuild coverage migrated
+        # to darwin-switch-tests rather than testing removed shell functions.
         rebuild-backup-zed-tests =
           pkgs.runCommandLocal "rebuild-backup-zed-tests"
             {
@@ -1372,43 +1794,6 @@ rec {
               mkdir -p "$HOME"
               export HARNESS_CHECK=1
               bash ./rebuild-backup-zed.test.sh
-              touch $out
-            '';
-        # #1852: rebuild-staging.test.sh is the regression test for
-        # the #1812 data-safety invariant (a rebuild must not stage
-        # unrelated work from the checkout). It passed manually but
-        # was referenced by nothing, so a future change could silently
-        # reintroduce the staging behavior. The suite copies the real
-        # rebuild.sh into a fixture git repo, stubs simple-rebuild.sh
-        # and the flake-update invocation, and pins that the tracked
-        # edits and the untracked file stay unstaged. The build
-        # sandbox has no /usr/bin/env, so the staged scripts are
-        # rewritten to store interpreters (the #1873 pattern:
-        # patchShebangs for the copied scripts, sed for the test
-        # file, whose runtime-generated simple-rebuild.sh stub also
-        # carries an env shebang; the repo files are untouched).
-        rebuild-staging-tests =
-          pkgs.runCommandLocal "rebuild-staging-tests"
-            {
-              nativeBuildInputs = [
-                pkgs.bash
-                pkgs.zsh
-                pkgs.coreutils
-                pkgs.gnugrep
-                pkgs.gnused
-                pkgs.diffutils
-                pkgs.git
-              ];
-              src = inputs.self;
-            }
-            ''
-              cp $src/rebuild.sh $src/simple-rebuild.sh $src/rebuild-staging.test.sh ./
-              chmod u+w ./rebuild.sh ./simple-rebuild.sh ./rebuild-staging.test.sh
-              patchShebangs ./rebuild.sh ./simple-rebuild.sh
-              sed -i "s|#!/usr/bin/env bash|#!${pkgs.bash}/bin/bash|g" ./rebuild-staging.test.sh
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              bash ./rebuild-staging.test.sh
               touch $out
             '';
         # #940: git-discover-repos.test.sh drives the real
@@ -1761,13 +2146,30 @@ rec {
                 pkgs.python3
               ];
               src = inputs.self;
+              # Evaluate the real module with a synthetic home. The fixture
+              # drives only an inert browser recorder, never a real profile.
+              programChromeConfig = pkgs.writeText "program-chrome-test-config.json" (
+                builtins.toJSON (
+                  (import ./program-chrome.nix {
+                    config = {
+                      system.primaryUser = "fixture";
+                      users.users.fixture.home = "/Users/fixture";
+                    };
+                  }).launchd.user.agents.program-chrome.serviceConfig
+                )
+              );
             }
             ''
               cp $src/openchamber.nix $src/openchamber-deploy.test.sh ./
+              # The shared launchd bootstrap and the configuration.nix wiring
+              # that prefixes it onto skhd, JankyBorders and the APIM proxy.
+              cp $src/launchd-wait-exec.sh $src/configuration.nix ./
+              cp $src/program-chrome.test.py ./
               chmod u+w ./openchamber-deploy.test.sh
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
               bash ./openchamber-deploy.test.sh
+              python3 ./program-chrome.test.py "$programChromeConfig"
               touch $out
             '';
         # #1393: drive the real deploy-service core with stubbed
@@ -1823,6 +2225,28 @@ rec {
             }
             ''
               bash $src/tests/exec-bit-conformance.sh $src
+              touch $out
+            '';
+        # #2480: regression fixtures for the exec-bit guard itself —
+        # a dropped bit on the extensionless git-discover-repos and a
+        # tracked executable missing from the manifest must both fail
+        # the guard. The suite builds scratch git repos under its
+        # harness root, so it needs git and coreutils alongside bash.
+        exec-bit-conformance-tests =
+          pkgs.runCommandLocal "exec-bit-conformance-tests"
+            {
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.git
+              ];
+              src = inputs.self;
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export HARNESS_CHECK=1
+              bash $src/tests/exec-bit-conformance.test.sh
               touch $out
             '';
         # #659: opencode-prune-report.test.sh extracts the real report
@@ -2811,11 +3235,20 @@ rec {
         laptop-agent-tests =
           pkgs.runCommandLocal "laptop-agent-tests"
             {
-              nativeBuildInputs = [ pkgs.python3 ];
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.coreutils
+                pkgs.python3
+              ];
             }
             ''
               cp -r ${./pkgs/laptop-agent/src} src
               cp -r ${./pkgs/laptop-agent/tests} tests
+              # run_one's shell route execs $LAPTOP_AGENT_BASH (default
+              # /bin/bash, absent in the sandbox — run 51592984908:
+              # child.pid never appeared). Point it at the store bash,
+              # exactly as the package wrapper does.
+              export LAPTOP_AGENT_BASH=${pkgs.bash}/bin/bash
               # The suite exercises real subprocess execs whose default cwd
               # is the server's home directory (str(Path.home()), the
               # documented restore-tail default), so HOME must exist. In
@@ -2842,6 +3275,10 @@ rec {
         adopt = {
           type = "app";
           program = "${selfPkgs.adopt}/bin/adopt";
+        };
+        darwin-switch = {
+          type = "app";
+          program = "${selfPkgs.darwin-switch}/bin/darwin-switch";
         };
         mcpx = {
           type = "app";

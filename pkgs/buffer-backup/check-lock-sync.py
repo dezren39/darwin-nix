@@ -50,13 +50,32 @@ def read_text(path: Path) -> str:
         raise ValueError(f"{path}: not valid UTF-8: {exc}") from exc
 
 
+def strict_loads(text: str, path: Path):
+    # Duplicate keys are ambiguous, not in sync (#2790): plain
+    # json.loads keeps the last value, so a duplicated "version" in
+    # package-lock.json (or a duplicated "dependencies" block in
+    # package.json) read as whichever came second and could print
+    # "in sync". Reject any duplicate key as malformed -- ValueError
+    # naming the file, exit 2 via main() -- like check-pin-sync
+    # (#2770).
+    def no_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"{path}: duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=no_duplicate_keys)
+
+
 def npm_versions(lock_path: Path) -> dict[str, str]:
     # Shape validation (#1159): a file that parses as JSON but has the
     # wrong shape (a list at the top level, a non-object "packages", a
     # non-object entry) used to raise AttributeError/TypeError here and
     # traceback at exit 1 -- the "lockfiles disagree" signal. Raise
     # ValueError naming the file instead; main() maps it to exit 2.
-    lock = json.loads(read_text(lock_path))
+    lock = strict_loads(read_text(lock_path), lock_path)
     if not isinstance(lock, dict):
         raise ValueError(f"{lock_path}: expected a JSON object")
     packages = lock.get("packages", {})
@@ -79,6 +98,15 @@ def npm_versions(lock_path: Path) -> dict[str, str]:
                     f"{lock_path}: 'packages' entry '{key}'"
                     " 'version' must be a string"
                 )
+            # Empty/whitespace version (#2854): a corrupt lockfile, not
+            # drift -- it used to compare unequal to bun.lock and exit
+            # 1 with regenerate advice. The bun side rejects a
+            # whitespace-bearing version the same way (#2765).
+            if not version or any(ch.isspace() for ch in version):
+                raise ValueError(
+                    f"{lock_path}: 'packages' entry '{key}'"
+                    f" 'version' must be a non-empty version, got {version!r}"
+                )
             versions[key.removeprefix("node_modules/")] = version
     return versions
 
@@ -89,10 +117,31 @@ def bun_versions(lock_path: Path) -> dict[str, str]:
     #   "name": ["name@<version>", "", {...}, "sha512-..."]
     text = read_text(lock_path)
     versions = {}
-    for name, version in re.findall(
-        r'"(@?[^"/]+(?:/[^"/]+)?)": \["(?:@?[^"@/]+(?:/[^"@/]+)?)@([^"]+)"', text
+    for name, inner, version in re.findall(
+        r'"(@?[^"/]+(?:/[^"/]+)?)": \["(@?[^"@/]+(?:/[^"@/]+)?)@([^"]+)"', text
     ):
-        versions.setdefault(name, version)
+        # The inner resolution must name the key (#2765): an entry
+        # "foo": ["bar@1.0.0", ...] contains no foo resolution, but
+        # the old extraction reported foo at 1.0.0 and could print
+        # "in sync" against package-lock.json. Duplicate keys must
+        # agree too -- first-wins hid a conflicting second entry.
+        # Both are malformed input (exit 2 via main()), not drift.
+        if inner != name:
+            raise ValueError(
+                f"{lock_path}: entry '{name}' resolves '{inner}@{version}'"
+                " -- inner name does not match the key"
+            )
+        if any(ch.isspace() for ch in version):
+            raise ValueError(
+                f"{lock_path}: entry '{name}' version {version!r}"
+                " contains whitespace"
+            )
+        if name in versions and versions[name] != version:
+            raise ValueError(
+                f"{lock_path}: duplicate entry '{name}' resolves both"
+                f" {versions[name]} and {version}"
+            )
+        versions[name] = version
     return versions
 
 
@@ -145,14 +194,14 @@ def main() -> int:
             return invocation_error(f"{root / name}: no such file")
     current = root / "package.json"
     try:
-        package = json.loads(read_text(current))
+        package = strict_loads(read_text(current), current)
         # Shape validation (#1159), as in npm_versions: wrong-shaped
         # package.json content is an invocation error, not a traceback.
         if not isinstance(package, dict):
             return invocation_error(
                 f"{root / 'package.json'}: expected a JSON object"
             )
-        for field in ("dependencies", "devDependencies"):
+        for field in ("dependencies", "devDependencies", "optionalDependencies"):
             if not isinstance(package.get(field, {}), dict):
                 return invocation_error(
                     f"{root / 'package.json'}: '{field}' must be an object"
@@ -167,9 +216,14 @@ def main() -> int:
         return invocation_error(f"{current}: {exc}")
     except (OSError, ValueError) as exc:
         return invocation_error(str(exc))
+    # optionalDependencies are resolved by both lockfiles too (#2717):
+    # leaving them out let the locks disagree on an optional dep while
+    # this printed "in sync". peerDependencies stay excluded -- the
+    # host provides them; this package's lockfiles do not resolve them.
     deps = {
         **package.get("dependencies", {}),
         **package.get("devDependencies", {}),
+        **package.get("optionalDependencies", {}),
     }
     # Empty-extraction guard (#1249): bun_versions() is regex-based, so a
     # bun.lock that is garbage, truncated, or otherwise not a lockfile

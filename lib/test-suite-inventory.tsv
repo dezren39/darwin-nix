@@ -2,6 +2,7 @@
 # path<TAB>disposition<TAB>reason
 .agents/skills/delegate/scripts/pools.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 .github/scripts/pm-dispatch-launch.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+atuin-zsh-init.test.py	interpreter-named	fresh private Zsh startup suite; atuin-zsh-init-tests flake check
 brew-adopt-unmanaged.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 browser-remote-debug-activation.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 browser-remote-debug.test.py	interpreter-named	suite is run through python
@@ -23,13 +24,21 @@ mcp-clients-activation.test.sh	interpreter-named	suite is run through bash; by-n
 mcp-clients.test.py	interpreter-named	suite is run through python
 mcpx-agent-restart.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 openchamber-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+program-chrome.test.py	interpreter-named	real evaluated Nix module is checked through Python with an inert browser boundary
 opencode-db-args.test.sh	harness	bash suite sources the shared test harness
 opencode-db-backup-prune.test.sh	harness	bash suite sources the shared test harness
 opencode-db-backup.test.sh	harness	bash suite sources the shared test harness
+opencode-db-guard.test.sh	harness	bash suite sources the shared test harness
 opencode-db-pids.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-db-prune.test.sh	harness	bash suite sources the shared test harness
+opencode-db-snapshot.test.sh	harness	bash suite sources the shared test harness
+opencode-db-switch-barrier.test.sh	harness	bash suite sources the shared test harness
 opencode-db-vacuum.test.sh	harness	bash suite sources the shared test harness
+opencode-litestream-drill.test.sh	harness	bash suite sources the shared test harness
+opencode-managed-cli.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check
+opencode-managed-ps.test.py	interpreter-named	evaluated managed-wrapper recipe and real non-setuid ps; orphaned-node-suites-tests flake check
 opencode-notifier-deploy.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+opencode-pool-levels.test.mjs	interpreter-named	seven pinned-pool caller levels; orphaned-node-suites-tests flake check
 opencode-prune-report.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 opencode-tmp-guard.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
 patch-vscode-insiders.test.sh	harness	bash suite sources the shared test harness
@@ -38,6 +47,7 @@ pkgs/alt-tab-debug.test.sh	interpreter-named	suite is run through bash by the or
 pkgs/adopt/adopt.test.sh	harness	bash suite sources the shared test harness
 pkgs/brew-repair/brew-repair.test.sh	harness	bash suite sources the shared test harness
 pkgs/buffer-backup/check-lock-sync.test.py	interpreter-named	suite is run through python
+pkgs/codedb/auto-mcp.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check
 pkgs/buffer-backup/cleanup-count.test.mjs	interpreter-named	suite is run through node
 pkgs/bun-bin/check-pin-sync.test.py	interpreter-named	suite is run through python
 pkgs/check-tool-pins.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
@@ -62,18 +72,21 @@ plugins/prompt-budget.test.mjs	interpreter-named	suite is run through node
 plugins/tool-definitions.test.mjs	interpreter-named	suite is run through node
 plugins/warp-import.test.mjs	interpreter-named	suite is run through node
 rebuild-backup-zed.test.sh	harness	bash suite sources the shared test harness
-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+scripts/darwin_switch.test.py	interpreter-named	offline Python controller suite; darwin-switch-tests flake check
+scripts/agent-tooling-smoke.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check
+scripts/codedb-history-audit.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check
+scripts/context-diet-budget.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check
+scripts/context-warming-audit.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check
+scripts/context-diet-capture.test.mjs	interpreter-named	offline capture suite runs through node in context-diagnostics-tests, including its TypeScript plugin dependency
+scripts/context-warming-check.test.py	interpreter-named	warming policy suite runs through python in context-diagnostics-tests with node and the JSONC parser
 scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
 scripts/skill-trigger-eval.test.mjs	interpreter-named	suite is run through node by the orphaned-node-suites-tests flake check (#2415)
 search.test.sh	harness	bash suite sources the shared test harness
-simple-rebuild-phase-build.test.sh	harness	bash suite sources the shared test harness
-simple-rebuild-staging.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
-simple-rebuild-token-race.test.sh	harness	bash suite sources the shared test harness
-simple-rebuild.test.sh	harness	bash suite sources the shared test harness
 spotlight-exclude-artifacts.test.sh	harness	bash suite sources the shared test harness
 spotlight-privacy-exclude.test.py	interpreter-named	suite is run through python
 symlink-scripts.test.sh	harness	bash suite sources the shared test harness
 symlinker.test.sh	harness	bash suite sources the shared test harness
 system-activation-helper.test.sh	interpreter-named	suite is run through bash; by-name stubs are checked below
+tests/exec-bit-conformance.test.sh	harness	bash suite sources the shared test harness
 tmux-navigator.test.sh	harness	bash suite sources the shared test harness
 var-folders-clean.test.sh	harness	bash suite sources the shared test harness

@@ -19,7 +19,7 @@ buildNpmPackage {
   pname = "cai-claude-apim-proxy";
   version = (lib.importJSON "${src}/package.json").version;
   inherit src;
-  npmDepsHash = "sha256-VUZeQDFl+UDokiJKW8/u7L6ccRyezB1NmhjCqpxCwTs=";
+  npmDepsHash = "sha256-Vhu5bQE9b0XgFiWypn3sEq6DESaBh+VgjlJRoJ8ZPDs=";
   dontNpmBuild = true;
   meta = {
     description = "Local proxy that lets Claude Code CLI talk to the Vertex AI Foundation APIM gateway";

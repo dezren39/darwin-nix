@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RepoPool, argumentsForRepo } from './auto-mcp.mjs';
+import { RepoPool, RpcWorker, argumentsForRepo } from './auto-mcp.mjs';
 import { createServer } from 'node:http';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -46,11 +46,25 @@ test('indexing failures are surfaced and retryable, never converted to empty suc
   finally { pool.close(); }
 });
 test('zero or invalid idle deadlines are rejected', () => { for (const idleMs of [0, -1, NaN, 1.5]) assert.throws(() => fake({ idleMs }), /positive integer/); });
+test('zero or invalid worker bounds are rejected', () => { for (const maxWorkers of [0, -1, NaN, 1.5]) assert.throws(() => fake({ maxWorkers }), /maxWorkers must be a positive integer/); });
+test('calls on a dead worker reject at once with the exit error, not after the timeout', async () => {
+  const worker = new RpcWorker('false', '/repo', 5000);
+  await assert.rejects(worker.ready, /exited|EPIPE/i);
+  const started = Date.now();
+  await assert.rejects(worker.call('tools/list', {}), /exited|EPIPE/i);
+  assert.ok(Date.now() - started < 1000, 'dead-worker call must fail fast');
+});
 test('context defaults to local-only, hosted embedding requires explicit hybrid', () => {
   const original = { name: 'codedb_context', arguments: { project: '/repo', task: 'private code' } };
   assert.deepEqual(argumentsForRepo(original), { task: 'private code', semantic: 'local' });
   assert.equal(original.arguments.semantic, undefined);
   assert.equal(argumentsForRepo({ ...original, arguments: { task: 'code', semantic: 'hybrid' } }).semantic, 'hybrid');
+  assert.equal(argumentsForRepo({ ...original, arguments: { task: 'code', semantic: 'local' } }).semantic, 'local');
+  // #2792: only exact enum values pass; null/empty/garbage must not reach
+  // upstream, where an unrecognized mode reads as the hybrid default.
+  for (const semantic of [null, '', 'HYBRID', 'remote', 0, false]) {
+    assert.equal(argumentsForRepo({ ...original, arguments: { task: 'code', semantic } }).semantic, 'local', `semantic=${JSON.stringify(semantic)}`);
+  }
   assert.deepEqual(argumentsForRepo({ name: 'codedb_status', arguments: { project: '/repo' } }), {});
 });
 test('native privacy oracle: no embedding HTTP request by default; explicit hybrid reaches stub', { skip: !process.env.CODEDB_TEST_PROJECT }, async () => {
@@ -105,4 +119,28 @@ test('real repository: automatic index, RPC symbol retrieval, disk reuse after w
     const second = await pool.use(root, worker => worker.call('tools/call', { name: 'codedb_explain', arguments: { name: 'retrievalOracle' } }));
     assert.match(JSON.stringify(second), /hello\.ts/);
   } finally { pool.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('a JSON null line is refused -32600 and the gateway keeps serving (#2838)', async () => {
+  const child = spawn(process.execPath, [new URL('./auto-mcp.mjs', import.meta.url).pathname], { env: { ...process.env, CODEDB_BIN: '/bin/false' }, stdio: ['pipe', 'pipe', 'pipe'] });
+  try {
+    const lines = [];
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    const gotTwo = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for two responses, got: ${buffer}`)), 5000);
+      child.stdout.on('data', chunk => {
+        buffer += chunk;
+        while (buffer.includes('\n')) { const [line, ...rest] = buffer.split('\n'); buffer = rest.join('\n'); if (line) lines.push(JSON.parse(line)); }
+        if (lines.length >= 2) { clearTimeout(timer); resolve(); }
+      });
+      child.on('exit', code => { clearTimeout(timer); reject(new Error(`gateway exited (${code}) after ${lines.length} response(s)`)); });
+    });
+    child.stdin.write('null\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' }) + '\n');
+    await gotTwo;
+    assert.equal(lines[0].id, null);
+    assert.equal(lines[0].error.code, -32600);
+    assert.deepEqual(lines[1], { jsonrpc: '2.0', id: 7, result: {} });
+  } finally { child.kill('SIGTERM'); }
 });

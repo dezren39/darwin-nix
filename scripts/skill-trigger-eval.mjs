@@ -26,7 +26,13 @@
 // so a request meant for a repository's own skill is tested outside that
 // repository.
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -61,6 +67,13 @@ if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 32)
   usage("--concurrency must be an integer from 1 to 32");
 
 const evals = JSON.parse(readFileSync(argv[0], "utf8"));
+// Shape-check before dereferencing (#2794): a JSON null/scalar/array
+// triggers file, or a null/scalar should_not_load entry, used to throw
+// a TypeError stack trace at exit 1 — indistinguishable from an eval
+// failure — instead of the usage + exit 2 every other invalid input
+// gets. load_instead, when present, must be a nonempty string too.
+if (!evals || typeof evals !== "object" || Array.isArray(evals))
+  usage("triggers file must contain a JSON object");
 const skill = evals.skill;
 if (
   typeof skill !== "string" ||
@@ -78,7 +91,13 @@ if (
   !Array.isArray(evals.should_not_load) ||
   evals.should_not_load.length === 0 ||
   !evals.should_not_load.every(
-    (c) => typeof c.request === "string" && c.request.trim(),
+    (c) =>
+      c &&
+      typeof c === "object" &&
+      typeof c.request === "string" &&
+      c.request.trim() &&
+      (c.load_instead === undefined ||
+        (typeof c.load_instead === "string" && c.load_instead.trim())),
   )
 )
   usage("should_not_load must contain nonempty request strings");
@@ -91,8 +110,12 @@ const cases = [
   })),
 ];
 
-const sandbox = join(tmpdir(), `skill-trigger-eval-${skill}-${process.pid}`);
-mkdirSync(join(sandbox, ".opencode"), { recursive: true });
+// #2748: mkdtemp, never a predictable PID name — a pre-planted symlink
+// at a guessed path would be followed by the config write below and
+// emptied by the final recursive delete. mkdtemp creates a unique
+// mode-0700 directory that no planted link can redirect.
+const sandbox = mkdtempSync(join(tmpdir(), `skill-trigger-eval-${skill}-`));
+mkdirSync(join(sandbox, ".opencode"));
 writeFileSync(
   join(sandbox, ".opencode", "opencode.jsonc"),
   JSON.stringify(
@@ -257,7 +280,16 @@ const rows = cases.map((c, ci) => {
   const answeredOnly = runs.filter(
     (r) => r.skills.length === 0 && r.refused.length === 0,
   ).length;
-  const correct = c.expect ? loaded : runs.length - loaded;
+  // A load_instead near miss is only correct when that skill actually
+  // loaded (#2853): loading neither skill used to count as a correct,
+  // unflagged trial, so the eval could score perfectly while the
+  // expected-instead skill never loaded.
+  const correct = runs.filter((r) =>
+    c.expect
+      ? r.skills.includes(skill)
+      : !r.skills.includes(skill) &&
+        (c.loadInstead === undefined || r.skills.includes(c.loadInstead)),
+  ).length;
   hits += correct;
   total += runs.length;
   return {

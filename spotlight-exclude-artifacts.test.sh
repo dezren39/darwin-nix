@@ -444,6 +444,81 @@ esac
   echo "ok: spotlight_mark refuses both symlink variants with return 2"
 ) || fail "spotlight_mark symlink probe failed (see stderr above)"
 
+# ─── Non-regular marker path is not already-present (#2739) ─────────
+# A directory named $MARKER is not a Spotlight marker file; counting it
+# as already present left the tree indexed behind a green summary.
+DIRFAIL="$TMP_ROOT/dirfail"
+mkdir -p "$DIRFAIL/repo1/.git/$MARKER" "$DIRFAIL/repo2/.git"
+run --no-system --path "$DIRFAIL" --depth 2
+[ "$STATUS" -eq 1 ] || fail "directory-marker run exited $STATUS (want 1)"
+case "$ERR" in
+  *"cannot write $DIRFAIL/repo1/.git/$MARKER (not a regular file)"*) echo "ok: directory marker named on stderr" ;;
+  *) fail "directory marker not named on stderr (got: $ERR)" ;;
+esac
+case "$OUT" in
+  *"0 already"*"1 failed"*) echo "ok: directory marker counted failed, not already present" ;;
+  *) fail "directory marker miscounted (got: $OUT)" ;;
+esac
+[ -e "$DIRFAIL/repo2/.git/$MARKER" ] && echo "ok: directory-marker run still marked the clean repo" || fail "directory-marker run did not mark the clean repo (early abort?)"
+(
+  # shellcheck source=lib/common.sh
+  . "$SELF_DIR/lib/common.sh"
+  d3="$TMP_ROOT/markfn-dir"; mkdir -p "$d3/$MARKER"
+  spotlight_mark "$d3" 2>"$TMP_ROOT/markfn3.err"; rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL: spotlight_mark directory marker returned $rc (want 2, not 1=already present)" >&2; exit 1; }
+  grep -q "not a regular file" "$TMP_ROOT/markfn3.err" || { echo "FAIL: spotlight_mark directory marker gave no warning" >&2; exit 1; }
+  echo "ok: spotlight_mark refuses a directory marker with return 2"
+) || fail "spotlight_mark directory-marker probe failed (see stderr above)"
+
+# ─── spotlight_mark chown failure is not "marked" (#2775) ───────────
+# A chown to a nonexistent owner fails on any platform; the marker
+# must count as failed (return 2 + warning naming owner), both when
+# freshly created and when already present (the retry the old code
+# never made). A chown to the current user is the control: marked /
+# already-present as before.
+(
+  # shellcheck source=lib/common.sh
+  . "$SELF_DIR/lib/common.sh"
+  d4="$TMP_ROOT/markfn-chown"; mkdir -p "$d4"
+  spotlight_mark "$d4" "no-such-user-lane-ig" 2>"$TMP_ROOT/markfn4.err"; rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL: spotlight_mark bad-owner create returned $rc (want 2)" >&2; exit 1; }
+  grep -q "cannot chown $d4/$MARKER to no-such-user-lane-ig" "$TMP_ROOT/markfn4.err" || { echo "FAIL: spotlight_mark bad-owner create gave no warning" >&2; exit 1; }
+  spotlight_mark "$d4" "no-such-user-lane-ig" 2>"$TMP_ROOT/markfn5.err"; rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL: spotlight_mark bad-owner existing returned $rc (want 2, not 1)" >&2; exit 1; }
+  grep -q "cannot chown" "$TMP_ROOT/markfn5.err" || { echo "FAIL: spotlight_mark bad-owner existing gave no warning" >&2; exit 1; }
+  d5="$TMP_ROOT/markfn-chown-ok"; mkdir -p "$d5"
+  spotlight_mark "$d5" "$(id -un)" 2>"$TMP_ROOT/markfn6.err"; rc=$?
+  [ "$rc" -eq 0 ] || { echo "FAIL: spotlight_mark own-user create returned $rc (want 0)" >&2; exit 1; }
+  spotlight_mark "$d5" "$(id -un)" 2>"$TMP_ROOT/markfn7.err"; rc=$?
+  [ "$rc" -eq 1 ] || { echo "FAIL: spotlight_mark own-user existing returned $rc (want 1)" >&2; exit 1; }
+  echo "ok: spotlight_mark chown failure returns 2 with a warning, create and existing (#2775)"
+) || fail "spotlight_mark chown probe failed (see stderr above)"
+
+# ─── Tab in a repository path survives discovery parsing (#2490) ──────
+# The record loop split records into fields (IFS read f1 f2 f3 f4), so
+# a repo path containing a tab was truncated at the tab and its object
+# store silently counted absent. The path is the remainder after the
+# kind field; both repos' .git dirs must be planned for marking.
+TABSCAN="$TMP_ROOT/tabscan"
+tab_repo="$TABSCAN/repo"$'\t'"tab"
+mkdir -p "$TABSCAN/plain" "$tab_repo"
+git init -q "$TABSCAN/plain"
+git init -q "$tab_repo"
+run --no-system --dry-run --path "$TABSCAN"
+[ "$STATUS" -eq 0 ] || fail "#2490 dry-run exited $STATUS (stderr: $ERR)"
+case "$OUT" in
+  *"would mark: $tab_repo/.git"*) echo "ok: #2490 tab repo's object store is planned for marking" ;;
+  *) fail "#2490 tab repo's object store not in the plan (got: $OUT)" ;;
+esac
+case "$OUT" in
+  *"would mark: $TABSCAN/plain/.git"*) echo "ok: #2490 plain repo's object store is planned for marking" ;;
+  *) fail "#2490 plain repo's object store not in the plan (got: $OUT)" ;;
+esac
+case "$OUT" in
+  *"2 marked, 0 already, 0 absent"*) echo "ok: #2490 summary counts both repos marked, none absent" ;;
+  *) fail "#2490 summary is not 2 marked / 0 absent (got: $OUT)" ;;
+esac
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all spotlight-exclude-artifacts flag-shaped-value checks passed"
 harness_summary

@@ -36,11 +36,13 @@ chmod +x "$PATCH_SCRIPT"
 # plist, stage and validate the replacement, and only then unload and
 # swap. If the new load fails, restore the snapshot and reload it.
 PLIST_DIR="$(dirname "$PLIST_PATH")"
-PLIST_TMP="$PLIST_PATH.new.$$"
+PLIST_TMP=""
 PREV_PLIST=""
 
 cleanup_staging() {
-  rm -f "$PLIST_TMP"
+  if [ -n "$PLIST_TMP" ]; then
+    rm -f "$PLIST_TMP"
+  fi
   if [ -n "$PREV_PLIST" ]; then
     rm -f "$PREV_PLIST"
   fi
@@ -78,9 +80,51 @@ if ! mkdir -p "$PLIST_DIR"; then
   exit 1
 fi
 
+# Stage through mktemp in the same directory (#2759): the old staging
+# name was the predictable "$PLIST_PATH.new.$$", and writing it with
+# cat > follows a planted symlink at that path, truncating its target
+# outside LaunchAgents before the swap moves the link itself in.
+# mktemp creates a unique real file (0600; restored to the usual plist
+# mode below) that no planted link can pre-claim.
+if ! PLIST_TMP=$(mktemp "$PLIST_DIR/.com.drewry.patch-vscode-insiders.plist.XXXXXX"); then
+  echo "ERROR: Could not create a staging plist in $PLIST_DIR" >&2
+  exit 1
+fi
+if ! chmod 644 "$PLIST_TMP"; then
+  echo "ERROR: Could not set permissions on the staging plist in $PLIST_DIR" >&2
+  exit 1
+fi
+
+# XML-escape a value interpolated into the plist (#2522): a legal
+# filesystem path can contain &, < or >, and substituted raw it makes
+# the plist malformed -- installable-looking on hosts without plutil,
+# unloadable on macOS. Escape the five XML metacharacters; & first so
+# the escapes themselves are not re-escaped.
+xml_escape() {
+  # Character-by-character, not ${value//.../...} substitution: with
+  # bash 5.2's patsub_replacement, an unescaped & in a substitution
+  # replacement expands to the matched text (so &lt; came out as <lt;),
+  # and \& means different things on the bash 3.2 macOS ships.
+  local value="$1" out="" ch i
+  for (( i = 0; i < ${#value}; i++ )); do
+    ch="${value:i:1}"
+    case "$ch" in
+      '&') out+='&amp;' ;;
+      '<') out+='&lt;' ;;
+      '>') out+='&gt;' ;;
+      '"') out+='&quot;' ;;
+      "'") out+='&apos;' ;;
+      *) out+="$ch" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+PATCH_SCRIPT_XML="$(xml_escape "$PATCH_SCRIPT")"
+LOG_PATH_XML="$(xml_escape "$HOME/Library/Logs/patch-vscode-insiders.log")"
+
 # Write the replacement plist to a staging file in the same directory
 # (so the swap below is a same-filesystem rename). The heredoc is
-# unquoted so $PATCH_SCRIPT expands: the plist must name the exact
+# unquoted so $PATCH_SCRIPT_XML expands: the plist must name the exact
 # script existence-checked and chmod'd above - a hardcoded absolute
 # path here once pointed the agent at a different user's home
 # regardless of $HOME (#1366).
@@ -94,7 +138,7 @@ if ! cat > "$PLIST_TMP" << EOF
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>$PATCH_SCRIPT</string>
+        <string>$PATCH_SCRIPT_XML</string>
     </array>
     <key>WatchPaths</key>
     <array>
@@ -104,9 +148,9 @@ if ! cat > "$PLIST_TMP" << EOF
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>$HOME/Library/Logs/patch-vscode-insiders.log</string>
+    <string>$LOG_PATH_XML</string>
     <key>StandardErrorPath</key>
-    <string>$HOME/Library/Logs/patch-vscode-insiders.log</string>
+    <string>$LOG_PATH_XML</string>
 </dict>
 </plist>
 EOF
@@ -125,6 +169,20 @@ fi
 if command -v plutil >/dev/null 2>&1 && ! plutil -lint "$PLIST_TMP" >/dev/null; then
   echo "ERROR: Staged plist for $PLIST_PATH failed plutil validation" >&2
   exit 1
+fi
+# Without plutil (non-macOS hosts), still reject a malformed staged
+# plist (#2522): the checks above only prove the file is non-empty and
+# carries the label, so an unescaped path once passed them and the
+# installer reported success for XML no parser accepts. python3's
+# plistlib is a real parser; when neither tool exists the structural
+# checks above are all that can run.
+if ! command -v plutil >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  if ! python3 -c 'import plistlib, sys
+with open(sys.argv[1], "rb") as fh:
+    plistlib.load(fh)' "$PLIST_TMP" >/dev/null 2>&1; then
+    echo "ERROR: Staged plist for $PLIST_PATH failed XML validation" >&2
+    exit 1
+  fi
 fi
 
 # The replacement is staged and validated; only now unload the current

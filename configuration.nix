@@ -22,6 +22,16 @@ let
       /usr/bin/sudo -H -u ${config.system.primaryUser} \
       ${serviceEvent} "$@"
   '';
+  # Prefix for LaunchAgents whose program is a /nix/store path: launchd execs
+  # stock /bin/sh, which waits for the program and its interpreter and then
+  # execs the original argv unchanged (launchd-wait-exec.sh; openchamber.nix
+  # uses the same file). Without it, a store path that is not reachable yet
+  # at login fails with EX_CONFIG (78) and launchd parks the job.
+  launchdWaitExec = [
+    "/bin/sh"
+    "-c"
+    (builtins.readFile ./launchd-wait-exec.sh)
+  ];
 in
 lib.recursiveUpdate {
   imports = [
@@ -32,9 +42,11 @@ lib.recursiveUpdate {
     ./services.nix
     # OpenChamber server agent + desktop client; see the header there.
     ./openchamber.nix
+    ./program-chrome.nix
     ./mcpx-agent.nix
     ./opencode-tmp-guard.nix
     ./opencode-prune-report.nix
+    ./opencode-db-protection.nix
     # ./home.nix
   ];
 
@@ -1046,6 +1058,23 @@ lib.recursiveUpdate {
     };
   };
 
+  # ControlUp Edge DX's CoreAgent (a root job outside this config) leaked to
+  # 58-62 GB, mostly compressed, in about 20 hours (Drewry, 2026-12-15). Every
+  # 15 minutes this restarts that one job only when its footprint passes 4 GiB,
+  # logging each restart to /var/log/controlup-kick.log.
+  # Tested by tests/controlup-memory-kick.sh.
+  launchd.daemons.controlup-memory-kick = {
+    serviceConfig = {
+      ProgramArguments = [
+        "/bin/bash"
+        "${./scripts/controlup-memory-kick.sh}"
+      ];
+      StartInterval = 900;
+      RunAtLoad = true;
+      StandardErrorPath = "/var/log/controlup-kick.err.log";
+    };
+  };
+
   # TODO: module launchd
   # `launchctl setenv` equivalent: reaches GUI and launchd-started processes,
   # which never source a shell profile -- OpenChamber.app among them.
@@ -1137,6 +1166,13 @@ lib.recursiveUpdate {
   };
 
   launchd.user.agents = {
+    # skhd and JankyBorders come from nix-darwin's services.skhd and
+    # services.jankyborders (services.nix), whose ProgramArguments start with
+    # the binary's store path. lib.mkBefore puts the stock wait-exec prefix in
+    # front of the module's own list, so the binary and its flags reach the
+    # bootstrap unchanged as $0 and "$@".
+    skhd.serviceConfig.ProgramArguments = lib.mkBefore launchdWaitExec;
+    jankyborders.serviceConfig.ProgramArguments = lib.mkBefore launchdWaitExec;
     # The Vertex APIM proxy Claude Code talks to (127.0.0.1:8787). Replaces the
     # plist `cai-claude-apim-proxy install-service` writes, which hardcodes the
     # package's store path (dangling after a proxy update and GC) and a PATH
@@ -1147,7 +1183,7 @@ lib.recursiveUpdate {
     # ~/.config/cai-claude-apim-proxy (written by `setup`, never by Nix).
     cai-claude-apim-proxy = {
       serviceConfig = {
-        ProgramArguments = [
+        ProgramArguments = launchdWaitExec ++ [
           "${inputs.self.packages.${system}.cai-claude-apim-proxy}/bin/cai-claude-apim-proxy"
           "run"
         ];

@@ -104,6 +104,20 @@ await test("candidates are sorted most-recent-first and rendered readably", () =
   assert.match(describeSession(SESSIONS[0]), /ses_aaa — SidePulse install fixes — 2023-11-14T22:13:23\.000Z \[\/repo\]/)
 })
 
+await test("out-of-range stamp reads as unknown, never throws (#2783)", () => {
+  for (const updated of [1e20, -1e20, Number.MAX_SAFE_INTEGER]) {
+    assert.match(describeSession({ id: "ses_x", title: "t", updated }), /ses_x — t — unknown/)
+  }
+  // The ambiguous listing (the safe path) survives such a record too.
+  const many = [
+    { id: "ses_big", title: "Warp dup big", updated: 1e20, directory: "/repo" },
+    { id: "ses_ok", title: "Warp dup ok", updated: 1_700_000_000_000, directory: "/repo" },
+  ]
+  const r = resolveSession(many, "warp dup")
+  assert.equal(r.status, "ambiguous")
+  assert.match(r.candidates.map(describeSession).join("\n"), /unknown/)
+})
+
 console.log("\n# plugin entrypoint robustness")
 
 await test("default export is the v1 plugin module shape with a required id", async () => {
@@ -178,6 +192,15 @@ await test("ambiguous selector over the cap reports the total and the truncation
   assert.match(out, /truncated/)
   assert.equal((out.match(/  - /g) || []).length, 10, "exactly the capped candidate list is shown")
   assert.equal(calls.length, 0, "must not create a workspace or select a session")
+})
+
+await test("title match without a usable id aborts before creating a workspace (#2839)", async () => {
+  const orphan = [{ title: "Orphan session", updated: 1_700_000_000_000, directory: "/repo" }]
+  const { env, calls } = makeEnv({ sessions: orphan })
+  const out = await buildTool(env).execute({ session: "orphan" }, ctx)
+  assert.match(out, /no usable id/)
+  assert.match(out, /Nothing was changed/)
+  assert.equal(calls.length, 0, "must not create a workspace for a session that cannot be moved")
 })
 
 await test("denied permission aborts with no side effects", async () => {
@@ -374,6 +397,23 @@ await test("sanitize omitted exports exactly as today with no sanitize note (#17
   assert.ok(lines.includes("export ses_aaa"), `unexpected export argv: ${lines.join(" | ")}`)
   assert.ok(!lines.some((l) => l.includes("--sanitize")), `--sanitize leaked without the arg: ${lines.join(" | ")}`)
   assert.ok(!out.includes("Sanitized:"), "result claims a sanitize that did not happen")
+})
+
+await test("session id never shapes the export path (#2783)", async () => {
+  const { stub, log } = await argvStub()
+  const evil = [{ id: "../../evil", title: "evil", updated: 1_700_000_000_000, directory: "/repo" }]
+  const { env } = makeEnv({ sessions: evil })
+  process.env.OPENCODE_BIN = stub
+  try {
+    await buildTool(env).execute({ session: "../../evil", use_current_directory: true }, ctx)
+  } finally {
+    delete process.env.OPENCODE_BIN
+  }
+  const lines = (await readFile(log, "utf8")).trim().split("\n")
+  const importLine = lines.find((l) => l.startsWith("import "))
+  assert.ok(importLine, `no import argv recorded: ${lines.join(" | ")}`)
+  assert.match(importLine, /warp-import-[^/]+\/export\.json$/, `export path escaped the temp dir: ${importLine}`)
+  assert.ok(!importLine.includes("evil"), `session id leaked into export path: ${importLine}`)
 })
 
 await test("the plugin leaves no temp files behind", async () => {

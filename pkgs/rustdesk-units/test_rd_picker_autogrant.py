@@ -240,5 +240,49 @@ class FailingCursorposMeasurement(unittest.TestCase):
         self.assertTrue(any("calibration" in line for line in logged))
 
 
+class MainLoopRetryPolicy(unittest.TestCase):
+    """#2544: a failed grant must retry sooner than the 300s success
+    cooldown, with bounded backoff; a successful grant stays
+    cooldown-protected for the full 300s."""
+
+    def test_retry_delay_schedule(self):
+        self.assertEqual(rpa.retry_delay(True, 0), 300)
+        self.assertEqual(rpa.retry_delay(False, 1), 15)
+        self.assertEqual(rpa.retry_delay(False, 2), 30)
+        self.assertEqual(rpa.retry_delay(False, 3), 60)
+        self.assertEqual(rpa.retry_delay(False, 99), 240)
+
+    def test_failed_attempts_retry_with_backoff_success_cools_down(self):
+        clock = {"now": 1000.0}
+        grant_times = []
+        outcomes = iter([False, False, True, True])
+
+        def fake_grant(_picker):
+            grant_times.append(clock["now"])
+            return next(outcomes)
+
+        ticks = {"n": 0}
+
+        def fake_sleep(_s):
+            clock["now"] += 10
+            ticks["n"] += 1
+            if ticks["n"] >= 60:
+                raise StopLoop
+
+        with mock.patch.object(rpa, "rustdesk_connected", return_value=True), \
+             mock.patch.object(rpa, "clients", return_value=[PICKER]), \
+             mock.patch.object(rpa, "grant", side_effect=fake_grant), \
+             mock.patch.object(rpa.time, "time", side_effect=lambda: clock["now"]), \
+             mock.patch.object(rpa.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(rpa.os.path, "exists", return_value=False), \
+             mock.patch.object(rpa, "log"):
+            with self.assertRaises(StopLoop):
+                rpa.main()
+        self.assertEqual(len(grant_times), 4)
+        self.assertGreaterEqual(grant_times[1] - grant_times[0], 15)
+        self.assertGreaterEqual(grant_times[2] - grant_times[1], 30)
+        self.assertGreaterEqual(grant_times[3] - grant_times[2], 300)
+
+
 if __name__ == "__main__":
     unittest.main()

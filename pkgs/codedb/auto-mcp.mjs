@@ -11,6 +11,7 @@ const exec = promisify(execFile);
 export class RpcWorker {
   constructor(binary, root, timeoutMs = 120000) {
     this.pending = new Map();
+    this.dead = null;
     this.next = 0;
     this.child = spawn(binary, [root, 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, CODEDB_NO_TELEMETRY: '1', CODEDB_LAZY_MCP: '1' } });
     const lines = createInterface({ input: this.child.stdout });
@@ -34,10 +35,16 @@ export class RpcWorker {
     });
   }
   fail(error) {
+    // Terminal (#2773): remember the first failure so a later call --
+    // e.g. the next pool request after the worker died while idle --
+    // rejects at once with the exit error instead of writing to a dead
+    // stdin and waiting out the full call timeout.
+    if (!this.dead) this.dead = error;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
   }
   call(method, params) {
+    if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
       const id = ++this.next;
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`codedb ${method} timed out`)); this.close(); }, this.timeoutMs);
@@ -51,6 +58,10 @@ export class RpcWorker {
 export class RepoPool {
   constructor({ binary, idleMs = 300000, run = exec, worker = root => new RpcWorker(binary, root), canonical = realpath, maxWorkers = 2 }) {
     if (!Number.isSafeInteger(idleMs) || idleMs <= 0) throw new Error('CODEDB_IDLE_MS must be a positive integer');
+    // Same guard for the pool bound (#2745): entries.size >= NaN is
+    // always false, so an unvalidated maxWorkers could unbound the
+    // pool, and 0/negative wedges every new root as busy forever.
+    if (!Number.isSafeInteger(maxWorkers) || maxWorkers <= 0) throw new Error('maxWorkers must be a positive integer');
     this.options = { binary, idleMs, run, worker, canonical, maxWorkers };
     this.entries = new Map();
     this.closed = false;
@@ -110,7 +121,10 @@ export function argumentsForRepo(params) {
   delete args.project;
   // Local-only is the default: upstream hybrid may send source snippets off-device.
   // A caller must explicitly choose hybrid to opt into that privacy boundary.
-  if (params.name === 'codedb_context' && args.semantic === undefined) args.semantic = 'local';
+  // Only the exact enum values pass through (#2792): semantic null/""/garbage
+  // used to forward verbatim, and upstream reads an unrecognized mode as its
+  // hybrid default — a privacy-boundary bypass, not an explicit opt-in.
+  if (params.name === 'codedb_context' && args.semantic !== 'local' && args.semantic !== 'hybrid') args.semantic = 'local';
   return args;
 }
 
@@ -162,6 +176,11 @@ export async function serve(binary = process.env.CODEDB_BIN ?? '/run/current-sys
   lines.on('line', line => {
     let request;
     try { request = JSON.parse(line); } catch { output({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } }); return; }
+    // Valid JSON is not necessarily a request (#2838): a bare null (or
+    // number/string/array) reached handle(), whose request.id access
+    // threw outside its try and killed the gateway on an unhandled
+    // rejection. Refuse non-object requests in band and keep serving.
+    if (!request || typeof request !== 'object' || Array.isArray(request)) { output({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }); return; }
     const task = handle(request);
     active.add(task);
     task.finally(() => active.delete(task));

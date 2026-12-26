@@ -70,7 +70,11 @@ function title(session) {
 
 function stamp(session) {
   const value = session && (session.updated ?? session.created)
-  return typeof value === "number" && Number.isFinite(value) ? value : 0
+  // Finite is not enough (#2783): a stamp past the representable Date
+  // range (e.g. 1e20) makes toISOString() throw RangeError, crashing
+  // the candidate listing that is supposed to be the safe path. Such
+  // stamps read as unknown, like missing ones.
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? value : 0
 }
 
 function byRecent(a, b) {
@@ -270,7 +274,10 @@ function run(args, options) {
 
 async function relocate(sessionID, targetDir, sanitize) {
   const dir = await mkdtemp(join(tmpdir(), "warp-import-"))
-  const file = join(dir, `${sessionID}.json`)
+  // Fixed name, never the session id (#2783): an id containing "/" or
+  // ".." would write the export outside this temp dir, where the
+  // finally-block rm below never removes it.
+  const file = join(dir, "export.json")
   try {
     const args = ["export", sessionID]
     if (sanitize) args.push("--sanitize")
@@ -384,6 +391,14 @@ async function execute(env, args, ctx) {
   }
 
   const session = found.session
+  // A title match can land on a record with no usable id (malformed
+  // list response). Validate before any side effect (#2839): creating
+  // the workspace first and only then failing to spawn
+  // `opencode export undefined` leaves a real worktree behind for a
+  // move that could never start.
+  if (!session || typeof session.id !== "string" || !session.id) {
+    return `warp_import aborted: the matched session ("${title(session) || "(untitled)"}") has no usable id. Nothing was changed.`
+  }
   const fallbackDir = ctx.directory || ctx.worktree || env.directory
   const notes = []
 

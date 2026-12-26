@@ -21,7 +21,7 @@ It switches to the picker's workspace if needed, clicks the monitor row
 and the Share button with ydotool (calibrating ydotool's absolute-move
 scale against hyprctl cursorpos each grant), then switches back.
 """
-import json, os, subprocess, sys, time
+import json, math, os, subprocess, sys, time
 
 UID = os.getuid()
 RT = f"/run/user/{UID}"
@@ -165,17 +165,45 @@ def picker_gone(pid):
 
 def grant(picker):
     pid = picker.get("pid")
-    x, y = picker["at"]; w, h = picker["size"]
-    ws = picker.get("workspace", {}).get("id")
+    # Validate geometry before anything else (#2733): a picker with
+    # missing/short at/size used to raise here, before handled[pid]
+    # was stamped, so main() retried it every 1.2s tick forever; a
+    # zero/negative size puts the click coordinates outside the
+    # picker window -- blind clicks, the class #2092 prevents.
+    # Non-finite components (#2752) are the same class: NaN at
+    # raised in click()'s round() before handled[pid] was stamped
+    # (retry every tick), and an infinite size passed size > 0.
+    # Malformed geometry is a plain failed attempt (backoff applies),
+    # with zero input sent.
+    at, size = picker.get("at"), picker.get("size")
+    if not (isinstance(at, (list, tuple)) and len(at) == 2
+            and isinstance(size, (list, tuple)) and len(size) == 2
+            and all(isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(v)
+                    for v in (*at, *size))
+            and size[0] > 0 and size[1] > 0):
+        log(f"grant ABORT - malformed picker geometry at={at!r} "
+            f"size={size!r}; not clicking")
+        return False
+    x, y = at; w, h = size
+    # Same class for the workspace (#2832): a non-object workspace
+    # raised AttributeError on .get, and a string/float/bool id raised
+    # or misbehaved in goto_ws() -- both before handled[pid] was
+    # stamped, so main() retried every tick. Only an int id (bool is
+    # not one) is a workspace; anything else is a failed attempt.
+    ws_obj = picker.get("workspace")
+    ws = ws_obj.get("id") if isinstance(ws_obj, dict) else None
+    if not isinstance(ws, int) or isinstance(ws, bool):
+        log(f"grant ABORT - malformed picker workspace "
+            f"{picker.get('workspace')!r}; not clicking")
+        return False
     log(f"picker pid={pid} rect=({x},{y},{w}x{h}) ws={ws} - granting")
     # Never click blind (#2092): the click coordinates only make sense
     # on the picker's workspace, so both workspaces must be known and
     # any needed switch must be CONFIRMED before the first click --
     # calibrate() included, since it too sends a mousemove. Aborting
     # here sends zero clicks.
-    if ws is None:
-        log("grant ABORT - picker workspace unknown; not clicking")
-        return False
     cur = active_ws()
     if cur is None:
         log("grant ABORT - current workspace unknown; not clicking")
@@ -223,9 +251,34 @@ def grant(picker):
         log("grant WARN - ydotool switch back to workspace failed")
     return gone
 
+SUCCESS_COOLDOWN_S = 300
+FAILURE_RETRY_BASE_S = 15
+FAILURE_RETRY_MAX_S = 240
+
+
+def retry_delay(granted, failures):
+    """Seconds before a picker may be attempted again (#2544).
+
+    A successful grant keeps the full 300s cooldown. A FAILED attempt
+    used to inherit that same 300s suppression — handled[pid] was
+    stamped before grant() ran and only an unknown (None) outcome
+    removed it — so one transient ydotool/workspace/calibration
+    failure left an open picker unretried for five minutes. Failed
+    attempts now retry on a bounded exponential backoff
+    (15s, 30s, 60s, ... capped at 240s): sooner than the success
+    cooldown, never a hot loop. grant() itself still re-checks the
+    workspace and recalibrates before any click, so a retry cannot
+    click on stale conditions.
+    """
+    if granted:
+        return SUCCESS_COOLDOWN_S
+    return min(FAILURE_RETRY_BASE_S * 2 ** max(0, failures - 1),
+               FAILURE_RETRY_MAX_S)
+
+
 def main():
     log("rd-picker-autogrant started")
-    handled = {}  # pid -> timestamp of grant attempt
+    handled = {}  # pid -> (last attempt ts, consecutive failures, granted?)
     while True:
         try:
             if not os.path.exists(DISABLE) and rustdesk_connected():
@@ -234,11 +287,20 @@ def main():
                     if c.get("class") != "hyprland-share-picker":
                         continue
                     pid = c.get("pid")
-                    if pid in handled and time.time() - handled[pid] < 300:
-                        continue
-                    handled[pid] = time.time()
-                    if grant(c) is None:
+                    if pid in handled:
+                        last, failures, granted = handled[pid]
+                        if time.time() - last < retry_delay(granted, failures):
+                            continue
+                    outcome = grant(c)
+                    if outcome is None:
+                        # Unknown outcome: retry next tick (unchanged).
                         handled.pop(pid, None)
+                    elif outcome:
+                        handled[pid] = (time.time(), 0, True)
+                    else:
+                        prev = handled.get(pid)
+                        failures = (prev[1] if prev else 0) + 1
+                        handled[pid] = (time.time(), failures, False)
                 live_now = cl
                 if live_now is not None:
                     # Prune from this tick's own snapshot instead of a

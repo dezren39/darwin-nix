@@ -55,15 +55,40 @@ def suite_violations(text: str, path: str, production: dict[str, str]) -> set[st
     return violations
 
 
+# A suite may be launched through a transparent wrapper (`env bash ...`,
+# `command bash ...`, `timeout 60 bash ...`); the wrapper does not change
+# which interpreter runs the suite, so it must not hide the invocation
+# from the ordering guard (#2802).
+_SUITE_WRAPPER = (
+    r"(?:env(?:\s+(?:-[A-Za-z]+|[A-Za-z_][A-Za-z0-9_]*=\S+))*\s+"
+    r"|command(?:\s+-[A-Za-z]+)*\s+"
+    r"|timeout(?:\s+-\S+)*\s+\S+\s+)?"
+)
+
+
 def _is_suite_invocation(stripped: str) -> bool:
     return bool(
         re.match(
-            r"(?:HARNESS_CHECK=1\s+)?(?:bash|sh|zsh|python3?|bun|node)\s+(?:\S*\.test\.(?:sh|py)\b|[\"']?\$[A-Za-z_][A-Za-z0-9_]*[\"']?)",
+            r"(?:HARNESS_CHECK=1\s+)?" + _SUITE_WRAPPER
+            + r"(?:bash|sh|zsh|python3?|bun|node)\s+(?:\S*\.test\.(?:sh|py)\b|[\"']?\$[A-Za-z_][A-Za-z0-9_]*[\"']?)",
             stripped,
         )
         or (stripped.startswith("./") and ".test." in stripped)
         or re.match(r"for\s+\w+\s+in\s+[^\n]*\.test\.[^\s;]+", stripped)
     )
+
+
+_SUITE_SEARCH = re.compile(
+    # The interpreter (or ./suite, or for-loop) must sit at a command
+    # position — line start, or right after a separator/do/then — so a
+    # filename argument ending in `.sh` (e.g. `chmod u+w x.sh
+    # ./x.test.sh`) is not mistaken for an `sh` invocation.
+    r"(?:^\s*|[;|&]\s*|\(\s*|\bdo\s+|\bthen\s+)(?:HARNESS_CHECK=1\s+)?"
+    + _SUITE_WRAPPER
+    + r"(?:bash|sh|zsh|python3?|bun|node)\s+(?:\S*\.test\.(?:sh|py)\b|[\"']?\$[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?:^\s*|[;|&]\s*|\bdo\s+)\./\S*\.test\.(?:sh|py)\b"
+    r"|(?:^\s*|[;|&]\s*)for\s+\w+\s+in\s+[^\n]*?\.test\.[^\s;]+"
+)
 
 
 def _harness_check_active_for_every_suite(span: str) -> bool:
@@ -79,27 +104,57 @@ def _harness_check_active_for_every_suite(span: str) -> bool:
     #2518), so the state is tracked across the whole span. An env
     prefix on the suite invocation itself
     (`HARNESS_CHECK=1 bash ./x.test.sh`) is effective for that
-    invocation and accepted.
+    invocation and accepted. Events sharing one line apply in
+    position order (#2536): an assignment chained after a suite on
+    the same line cannot cover the suite that already ran.
     """
     active = False
     ever_active = False
     saw_suite = False
     for line in span.splitlines():
         stripped = line.strip()
-        if re.match(r"export\s+HARNESS_CHECK=1(?:\s|;|$)", stripped):
-            active = True
-            ever_active = True
+        if stripped.startswith("#"):
             continue
-        if re.match(r"unset\s+HARNESS_CHECK\b", stripped) or re.match(
-            r"(?:export\s+)?HARNESS_CHECK=(?!1(?:\s|;|$))", stripped
+        # Shell executes a line's commands left to right, so events on a
+        # shared line must apply in position order (#2536): an export
+        # chained after a suite (`bash ./x.test.sh; export
+        # HARNESS_CHECK=1`, or the `&&` form) cannot cover that suite,
+        # and a command-scoped assignment later on the line covers only
+        # its own command. Collect every state change and suite
+        # invocation on the line and replay them in order.
+        events = []
+        for match in re.finditer(r"export\s+HARNESS_CHECK=1(?:\s|;|$)", line):
+            events.append((match.start(), "on", match))
+        for match in re.finditer(
+            r"unset\s+HARNESS_CHECK\b|(?:export\s+)?HARNESS_CHECK=(?!1(?:\s|;|$))",
+            line,
         ):
-            active = False
-            continue
-        if _is_suite_invocation(stripped):
-            saw_suite = True
-            if re.search(r"\bHARNESS_CHECK=1\b", line):
+            events.append((match.start(), "off", match))
+        for match in _SUITE_SEARCH.finditer(line):
+            events.append((match.start(), "suite", match))
+        for start, kind, _match in sorted(events, key=lambda event: event[0]):
+            if kind == "on":
+                active = True
                 ever_active = True
-            if not (active or re.search(r"\bHARNESS_CHECK=1\b", line)):
+            elif kind == "off":
+                active = False
+            else:
+                saw_suite = True
+                # An env prefix on the invocation itself
+                # (`...; HARNESS_CHECK=1 bash ./x.test.sh`) is effective
+                # for that invocation only: it is part of the suite
+                # match, directly before the interpreter.
+                # The assignment may sit before the wrapper
+                # (`HARNESS_CHECK=1 env bash ...`) or inside it
+                # (`env HARNESS_CHECK=1 bash ...`); either way it is in
+                # the invocation's environment. A later assignment of
+                # any other value in the same invocation wins.
+                invocation = _match.group(0)
+                assignments = re.findall(r"HARNESS_CHECK=(\S+)", invocation)
+                prefixed = bool(assignments) and assignments[-1] == "1"
+                if active or prefixed:
+                    ever_active = True
+                    continue
                 return False
     # A span with no suite invocation keeps the old verdict: it counts
     # as covered only if check mode was activated somewhere in it.
@@ -304,6 +359,46 @@ def main() -> int:
     )
     if harness_check_violations(env_prefix_variable):
         failures.append("synthetic probe falsely flagged a HARNESS_CHECK=1 env prefix on a variable suite invocation")
+    same_line_late_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  bash ./probe.test.sh; export HARNESS_CHECK=1\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(same_line_late_export):
+        failures.append(
+            "synthetic probe did not catch HARNESS_CHECK=1 exported after a suite on the same line (#2536)"
+        )
+    same_line_late_export_and = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  bash ./probe.test.sh && export HARNESS_CHECK=1\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(same_line_late_export_and):
+        failures.append(
+            "synthetic probe did not catch HARNESS_CHECK=1 exported with && after a suite on the same line (#2536)"
+        )
+    same_line_late_scoped_assignment = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  bash ./probe.test.sh; HARNESS_CHECK=1 bash ./other.test.sh\n"
+        "  touch $out\n"
+    )
+    if not harness_check_violations(same_line_late_scoped_assignment):
+        failures.append(
+            "synthetic probe did not catch a command-scoped HARNESS_CHECK=1 assigned after an earlier suite on the same line (#2536)"
+        )
+    same_line_early_export = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  export HARNESS_CHECK=1; bash ./probe.test.sh\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(same_line_early_export):
+        failures.append(
+            "synthetic probe falsely flagged HARNESS_CHECK=1 exported before a suite on the same line (#2536)"
+        )
     reset_between_suites = (
         'pkgs.runCommandLocal "probe-tests"\n'
         "  cp $src/lib/test-harness.sh lib/\n"
@@ -316,6 +411,29 @@ def main() -> int:
     if not harness_check_violations(reset_between_suites):
         failures.append(
             "synthetic probe did not catch HARNESS_CHECK reset by unset between two suite invocations"
+        )
+    for wrapper in ("env", "command", "timeout 60"):
+        wrapped_after_reset = (
+            'pkgs.runCommandLocal "probe-tests"\n'
+            "  cp $src/lib/test-harness.sh lib/\n"
+            "  export HARNESS_CHECK=1\n"
+            "  unset HARNESS_CHECK\n"
+            f"  {wrapper} bash ./probe.test.sh\n"
+            "  touch $out\n"
+        )
+        if not harness_check_violations(wrapped_after_reset):
+            failures.append(
+                f"synthetic probe did not catch HARNESS_CHECK reset before a {wrapper}-wrapped suite invocation (#2802)"
+            )
+    env_prefixed = (
+        'pkgs.runCommandLocal "probe-tests"\n'
+        "  cp $src/lib/test-harness.sh lib/\n"
+        "  env HARNESS_CHECK=1 bash ./probe.test.sh\n"
+        "  touch $out\n"
+    )
+    if harness_check_violations(env_prefixed):
+        failures.append(
+            "synthetic probe falsely flagged an env HARNESS_CHECK=1 prefix on a suite invocation (#2802)"
         )
     multi_suite_valid = (
         'pkgs.runCommandLocal "probe-tests"\n'

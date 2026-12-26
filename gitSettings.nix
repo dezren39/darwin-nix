@@ -61,10 +61,9 @@
     editor = "vim";
     autocrlf = "input";
     bigFileThreshold = "16m";
-    # Built-in filesystem monitor daemon (git >= 2.37). Stops `git status`
-    # rescanning the whole worktree. A short-lived daemon is spawned per repo
-    # on demand and idles out again.
-    fsmonitor = true;
+    # Off (Drewry 2026-12-15): the built-in fsmonitor spawned one daemon per
+    # worktree (602 at once with many agent worktrees), driving load to ~186.
+    fsmonitor = false;
     untrackedCache = true;
   };
 

@@ -24,6 +24,32 @@ script_dir="${0:A:h}"
 cd "${script_dir}" || exit 1
 echo "entered: $script_dir"
 
+# The snapshot directory must exist before the lock loop below (#2715):
+# with .zed missing or a regular file, `mkdir ./.zed/.backup-zed.lock`
+# can never succeed, the pid file is missing too, stale-lock
+# reclamation has nothing to rename, and the unbounded wait loop spun
+# forever without backing up or erroring. Create .zed when it is
+# absent (a concurrent run may win that mkdir, which is fine); refuse
+# promptly when something non-directory sits at the path.
+# A symlinked .zed is not the snapshot directory (#2743): [[ -d ]]
+# follows the link, so the lock, temps, and published snapshot would
+# all land in the target outside the repo while the committed
+# snapshot silently stayed stale. Refuse by name, write nothing.
+if [[ -L ./.zed ]]; then
+    echo "backup-zed: ./.zed is a symlink; refusing to write the snapshot through it" >&2
+    exit 1
+fi
+if [[ ! -d ./.zed ]]; then
+    if [[ -e ./.zed || -L ./.zed ]]; then
+        echo "backup-zed: ./.zed exists but is not a directory; cannot write the snapshot there" >&2
+        exit 1
+    fi
+    mkdir ./.zed 2>/dev/null || [[ -d ./.zed ]] || {
+        echo "backup-zed: cannot create the snapshot directory ./.zed" >&2
+        exit 1
+    }
+fi
+
 # Serialize the whole snapshot generation and publish sequence. mkdir is an
 # atomic lock primitive on both macOS and Linux, unlike platform-specific
 # flock/lockf commands. A live owner keeps the lock until this process exits.
@@ -173,6 +199,15 @@ cp -f "$index_src" "$index_tmp" || {
 # byte-identical when nothing changed; pipefail makes a failed find fail
 # the pipeline, so the enumeration failure is caught here and nothing
 # publishes (the #860 guarantee, now extended to all three outputs).
+# A non-directory installed source (#2762): find on a regular file
+# with -mindepth 1 prints nothing and exits 0, so a replaced/corrupt
+# extensions/installed published an empty installed.txt as a
+# successful snapshot over the prior list. A missing directory
+# already failed via find; a non-directory fails the same way.
+if [[ ! -d "$installed_src" ]]; then
+    echo "backup-zed: cannot enumerate installed extensions: $installed_src is not a directory" >&2
+    exit 1
+fi
 find "$installed_src" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort > "$installed_tmp" || {
     echo "backup-zed: cannot enumerate installed extensions: $installed_src" >&2
     exit 1

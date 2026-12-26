@@ -1,53 +1,6 @@
-#!/usr/bin/env zsh
-
-# This script takes no arguments (#1167): any argument was silently
-# ignored and the rebuild ran anyway (git add, flake update, switch).
-# Reject the first unaccounted argument by name, with usage on stderr
-# and exit 2, before any work -- the house argument contract (#1145
-# rules 1 and 8). The complete argument list is validated before help
-# is honored (#1830): --help prints usage and exits 0 only when it is
-# the sole argument, with no side effects.
-if [[ $# -gt 0 ]]; then
-    case "$1" in
-        -h|--help)
-            if [[ $# -gt 1 ]]; then
-                echo "rebuild: unknown argument: $2" >&2; echo "Usage: rebuild.sh" >&2; exit 2
-            fi
-            echo "Usage: rebuild.sh"; exit 0 ;;
-        *) echo "rebuild: unknown argument: $1" >&2; echo "Usage: rebuild.sh" >&2; exit 2 ;;
-    esac
-fi
-
-path=("$HOME/.nix-profile/bin" "/nix/var/nix/profiles/default/bin" "/run/current-system/sw/bin" "$path[@]")
-
-# See simple-rebuild.sh: zsh's default PS4 reports the *function* name and a
-# line within it, which cannot be looked up in the file. %x:%I reports the file
-# and the line in it, in both cases.
-PS4='+%x:%I> '
-set -exuo pipefail
-
-# This script intentionally does NOT re-exec as root: it runs as the
-# user and uses sudo only for the specific steps that need it
-# (simple-rebuild.sh's reclaim_root_owned). (#2322: the commented-out
-# root re-exec / ulimit / prlimit / nix-shell / Cachix scaffolding
-# from the WSL era was removed, not kept "just in case".)
-# Get the directory of the script. `${BASH_SOURCE[0]}` does not exist under
-# this zsh shebang: with `set -u` it errored inside the command substitution,
-# script_dir came out empty and `cd ''` silently stayed in the caller's
-# directory. Same fix as simple-rebuild.sh: :A resolves symlinks (./r ->
-# rebuild.sh), :h takes the dirname.
-script_dir="${0:A:h}"
-# Git add for the script's directory
-cd "${script_dir}" || exit 1
-echo "entered: $script_dir"
-
-echo "nix flake update"
-# As you, not root. Under sudo, Nix reads root's config instead of
-# ~/.config/nix/nix.conf, so it fetched all github: inputs without the access
-# token (60 requests/hour), and it left flake.lock root-owned for
-# simple-rebuild.sh's reclaim_root_owned to chown back. Updating the lock
-# needs no privilege.
-nix --extra-experimental-features 'nix-command flakes' flake update
-
-echo "./simple-rebuild.sh"
-./simple-rebuild.sh
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:$PATH"
+exec python3 -I "$script_dir/scripts/darwin_switch.py" --repo "$script_dir" --update "$@"

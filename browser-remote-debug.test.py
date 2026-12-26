@@ -27,7 +27,10 @@ Covers:
    at the same time (barrier-synced at os.replace via a sitecustomize gate)
    both exit 0, leave a valid Local State with user-enabled = true, and
    leave no temp files behind.
-9. Browser-start race: a browser becoming live after the initial running-state
+9. Strict JSON (#2778): duplicate object keys or NaN/Infinity constants
+   fail that browser with the file byte-unchanged (no silent drop/rewrite),
+   while a healthy browser in the same run is still updated.
+10. Browser-start race: a browser becoming live after the initial running-state
    check but before final replacement leaves Local State byte-for-byte intact.
 
 Run: python3 browser-remote-debug.test.py  (exit 0 = all probes passed)
@@ -250,6 +253,22 @@ def test_running_skip_and_stale_lock_recovery(root):
     )
 
 
+def test_oversized_singleton_lock_pid_skips(root):
+    # #2722: huge numeric pid must be an unrecognized-lock SKIP at
+    # exit 0, not a FAILED browser from OverflowError/ValueError.
+    home = os.path.join(root, "bigpid")
+    chrome_ls = seed_local_state(home, CHROME_REL, '{"browser":{}}')
+    os.symlink(
+        f"{socket.gethostname()}-99999999999999999999",
+        os.path.join(home, CHROME_REL, "SingletonLock"),
+    )
+    res = run_script(home)
+    check("oversized SingletonLock pid exits 0", res.returncode == 0, res.stderr)
+    check("oversized SingletonLock pid skips Chrome", "Google Chrome: SKIP" in res.stdout, res.stdout)
+    check("oversized SingletonLock pid leaves Local State untouched",
+          open(chrome_ls).read() == '{"browser":{}}')
+
+
 def test_failure_isolation_and_symlinks(root):
     home = os.path.join(root, "failures")
     # Chrome: malformed JSON containing a secret string that must not leak.
@@ -286,6 +305,33 @@ def test_failure_isolation_and_symlinks(root):
         and json.load(open(real_edge))["edge_keep"] is True,
     )
 
+
+
+def test_strict_json_duplicates_and_constants(root):
+    home = os.path.join(root, "strict-json")
+    dup = '{"profile":{"name":"first-secret"},"profile":{"name":"second"}}'
+    chrome_ls = seed_local_state(home, CHROME_REL, dup)
+    nan = '{"profile":{"quota":NaN}}'
+    helium_ls = seed_local_state(home, HELIUM_REL, nan)
+    edge_ls = seed_local_state(home, EDGE_REL, '{"edge_keep":true}')
+
+    res = run_script(home)
+    check("strict JSON partial failure exits 1", res.returncode == 1, f"rc={res.returncode}")
+    check(
+        "strict JSON summary names both failed browsers",
+        "2 of 3 browsers not configured: Google Chrome, Helium" in res.stderr,
+        res.stderr,
+    )
+    check("duplicate-key Local State byte-unchanged", open(chrome_ls).read() == dup)
+    check("NaN Local State byte-unchanged", open(helium_ls).read() == nan)
+    check(
+        "strict JSON failure does not leak file content",
+        "first-secret" not in res.stdout + res.stderr,
+    )
+    check(
+        "healthy browser still updated beside strict failures",
+        json.load(open(edge_ls))["devtools"]["remote_debugging"]["user-enabled"] is True,
+    )
 
 def test_concurrent_writes(root):
     home = os.path.join(root, "concurrent")
@@ -389,7 +435,9 @@ def main():
         test_cli_contract(root)
         test_happy_idempotent_and_dry_run(root)
         test_running_skip_and_stale_lock_recovery(root)
+        test_oversized_singleton_lock_pid_skips(root)
         test_failure_isolation_and_symlinks(root)
+        test_strict_json_duplicates_and_constants(root)
         test_concurrent_writes(root)
         test_browser_starts_during_write_preparation(root)
 

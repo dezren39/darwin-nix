@@ -44,6 +44,11 @@ test("JSONC removes syntax, never comment or trailing-comma lookalikes in string
   }
 });
 
+test("JSONC tolerates exactly one leading UTF-8 BOM (#2779)", () => {
+  assert.deepEqual(parseJsonc("\ufeff{\"a\":1}"), { a: 1 });
+  assert.throws(() => parseJsonc("\ufeff\ufeff{\"a\":1}"), SyntaxError);
+});
+
 test("JSONC refuses unterminated comments and comments that join invalid tokens", () => {
   assert.throws(() => parseJsonc('{"a":1} /* unfinished'), /Unterminated/);
   assert.throws(() => parseJsonc('{"a":1/* separator */2}'), SyntaxError);
@@ -174,4 +179,62 @@ test("empty premise and invalid command lines cannot pass silently", (t) => {
     assert.doesNotMatch(r.stderr, /ENOENT/);
   }
   assert.equal(run("--help").status, 0);
+});
+
+test("malformed config shapes refuse by name, never crash (#2757)", (t) => {
+  const { dir, config, run } = fixture(t);
+  const shapes = [
+    "null",
+    JSON.stringify({ experimental: { model_routes: "small" } }),
+    JSON.stringify({ experimental: { model_routes: { small: null } } }),
+    JSON.stringify({
+      experimental: { model_routes: { small: { targets: [null] } } },
+    }),
+    JSON.stringify({
+      experimental: { model_routes: { small: { targets: [{ model: 7 }] } } },
+    }),
+  ];
+  for (const shape of shapes) {
+    writeFileSync(join(dir, "bad.jsonc"), shape);
+    const r = run("bad.jsonc");
+    assert.equal(r.status, 1, shape + r.stdout + r.stderr);
+    assert.match(r.stderr, /malformed config/, shape);
+    assert.doesNotMatch(r.stderr, /TypeError/, shape);
+  }
+  // The --diff side is shape-checked too.
+  writeFileSync(join(dir, "config.jsonc"), JSON.stringify(config));
+  writeFileSync(
+    join(dir, "bad.jsonc"),
+    JSON.stringify({ experimental: { model_routes: { small: null } } }),
+  );
+  const r = run("--diff", "bad.jsonc", "config.jsonc");
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /malformed config/);
+  assert.doesNotMatch(r.stderr, /TypeError/);
+});
+
+test("a leg repeated across pools keeps each occurrence's own note (#2831)", (t) => {
+  const { dir, run } = fixture(t);
+  writeFileSync(
+    join(dir, "dup.jsonc"),
+    `{
+      "model": "test/leaf",
+      "experimental": { "model_routes": {
+        "leaf": { "targets": ["test/leaf"] },
+        "small": { "targets": [
+          "opencode-route/leaf#low" // AA 10 @ 1 min
+        ] },
+        "scout": { "targets": [
+          "opencode-route/leaf#low" // AA 99 @ 9 min
+        ] }
+      } }
+    }`,
+  );
+  const r = run("dup.jsonc");
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const smallAt = r.stdout.indexOf("AA 10 @ 1 min");
+  const scoutAt = r.stdout.indexOf("AA 99 @ 9 min");
+  assert.ok(smallAt >= 0, r.stdout);
+  assert.ok(scoutAt > smallAt, r.stdout);
+  assert.equal(r.stdout.split("AA 99").length - 1, 1, r.stdout);
 });

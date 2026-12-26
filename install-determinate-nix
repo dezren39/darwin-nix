@@ -47,7 +47,23 @@ case "${1:-}" in
     exit 2
     ;;
 esac
+# The hostname itself is judged here too (#2772), mirroring adopt's
+# charset: an empty/whitespace/slash-bearing name used to pass this
+# segment, install Nix, and rewrite all three hostname keys before
+# adopt finally rejected it. An explicit name is judged before the
+# scutil lookup; the default name is judged right after it, still
+# before every side effect below.
+if (( $# == 1 )) && [[ ! "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+  echo "install-determinate-nix: invalid hostname: $1" >&2
+  install_usage >&2
+  exit 2
+fi
 host="${1:-$(scutil --get LocalHostName)}"
+if [[ ! "$host" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+  echo "install-determinate-nix: invalid hostname: $host" >&2
+  install_usage >&2
+  exit 2
+fi
 # End of parse-time validation (#1804) — everything below has side effects.
 
 url="https://install.determinate.systems/determinate-pkg/stable/Universal"

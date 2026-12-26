@@ -1042,6 +1042,48 @@ check "W: undo-of-undo recreated the symlink at the tab path" test -L "$W/out/$t
 [[ "$(readlink "$W/out/$tab_name")" == "$W/in/$tab_name" ]] \
   || fail "W: undo-of-undo symlink target differs"
 
+# ─── Scenario X (#2487): trailing newline in a filename is preserved ───────
+# The forward scan derived the basename and the resolved target through
+# command substitution, which strips trailing newlines: a file named
+# `report\n` was linked as `report` pointing at a nonexistent target,
+# and `report` + `report\n` collapsed onto one output path. The scan
+# now derives the name by prefix removal and captures resolved paths
+# with a sentinel (capture_line), so the exact bytes survive forward,
+# undo, and redo.
+X="$TMP_ROOT/x"; mkdir -p "$X/in" "$X/out" "$X/cache"
+nl_name=$'report\n'
+printf 'payload-plain\n' > "$X/in/report"
+printf 'payload-newline\n' > "$X/in/$nl_name"
+XDG_CACHE_HOME="$X/cache" bash "$SCRIPT" --input-dir "$X/in" --output-dir "$X/out" \
+  --no-input >"$X/run.log" 2>&1 || fail "X: forward run exited non-zero: $(cat "$X/run.log")"
+check "X: plain entry linked" test -L "$X/out/report"
+check "X: newline entry linked under its exact name" test -L "$X/out/$nl_name"
+check "X: newline link resolves to the payload" cmp -s "$X/out/$nl_name" <(printf 'payload-newline\n')
+check "X: plain link resolves to its own payload" cmp -s "$X/out/report" <(printf 'payload-plain\n')
+t="$(readlink "$X/out/$nl_name"; printf x)"
+[[ "$t" == "$X/in/$nl_name"$'\n'"x" ]] \
+  || fail "X: newline link target bytes differ: $(printf '%q' "$t")"
+ts_x="$(undo_ts_of "$X/cache")"
+[[ -n "$ts_x" ]] || fail "X: no undo file written"
+sleep 1
+XDG_CACHE_HOME="$X/cache" bash "$SCRIPT" --undo "$ts_x" >"$X/undo.log" 2>&1 \
+  || fail "X: undo exited non-zero: $(cat "$X/undo.log")"
+check "X: undo removed the newline link" test ! -L "$X/out/$nl_name"
+check "X: undo removed the plain link" test ! -L "$X/out/report"
+sleep 1
+ts_xu=""
+for f in "$X/cache"/symlinker/*.undo; do
+  b="$(basename "$f" .undo)"
+  [[ "$b" != "$ts_x" ]] && ts_xu="$b"
+done
+[[ -n "$ts_xu" ]] || fail "X: no undo-of-undo file written"
+XDG_CACHE_HOME="$X/cache" bash "$SCRIPT" --undo "$ts_xu" >"$X/undo2.log" 2>&1 \
+  || fail "X: undo-of-undo exited non-zero: $(cat "$X/undo2.log")"
+check "X: redo recreated the newline link" test -L "$X/out/$nl_name"
+t="$(readlink "$X/out/$nl_name"; printf x)"
+[[ "$t" == "$X/in/$nl_name"$'\n'"x" ]] \
+  || fail "X: redo link target bytes differ: $(printf '%q' "$t")"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "symlinker tests: all passed"
 harness_summary

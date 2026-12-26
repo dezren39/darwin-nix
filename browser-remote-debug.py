@@ -126,8 +126,15 @@ def browser_running_reason(user_data_dir):
             return f"SingletonLock held by host {host}"
         if not pid_str.isascii() or not pid_str.isdigit():
             return f"unrecognized SingletonLock pid ({pid_str!r})"
-        pid = int(pid_str)
-        if pid > 0 and _pid_alive(pid):
+        # Oversized pid (#2722): int() itself raises past the digit cap
+        # and os.kill raises OverflowError past C long -- both used to
+        # surface as a browser FAILED instead of this conservative
+        # unrecognized-lock skip. pid 0 is not a process either.
+        digits = pid_str.lstrip("0")
+        if not digits or len(digits) > 10 or int(digits) > 2147483647:
+            return f"unrecognized SingletonLock pid ({pid_str!r})"
+        pid = int(digits)
+        if _pid_alive(pid):
             return f"SingletonLock held by live pid {pid}"
 
     return None
@@ -153,8 +160,31 @@ def ensure_browser(name, user_data_dir):
         )
         return
 
+    # Strict JSON (#2778): plain json.load silently keeps the last of
+    # duplicate keys (the rewrite would drop the earlier values, breaking
+    # the preserve-every-other-key invariant) and accepts NaN/Infinity,
+    # which dumps would re-emit as invalid JSON for Chromium. Either is a
+    # per-browser failure with the file untouched; the duplicate key's
+    # name is file content and is not printed.
+    def _no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(
+                    "Local State contains a duplicate object key; not changed"
+                )
+            obj[key] = value
+        return obj
+
+    def _no_constants(name):
+        raise ValueError(
+            f"Local State contains the non-JSON constant {name}; not changed"
+        )
+
     with open(local_state, encoding="utf-8") as fh:
-        data = json.load(fh)
+        data = json.load(
+            fh, object_pairs_hook=_no_duplicates, parse_constant=_no_constants
+        )
     if not isinstance(data, dict):
         raise ValueError(
             f"Local State top-level value is a {type(data).__name__}, not an object; not changed"
@@ -189,7 +219,7 @@ def ensure_browser(name, user_data_dir):
 
     dest = os.path.realpath(local_state) if os.path.islink(local_state) else local_state
     dest_dir = os.path.dirname(dest)
-    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     # Unique temp file per invocation (#1880, as in mcp-clients.py
     # #1844): a deterministic sibling name collides when two
     # invocations write the same Local State concurrently (overlapping

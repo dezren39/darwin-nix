@@ -83,6 +83,38 @@ const fixtureDir = async (name, files) => {
 
 console.log("\n# tool-definitions: loading and aliases")
 
+await test("shipped search and file descriptions are concise, current v2 guidance", async () => {
+  const { readFile } = await import("node:fs/promises")
+  for (const name of ["edit", "write", "glob", "grep", "skill", "webfetch", "websearch"]) {
+    const body = await readFile(new URL(`../tool-definitions/${name}.txt`, import.meta.url), "utf8")
+    assert.ok(body.trim().length > 40, `${name}: positive control`)
+    const budget = name === "edit" ? 650 : 300
+    assert.ok(body.length <= budget, `${name}: description budget exceeded (${body.length} > ${budget})`)
+    assert.doesNotMatch(body, /\b(?:Bash tool|Task tool)\b|\{\{year\}\}|Domain filtering|live crawling|Search types/, `${name}: no unavailable fields/tools`)
+  }
+})
+
+await test("Nix wrapper roots the shipped plugin and immutable definition directory", async () => {
+  const { readFile, readdir } = await import("node:fs/promises")
+  const source = await readFile(new URL("../flake.nix", import.meta.url), "utf8")
+  const start = source.indexOf("        opencode =\n")
+  const end = source.indexOf("        # Not built here:", start)
+  assert.ok(start >= 0 && end > start, "nonempty real wrapper declaration is the premise")
+  const wrapper = source.slice(start, end)
+  // Oracle: the activation contract requires these Nix source paths, not a
+  // mutable HOME checkout. The full deploy then checks the realized artifacts.
+  assert.match(wrapper, /--set TOOL_DEFINITIONS_DIR "\$\{\.\/tool-definitions\}"/)
+  assert.match(wrapper, /ln -s "\$\{\.\/plugins\/tool-definitions\.ts\}" "\$out\/libexec\/opencode-tool-definitions\.ts"/)
+  assert.doesNotMatch(wrapper, /TOOL_DEFINITIONS_DIR[^\n]*(?:HOME|\.config)/)
+  const expected = ["edit", "glob", "grep", "mcpx_discover", "mcpx_exec", "mcpx_project", "mcpx_retract", "question", "shell", "skill", "subagent", "todowrite", "webfetch", "websearch", "write"]
+  const directory = new URL("../tool-definitions/", import.meta.url)
+  const files = (await readdir(directory)).filter(name => name.endsWith(".txt")).sort()
+  assert.deepEqual(files, expected.map(name => `${name}.txt`), "exact approved 15-file description set")
+  for (const name of files) assert.ok((await readFile(new URL(name, directory), "utf8")).trim().length > 0, `${name}: nonempty`)
+  const plugin = await readFile(new URL("./tool-definitions.ts", import.meta.url), "utf8")
+  assert.match(plugin, /process\.env\.TOOL_DEFINITIONS_DIR/)
+})
+
 await test("stale v1 shell/subagent descriptions never replace upstream v2 tools", async () => {
   const dir = await fixtureDir("stale-v1", [
     ["bash.txt", "${intro}\nOS: ${os}"],
@@ -112,7 +144,7 @@ await test("v2-named files also reject stale templates and legacy task fields", 
   const plugin = await loadPlugin(dir)
   const { ctx, rec } = makeCtx()
   const warns = await captureWarns(async () => plugin.setup(ctx))
-  assert.equal(rec.transforms, 0)
+  assert.equal(rec.transforms, 1)
   assert.equal(rec.hooks.size, 0)
   assert.equal(warns.length, 2)
 })
@@ -134,6 +166,24 @@ await test("v1 alias files map to v2 ids; plain files keep their id; bodies untr
   assert.equal(rec.updates.has("bash"), false)
   assert.equal(rec.updates.has("task"), false)
   assert.deepEqual([...rec.hooks.keys()].sort(), ["compaction", "context", "generate"])
+})
+
+await test("reapply restores the body when a tool entry has no string description (#2795)", async () => {
+  const dir = await fixtureDir("reapply-nodesc", [["edit.txt", "EDIT BODY"]])
+  const plugin = await loadPlugin(dir)
+  const { ctx, rec } = makeCtx()
+  await plugin.setup(ctx)
+  for (const hook of rec.hooks.values()) {
+    for (const description of [undefined, null, 42]) {
+      const event = { tools: { edit: { description } } }
+      hook(event)
+      assert.equal(event.tools.edit.description, "EDIT BODY")
+    }
+    // Positive control: an already-applied body with appended text is left alone.
+    const applied = { tools: { edit: { description: "EDIT BODY plus appended list" } } }
+    hook(applied)
+    assert.equal(applied.tools.edit.description, "EDIT BODY plus appended list")
+  }
 })
 
 await test("v2 file beats its v1 alias — alias written first", async () => {
@@ -172,21 +222,22 @@ await test("whitespace-only files and non-.txt files are skipped", async () => {
   assert.deepEqual([...rec.updates.keys()], ["edit"])
 })
 
-await test("a dir with no usable definitions registers nothing and does not throw", async () => {
+await test("a dir with no usable definitions still registers the unpinning transform and does not throw", async () => {
   const dir = await fixtureDir("empty", [["shell.txt", "\n"]])
   const plugin = await loadPlugin(dir)
   const { ctx, rec } = makeCtx()
   await plugin.setup(ctx)
-  assert.equal(rec.transforms, 0)
+  assert.equal(rec.transforms, 1)
   assert.equal(rec.hooks.size, 0)
+  assert.equal(rec.updates.size, 0)
 })
 
-await test("missing definitions dir registers nothing and does not throw", async () => {
+await test("missing definitions dir still registers the unpinning transform and does not throw", async () => {
   const plugin = await loadPlugin(join(ROOT, "does-not-exist"))
   const { ctx, rec } = makeCtx()
   const warns = await captureWarns(async () => plugin.setup(ctx))
   assert.deepEqual(warns, [], "missing-directory case stays silent")
-  assert.equal(rec.transforms, 0)
+  assert.equal(rec.transforms, 1)
   assert.equal(rec.hooks.size, 0)
   assert.equal(rec.updates.size, 0)
 })
@@ -223,6 +274,98 @@ await test("a directory named *.txt is skipped; its valid neighbours still load 
   assert.equal(rec.updates.get("zzz"), "ZZZ BODY")
   assert.equal(rec.updates.has("mid"), false)
   assert.equal(rec.updates.size, 2)
+})
+
+await test("messaging and web lookup schemas are loaded on demand, not removed", async () => {
+  const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
+  assert.ok(SEARCH_ONLY.includes("comms_msg"), "messaging lookup replaces unconditional full-signature preload")
+  for (const id of ["webfetch", "websearch"]) assert.ok(NATIVE_TO_SEARCH.includes(id), `${id}: searchable Code Mode entry`)
+  for (const id of ["shell", "read", "edit", "write", "patch", "openchamber_render", "openchamber_secret"]) {
+    assert.equal(NATIVE_TO_SEARCH.includes(id), false, `${id}: retain model file/UI tool policy`)
+  }
+})
+
+await test("search-only tools retain schemas, executors, namespace, idempotence and permission", async () => {
+  const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
+  const all = [...SEARCH_ONLY, ...NATIVE_TO_SEARCH]
+  const dir = await fixtureDir("visibility", [["skill.txt", "LOAD SKILL BODY"]])
+  const plugin = await loadPlugin(dir)
+  const execute = () => "oracle"
+  const tools = new Map(all.map(id => [id, { description: "original", input: { type: "object" }, execute,
+    options: { namespace: "comms", codemode: { pinned: true, idempotent: true }, permission: "edit" } }]))
+  tools.set("shell", { options: { codemode: false } })
+  const original = new Map([...tools].map(([id, tool]) => [id, { ...tool, options: structuredClone(tool.options) }]))
+  await plugin.setup({ tool: { transform: async fn => fn({ get: id => tools.get(id), update: (id, fn) => {
+    if (tools.has(id)) fn(tools.get(id))
+  } }) }, session: { hook: async () => {} } })
+  for (const id of all) {
+    const tool = tools.get(id), old = original.get(id)
+    assert.equal(tool.options.codemode.pinned, false)
+    assert.equal(tool.options.pinned, false)
+    assert.equal(tool.input, old.input)
+    assert.equal(tool.execute, old.execute)
+    for (const field of ["namespace", "permission"]) assert.equal(tool.options[field], old.options[field])
+    assert.equal(tool.options.codemode.idempotent, true)
+  }
+  assert.deepEqual(tools.get("shell"), original.get("shell"), "core terminal tool remains native")
+})
+
+await test("search-only tools stay unpinned with an empty overrides directory (#2564)", async () => {
+  const { SEARCH_ONLY, NATIVE_TO_SEARCH } = await import("./tool-definitions.ts")
+  const all = [...SEARCH_ONLY, ...NATIVE_TO_SEARCH]
+  const dir = await fixtureDir("visibility-empty", [])
+  const plugin = await loadPlugin(dir)
+  const execute = () => "oracle"
+  const tools = new Map(all.map(id => [id, { description: "original", input: { type: "object" }, execute,
+    options: { namespace: "comms", codemode: { pinned: true, idempotent: true }, permission: "edit" } }]))
+  tools.set("shell", { options: { codemode: false } })
+  const original = new Map([...tools].map(([id, tool]) => [id, { ...tool, options: structuredClone(tool.options) }]))
+  await plugin.setup({ tool: { transform: async fn => fn({ get: id => tools.get(id), update: (id, fn) => {
+    if (tools.has(id)) fn(tools.get(id))
+  } }) }, session: { hook: async () => {} } })
+  for (const id of all) {
+    const tool = tools.get(id), old = original.get(id)
+    assert.equal(tool.options.codemode.pinned, false, `${id} codemode unpinned`)
+    assert.equal(tool.options.pinned, false, `${id} unpinned`)
+    assert.equal(tool.description, "original", `${id} description untouched`)
+    assert.equal(tool.input, old.input)
+    assert.equal(tool.execute, old.execute)
+  }
+  assert.deepEqual(tools.get("shell"), original.get("shell"), "core terminal tool remains native")
+})
+
+await test("missing or empty skill descriptions are not promoted into default triggers", async () => {
+  for (const description of [undefined, "", "  "]) {
+    const skill = { id: "plan-tracking", description, content: "complete workflow", path: "/skills/plan-tracking/SKILL.md", autoinvoke: true }
+    const original = structuredClone(skill)
+    const dir = await fixtureDir(`hidden-skill-${importSeq}`, [["skill.txt", "LOAD SKILL BODY"]])
+    const plugin = await loadPlugin(dir)
+    const { ctx } = makeCtx()
+    ctx.skill = { transform: async fn => fn({ get: id => id === skill.id ? skill : undefined, update: (id, fn) => fn(skill) }) }
+    await plugin.setup(ctx)
+    assert.deepEqual(skill, original, "a trigger rewrite must not advertise a previously empty/missing description")
+  }
+})
+
+await test("compact skill triggers preserve bodies, paths and explicit invocation", async () => {
+  const { SKILL_DESCRIPTIONS } = await import("./tool-definitions.ts")
+  assert.ok(Object.keys(SKILL_DESCRIPTIONS).length >= 15, "positive control: shipped inventory")
+  const skills = new Map(Object.keys(SKILL_DESCRIPTIONS).map(id => [id, { id, description: "long trigger",
+    content: "complete unchanged workflow", path: `/skills/${id}/SKILL.md`, autoinvoke: true }]))
+  const original = structuredClone(skills)
+  const dir = await fixtureDir("skills", [["skill.txt", "LOAD SKILL BODY"]])
+  const plugin = await loadPlugin(dir)
+  const { ctx } = makeCtx()
+  ctx.skill = { transform: async fn => fn({ get: id => skills.get(id), update: (id, fn) => fn(skills.get(id)) }) }
+  await plugin.setup(ctx)
+  for (const [id, skill] of skills) {
+    assert.ok(skill.description.length <= 160, `${id}: compact trigger budget`)
+    assert.deepEqual({ ...skill, description: "long trigger" }, original.get(id), `${id}: only description changes`)
+  }
+  for (const [id, terms] of Object.entries({ opencode: ["V1-to-V2", "SDK/API"], "voice-transform-design": ["Wispr", "dictionary"],
+    "routing-config": ["weights", "budgets"], "stage-goals": ["design", "implementation"], "skill-writer": ["Codex", "trigger"] })) {
+    for (const term of terms) assert.ok(skills.get(id).description.includes(term), `${id}: trigger ${term}`)
+  }
 })
 
 console.log("\n# tool-definitions: session reapply hooks")
@@ -285,6 +428,24 @@ await test("reapply ignores tools that are absent from the event", async () => {
   hook({ tools: {} })
   hook({})
   hook({ tools: { other: { description: "untouched" } } })
+})
+
+await test("empty TOOL_DEFINITIONS_DIR falls back to the default dir (#2833)", async () => {
+  const home = join(ROOT, "empty-env-home")
+  const defs = join(home, ".config", "nix", "tool-definitions")
+  await mkdir(defs, { recursive: true })
+  await writeFile(join(defs, "shell.txt"), "DEFAULT DIR SHELL BODY")
+  const prevHome = process.env.HOME
+  process.env.HOME = home
+  try {
+    const plugin = await loadPlugin("")
+    const { ctx, rec } = makeCtx()
+    await plugin.setup(ctx)
+    assert.equal(rec.updates.get("shell"), "DEFAULT DIR SHELL BODY")
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+  }
 })
 
 await rm(ROOT, { recursive: true, force: true })

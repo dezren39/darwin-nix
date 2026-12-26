@@ -179,12 +179,48 @@ list_hosts() {
   ' "$flake"
 }
 
+# Serialize the check/read/insert/replace transaction (#2535): the
+# rename below is atomic, but without a lock two concurrent invocations
+# for different hosts both snapshot the same original flake and the
+# later rename silently drops the other host while both report success.
+# mkdir is the portable lock primitive (no flock on macOS); the lock
+# lives beside the write target so symlinked --flake invocations
+# contend on the same lock. Dry-run never writes, so it never locks.
+lockdir=""
+release_lock() {
+  if [[ -n "$lockdir" ]]; then
+    rm -rf "$lockdir"
+    lockdir=""
+  fi
+}
+if (( ! dry_run )); then
+  lockdir="${write_flake}.adopt.lock"
+  lock_tries=0
+  until mkdir "$lockdir" 2>/dev/null; do
+    lock_tries=$((lock_tries + 1))
+    if (( lock_tries > 300 )); then
+      echo "adopt: timed out waiting for the adopt lock at $lockdir (another adopt still running? remove the directory if it is stale)" >&2
+      lockdir=""
+      exit 1
+    fi
+    sleep 0.1
+  done
+  trap release_lock EXIT
+fi
+
 for existing in $(list_hosts); do
   if [[ "$existing" == "$host" ]]; then
     echo "adopt: $host is already a host in $flake; nothing to do"
     exit 0
   fi
 done
+
+# The hosts map must exist for either run (#2734): without this check
+# --dry-run printed "would add" and exited 0 for a flake the real run
+# then refused ("no 'hosts = {' map found"), green-lighting an edit
+# that cannot land. Dry-run and real run must agree.
+grep -q '^    hosts = {$' "$flake" ||
+  { echo "adopt: no 'hosts = {' map found in $flake" >&2; exit 1; }
 
 block="$(make_block "$template" "$host")"
 
@@ -196,7 +232,7 @@ fi
 
 tmp="$(mktemp "${write_flake}.adopt.XXXXXX")"
 blockfile="$(mktemp "${write_flake}.adopt-block.XXXXXX")"
-trap 'rm -f "$tmp" "$blockfile"' EXIT
+trap 'rm -f "$tmp" "$blockfile"; release_lock' EXIT
 printf '%s\n' "$block" >"$blockfile"
 # The block reaches awk through a file, never a -v assignment: macOS awk
 # (BWK) rejects a literal newline in a -v value ("newline in string"), so
@@ -204,7 +240,10 @@ printf '%s\n' "$block" >"$blockfile"
 # then misreported that as a missing hosts map (#1074). GNU awk and mawk
 # accept multiline -v, which is why Linux testing missed it.
 awk -v blockfile="$blockfile" '
-  /^    hosts = [{]$/ {
+  # First hosts map only (#2754): list_hosts reads the first map, so
+  # inserting after every same-indent "hosts = {" added the host to
+  # maps adopt never inspected.
+  !done && /^    hosts = [{]$/ {
     print
     while ((getline line < blockfile) > 0) print line
     close(blockfile)
@@ -217,6 +256,7 @@ awk -v blockfile="$blockfile" '
 chmod "$orig_mode" "$tmp"
 mv "$tmp" "$write_flake"
 trap - EXIT
+release_lock
 rm -f "$blockfile"
 
 # No nixfmt pass: the inserted block is written in nixfmt style already, and

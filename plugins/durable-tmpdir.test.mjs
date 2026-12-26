@@ -5,7 +5,7 @@
 // never touched.
 
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { chmodSync, existsSync, statSync } from "node:fs"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -41,6 +41,7 @@ await test("setup creates the durable dir and registers create.before", async ()
   const ctx = { shell: { hook: async (name, fn) => hooks.set(name, fn) } }
   await plugin.setup(ctx)
   assert.equal(existsSync(DURABLE), true)
+  assert.equal(statSync(DURABLE).mode & 0o777, 0o700, "created private (#2827)")
   assert.deepEqual([...hooks.keys()], ["create.before"])
 
   const input = { env: {} }
@@ -92,6 +93,58 @@ await test("mkdir failure warns and registers no hook, so the inherited temp dir
   } finally {
     process.env.HOME = FAKE_HOME
     await rm(POISONED_HOME, { recursive: true, force: true })
+  }
+})
+
+await test("unset/empty/relative HOME warns and registers no hook (#2793)", async () => {
+  // Before the fix, unset HOME interpolated as the relative path
+  // "undefined/.local/share/opencode/tmp", created under the cwd and
+  // exported as TMPDIR. Each bad HOME must fail closed instead.
+  for (const [label, home] of [["unset", undefined], ["empty", ""], ["relative", "relative-home"]]) {
+    if (home === undefined) delete process.env.HOME
+    else process.env.HOME = home
+    try {
+      const { default: badPlugin } = await import(`./durable-tmpdir.ts?bad-home-${label}-2793`)
+      const warnings = []
+      const origWarn = console.warn
+      console.warn = (...args) => warnings.push(args.join(" "))
+      const hooks = new Map()
+      const ctx = { shell: { hook: async (name, fn) => hooks.set(name, fn) } }
+      try {
+        await badPlugin.setup(ctx)
+      } finally {
+        console.warn = origWarn
+      }
+      assert.deepEqual([...hooks.keys()], [], label)
+      assert.equal(warnings.length, 1, label)
+      assert.match(warnings[0], /durable-tmpdir: HOME is /, label)
+    } finally {
+      process.env.HOME = FAKE_HOME
+    }
+  }
+  assert.equal(existsSync(join(process.cwd(), "undefined")), false, "no cwd-relative undefined/ temp dir")
+  assert.equal(existsSync(join(process.cwd(), "relative-home")), false, "no cwd-relative HOME temp dir")
+})
+
+await test("group/other-writable durable dir is tightened to 0700 before export (#2827)", async () => {
+  chmodSync(DURABLE, 0o777)
+  try {
+    const { default: laxPlugin } = await import("./durable-tmpdir.ts?lax-mode-2827")
+    const warnings = []
+    const origWarn = console.warn
+    console.warn = (...args) => warnings.push(args.join(" "))
+    const hooks = new Map()
+    const ctx = { shell: { hook: async (name, fn) => hooks.set(name, fn) } }
+    try {
+      await laxPlugin.setup(ctx)
+    } finally {
+      console.warn = origWarn
+    }
+    assert.deepEqual([...hooks.keys()], ["create.before"])
+    assert.equal(warnings.length, 0)
+    assert.equal(statSync(DURABLE).mode & 0o777, 0o700)
+  } finally {
+    chmodSync(DURABLE, 0o700)
   }
 })
 

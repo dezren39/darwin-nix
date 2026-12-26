@@ -206,6 +206,35 @@ def main():
                 f"(stderr={result.stderr!r})",
             )
 
+        # Empty/whitespace entry version (#2854): malformed input,
+        # exit 2 naming package-lock.json and the entry -- it used to
+        # compare unequal to bun.lock and exit 1 as drift with the
+        # regenerate remedy. The bun side rejects whitespace versions
+        # the same way (#2765).
+        for name, value in (("empty", ""), ("blank", " "),
+                            ("padded", " 1.0.0 ")):
+            d = os.path.join(tmp, f"blank-version-{name}")
+            seed_package(d)
+            write(
+                os.path.join(d, "package-lock.json"),
+                json.dumps(
+                    {"packages": {
+                        "node_modules/example-dep": {"version": value}}}
+                ),
+            )
+            result = run(d)
+            expect_invocation_error(
+                f"blank entry version ({name})", result,
+                os.path.join("package-lock.json"),
+            )
+            check(
+                f"blank entry version ({name}) names the entry, no drift advice",
+                "node_modules/example-dep" in result.stderr
+                and "Regenerate" not in result.stderr
+                and "out of sync" not in result.stderr,
+                f"(stderr={result.stderr!r})",
+            )
+
         # Non-UTF-8 package files (#1210): exit 2 naming the corrupt
         # file and noting it is not valid UTF-8, no traceback -- the
         # pre-fix error carried only a byte position, naming no file.
@@ -290,6 +319,126 @@ def main():
             result.returncode == 1
             and "lockfiles out of sync" in result.stderr,
             f"(rc={result.returncode}, stderr={result.stderr!r})",
+        )
+
+        # optionalDependencies are compared too (#2717): both lockfiles
+        # resolve them, so an optional-only desync is drift (exit 1),
+        # an optional-only sync counts in the agreement total, and a
+        # wrong-shaped optionalDependencies field is exit 2 like the
+        # other dependency fields.
+        def seed_optional(dirpath, bun_version):
+            os.makedirs(dirpath, exist_ok=True)
+            write(
+                os.path.join(dirpath, "package.json"),
+                json.dumps(
+                    {"optionalDependencies": {"example-dep": "^1.0.0"}}
+                ),
+            )
+            write(
+                os.path.join(dirpath, "package-lock.json"),
+                json.dumps(
+                    {"packages": {
+                        "node_modules/example-dep": {"version": "1.0.0"}}}
+                ),
+            )
+            write(
+                os.path.join(dirpath, "bun.lock"),
+                '"example-dep": ["example-dep@%s", "", {}, "sha512-x"]'
+                % bun_version,
+            )
+
+        optional_desynced = os.path.join(tmp, "optional-desynced")
+        seed_optional(optional_desynced, "2.0.0")
+        result = run(optional_desynced)
+        check(
+            "optional-only desync exits 1",
+            result.returncode == 1
+            and "example-dep" in result.stderr
+            and "lockfiles out of sync" in result.stderr,
+            f"(rc={result.returncode}, stderr={result.stderr!r})",
+        )
+
+        optional_synced = os.path.join(tmp, "optional-synced")
+        seed_optional(optional_synced, "1.0.0")
+        result = run(optional_synced)
+        check(
+            "optional-only sync exits 0 and counts the dependency",
+            result.returncode == 0
+            and "1 dependencies agree" in result.stdout,
+            f"(rc={result.returncode}, stdout={result.stdout!r})",
+        )
+
+        optional_wrong_shape = os.path.join(tmp, "optional-wrong-shape")
+        seed_optional(optional_wrong_shape, "1.0.0")
+        write(
+            os.path.join(optional_wrong_shape, "package.json"),
+            json.dumps({"optionalDependencies": []}),
+        )
+        expect_invocation_error(
+            "package.json optionalDependencies is a list",
+            run(optional_wrong_shape),
+            os.path.join("package.json"),
+        )
+
+        # Inner-name mismatch (#2765): "example-dep" resolving
+        # "other-dep@1.0.0" contains no example-dep resolution, but
+        # the old extraction reported 1.0.0 and printed in sync.
+        # Malformed: exit 2 naming bun.lock, never exit 0 or 1.
+        inner_mismatch = os.path.join(tmp, "inner-mismatch")
+        seed_package(inner_mismatch)
+        write(
+            os.path.join(inner_mismatch, "bun.lock"),
+            '"example-dep": ["other-dep@1.0.0", "", {}, "sha512-x"]',
+        )
+        expect_invocation_error(
+            "bun.lock inner name mismatch",
+            run(inner_mismatch),
+            os.path.join(inner_mismatch, "bun.lock"),
+        )
+
+        # Duplicate keys with conflicting versions (#2765):
+        # first-wins hid the second entry; malformed, exit 2.
+        duplicate_conflict = os.path.join(tmp, "duplicate-conflict")
+        seed_package(duplicate_conflict)
+        write(
+            os.path.join(duplicate_conflict, "bun.lock"),
+            '"example-dep": ["example-dep@1.0.0", "", {}, "sha512-x"],\n'
+            '"example-dep": ["example-dep@2.0.0", "", {}, "sha512-y"]',
+        )
+        expect_invocation_error(
+            "bun.lock duplicate conflicting entries",
+            run(duplicate_conflict),
+            os.path.join(duplicate_conflict, "bun.lock"),
+        )
+
+        # Duplicate JSON keys (#2790): plain json.loads last-wins, so a
+        # duplicated "version" in package-lock.json read as the second
+        # value and printed in sync; a duplicated "dependencies"
+        # block in package.json hid the first block. Malformed:
+        # exit 2 naming the file, never exit 0 or 1.
+        dup_lock = os.path.join(tmp, "dup-lock-key")
+        seed_package(dup_lock)
+        write(
+            os.path.join(dup_lock, "package-lock.json"),
+            '{"packages": {"node_modules/example-dep":'
+            ' {"version": "2.0.0", "version": "1.0.0"}}}',
+        )
+        expect_invocation_error(
+            "package-lock.json duplicate version key",
+            run(dup_lock),
+            os.path.join(dup_lock, "package-lock.json"),
+        )
+        dup_pkg = os.path.join(tmp, "dup-package-key")
+        seed_package(dup_pkg)
+        write(
+            os.path.join(dup_pkg, "package.json"),
+            '{"dependencies": {"hidden-dep": "^1.0.0"},'
+            ' "dependencies": {"example-dep": "^1.0.0"}}',
+        )
+        expect_invocation_error(
+            "package.json duplicate dependencies key",
+            run(dup_pkg),
+            os.path.join(dup_pkg, "package.json"),
         )
 
     # Baselines on the real tree: no-arg and single-dir calls exit 0.

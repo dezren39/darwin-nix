@@ -83,7 +83,7 @@ of the routing against the live file. Weakest and fastest first:
 | Subagent            | a bounded task whose answer you need back                                          | `subagent` tool with `agent` (`explore` to search and read, `general` for the rest), `model`, `description`, `prompt` |
 | Background subagent | the same, while you do other work                                                  | add `background: true`; its result arrives as a new turn                                                              |
 | Separate session    | a workstream with its own branch, PR or fan-out, or a life longer than a few turns | OpenChamber `session.create`, below                                                                                   |
-| Scheduled session   | a check that recurs                                                                | `openchamber schedule create --dir <repo> --name <n> --prompt <p> --model opencode-route/small --cron '<expr>'`       |
+| Scheduled session   | a check that recurs                                                                | `openchamber schedule create --dir <repo> --name <n> --prompt <p> --model github-copilot/gpt-6.1-terra --cron '<expr>'` |
 
 **Subagents.** `stopPolicy` decides what interrupting you does to a background child: `independent`
 (the default) keeps it running, `cascade` stops it with you, and `detached` survives even a cascading
@@ -108,7 +108,8 @@ await tools.openchamber({
   action: "session.create",
   parameters: {
     prompt: "<the brief>",
-    model: "opencode-route/summit",
+    model: "github-copilot/claude-opus-5.5",
+    variant: "high",
     worktree: "billing-api", // a new worktree under ~/.local/share/opencode/worktree/<project>/
     branch: "feat/billing-api",
     ownWork: true, // nests under you; each answer it ends a turn with comes back to you
@@ -121,7 +122,7 @@ await tools.openchamber({
 - `subagentPolicy: { models: [...] }` limits which models its own subsessions may run.
 - Without `tools.openchamber`, the shell does the same: `openchamber session create --dir <repo>
 --worktree <name> --branch <branch> --json`, then `openchamber session send --session <id> --dir
-<its directory> --prompt "<brief>" --model opencode-route/workhorse`; `openchamber session status`
+<its directory> --prompt "<brief>" --model github-copilot/gpt-6.2-sol`; `openchamber session status`
   and `openchamber session messages --last-assistant` read it back.
 - The CLI fallback does not expose `ownWork` or automatic parent-result delivery. Keep its returned
   session ID and supervise it explicitly; do not claim it is nested or will notify you automatically.

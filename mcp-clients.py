@@ -87,6 +87,32 @@ def write(path, text, what):
                 pass
 
 
+def _strict_json_loads(text):
+    """json.loads that refuses duplicate keys and NaN/Infinity (#2784).
+
+    Plain json.load resolves duplicate keys last-key-wins: a file with
+    two mcpServers keys whose last is already mcpx-only would pass
+    enforcement while the earlier foreign block stays in the file, and
+    a rewrite silently drops earlier duplicates of any name. It also
+    accepts NaN/Infinity, which the rewrite re-emits as invalid JSON.
+    Both are malformed client config (#906 per-client failure, file
+    unchanged), mirroring the Zed duplicate-key rule (#1749).
+    """
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}; not changed")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise ValueError(f"non-finite constant {name}; not changed")
+
+    return json.loads(text, object_pairs_hook=no_duplicates, parse_constant=no_constants)
+
+
 def json_client(path, entry):
     """A JSON file whose top-level mcpServers holds the servers (Copilot CLI, Claude Code)."""
     # #1591: lexists, not exists — a dangling symlink is a present but
@@ -96,7 +122,7 @@ def json_client(path, entry):
     if not os.path.lexists(path):
         return
     with open(path) as fh:
-        data = json.load(fh)
+        data = _strict_json_loads(fh.read())
     if not isinstance(data, dict):
         # Valid JSON, wrong shape (#1570): the document itself is not
         # an object, so data.get would raise a raw AttributeError that
@@ -118,7 +144,7 @@ def json_client(path, entry):
         return
     removed = sorted(set(servers or {}) - {"mcpx"})
     data["mcpServers"] = want
-    write(path, json.dumps(data, indent=2) + "\n", f"mcpServers = mcpx only (removed: {', '.join(removed) or 'none'})")
+    write(path, json.dumps(data, indent=2, allow_nan=False) + "\n", f"mcpServers = mcpx only (removed: {', '.join(removed) or 'none'})")
 
 
 def _split_dotted(name):

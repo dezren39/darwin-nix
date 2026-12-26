@@ -11,6 +11,8 @@
 #                   GITHUB_OUTPUT gets task_id / session_id /
 #                   issue_number / issue_url (the Summarize step's keys)
 #   non-2xx      -> exit 1, error names the HTTP code
+#   claimed 409  -> exit 0 only for the exact concurrent-claim response,
+#                   with task_id and dispatch_state=already_claimed
 #   prompt fetch -> exit 1, error names the task and URL
 #   empty prompt -> exit 1, error says the prompt is empty
 #   digest wrong -> exit 1, error says SHA-256 verification failed,
@@ -156,6 +158,7 @@ grep -qx 'session_id=S-1' "$work/github-output"; check "output session_id" "$?"
 grep -qx 'issue_number=42' "$work/github-output"; check "output issue_number" "$?"
 grep -qx 'issue_url=https://github.com/dezren39/darwin-nix/issues/42' "$work/github-output"
 check "output issue_url derived from repo + number" "$?"
+grep -qx 'dispatch_state=launched' "$work/github-output"; check "successful launch reports its dispatch state" "$?"
 [ "$(jq -r .repo "$work/payload.json")" = "dezren39/darwin-nix" ]; check "payload repo" "$?"
 [ "$(jq -r .title "$work/payload.json")" = "Scheduled Bolt — dezren39/darwin-nix" ]
 check "payload title is Scheduled <Capitalized task> — <repo>" "$?"
@@ -168,6 +171,21 @@ rc=$(run_launch STUB_HTTP_CODE=500 STUB_RESPONSE_BODY='{"error":"boom"}')
 grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 500)' "$work/err"
 check "non-2xx error names the HTTP code" "$?"
 [ "$(cat "$work/dispatch-count")" -eq 1 ]; check "permanent HTTP error fails fast" "$?"
+
+# --- concurrent queue claim is a successful handoff -------------------------
+rc=$(run_launch STUB_HTTP_CODE=409 STUB_RESPONSE_BODY='{"task_id":29557,"error":"task 29557 is no longer queued; another worker holds it"}')
+[ "$rc" -eq 0 ]; check "409 for a task claimed by another worker exits 0" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 1 ]; check "concurrent claim is not retried" "$?"
+grep -qx 'task_id=29557' "$work/github-output"; check "concurrent claim preserves task_id" "$?"
+grep -qx 'session_id=' "$work/github-output"; check "concurrent claim leaves session_id empty" "$?"
+grep -qx 'dispatch_state=already_claimed' "$work/github-output"
+check "concurrent claim reports its distinct dispatch state" "$?"
+
+rc=$(run_launch STUB_HTTP_CODE=409 STUB_RESPONSE_BODY='{"task_id":29557,"error":"conflict"}')
+[ "$rc" -eq 1 ]; check "unrecognized 409 remains a failure" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 1 ]; check "unrecognized 409 fails fast" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 409)' "$work/err"
+check "unrecognized 409 preserves the HTTP error" "$?"
 
 # --- transient gateway retry --------------------------------------------------
 rc=$(run_launch STUB_TRANSIENT_FAILURES=1 STUB_TRANSIENT_HTTP_CODE=502)

@@ -60,7 +60,7 @@ let
   home = config.users.users.${user}.home;
   db = "${home}/.local/share/opencode/opencode.db";
   oneDrive = "${home}/Library/CloudStorage/OneDrive-Vertex,Inc";
-  offsiteRoot = "${oneDrive}/opencode-backup";
+  offsiteRoot = config.services.opencode.backup.offsiteRoot;
   logDir = "${home}/Library/Logs";
 
   selectedOpencode =
@@ -327,6 +327,14 @@ let
       '';
 in
 {
+  # Independent hosts sharing a cloud account must not share replica files or
+  # prune each other's archives. Preserve the existing primary-host default.
+  options.services.opencode.backup.offsiteRoot = lib.mkOption {
+    type = lib.types.str;
+    default = "${oneDrive}/opencode-backup";
+    description = "Host-specific OneDrive directory for database archives and the optional Litestream replica.";
+  };
+
   options.services.opencode.litestream.enable = lib.mkEnableOption ''
     continuous Litestream WAL replication for the live OpenCode database
     (default false; decouples app deploys from Litestream capacity and

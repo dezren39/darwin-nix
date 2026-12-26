@@ -208,6 +208,45 @@ grep -qF 'display:none!important;height:0!important' "$CSS" \
 grep -qF 'HEADER_HEIGHT=0' "$JS" \
   && echo "ok: apostrophe path Patch 5 applied" || fail "apostrophe path Patch 5 not in JS"
 
+# ─── Symlinked workbench file: refuse, link and target untouched (#2750) ─
+APP="$TMP_ROOT/Visual Studio Code - Insiders.app"
+WB="$APP/Contents/Resources/app/out/vs/workbench"
+CSS="$WB/workbench.desktop.main.css"
+JS="$WB/workbench.desktop.main.js"
+make_fixture
+mv "$CSS" "$TMP_ROOT/css-target.css"
+ln -s "$TMP_ROOT/css-target.css" "$CSS"
+CSS_SUM="$(sha256sum "$TMP_ROOT/css-target.css")"; JS_SUM="$(sha256sum "$JS")"
+run_patch
+[ "$STATUS" -eq 1 ] || fail "symlinked-CSS run exited $STATUS (want 1; got: $OUT)"
+case "$OUT" in
+  *"is a symlink, refusing to patch"*) echo "ok: symlinked CSS refused by name" ;;
+  *) fail "symlinked-CSS output did not name the refusal (got: $OUT)" ;;
+esac
+[ -L "$CSS" ] && echo "ok: symlinked CSS link survives" \
+  || fail "symlinked CSS was replaced by a regular file"
+[ "$(sha256sum "$TMP_ROOT/css-target.css")" = "$CSS_SUM" ] \
+  && echo "ok: symlinked CSS target bytes unchanged" \
+  || fail "symlinked CSS target bytes changed"
+[ "$(sha256sum "$JS")" = "$JS_SUM" ] \
+  && echo "ok: symlinked CSS run patched nothing (JS unchanged)" \
+  || fail "symlinked CSS run still patched the JS"
+rm "$CSS" "$JS"
+make_fixture
+mv "$JS" "$TMP_ROOT/js-target.js"
+ln -s "$TMP_ROOT/js-target.js" "$JS"
+CSS_SUM="$(sha256sum "$CSS")"; JS_SUM="$(sha256sum "$TMP_ROOT/js-target.js")"
+run_patch
+[ "$STATUS" -eq 1 ] || fail "symlinked-JS run exited $STATUS (want 1; got: $OUT)"
+[ -L "$JS" ] && echo "ok: symlinked JS link survives" \
+  || fail "symlinked JS was replaced by a regular file"
+[ "$(sha256sum "$TMP_ROOT/js-target.js")" = "$JS_SUM" ] \
+  && echo "ok: symlinked JS target bytes unchanged" \
+  || fail "symlinked JS target bytes changed"
+[ "$(sha256sum "$CSS")" = "$CSS_SUM" ] \
+  && echo "ok: symlinked JS run patched nothing (CSS unchanged)" \
+  || fail "symlinked JS run still patched the CSS"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all patch-vscode-insiders contract checks passed"
 harness_summary

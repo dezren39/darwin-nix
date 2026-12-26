@@ -173,17 +173,32 @@ check "non-2xx error names the HTTP code" "$?"
 rc=$(run_launch STUB_TRANSIENT_FAILURES=1 STUB_TRANSIENT_HTTP_CODE=502)
 [ "$rc" -eq 0 ]; check "transient 502 retries and succeeds" "$?"
 [ "$(cat "$work/dispatch-count")" -eq 2 ]; check "transient 502 makes exactly one retry" "$?"
-grep -q 'attempt 1/4 failed (HTTP 502); retrying in 5s' "$work/err"
+grep -q 'attempt 1/6 failed (HTTP 502); retrying in 5s' "$work/err"
 check "transient retry logs its bounded backoff" "$?"
 [ "$(cat "$work/sleep")" = "5" ]; check "first retry delay is 5 seconds" "$?"
 
+# --- Cloudflare 530 (tunnel error 1033) is transient too (#2580) -------------
+rc=$(run_launch STUB_TRANSIENT_FAILURES=1 STUB_TRANSIENT_HTTP_CODE=530)
+[ "$rc" -eq 0 ]; check "transient 530 retries and succeeds" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 2 ]; check "transient 530 makes exactly one retry" "$?"
+grep -q 'attempt 1/6 failed (HTTP 530); retrying in 5s' "$work/err"
+check "transient 530 retry logs its bounded backoff" "$?"
+
+rc=$(run_launch STUB_TRANSIENT_FAILURES=6 STUB_TRANSIENT_HTTP_CODE=530)
+[ "$rc" -eq 1 ]; check "six transient 530 failures end with exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 6 ]; check "transient 530 failures stop at six attempts" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 530)' "$work/err"
+check "exhausted 530 retries preserve the final HTTP error" "$?"
+
 # --- transient retries are bounded -------------------------------------------
-rc=$(run_launch STUB_TRANSIENT_FAILURES=4 STUB_TRANSIENT_HTTP_CODE=502)
-[ "$rc" -eq 1 ]; check "four transient failures end with exit 1" "$?"
-[ "$(cat "$work/dispatch-count")" -eq 4 ]; check "transient failures stop at four attempts" "$?"
+rc=$(run_launch STUB_TRANSIENT_FAILURES=6 STUB_TRANSIENT_HTTP_CODE=502)
+[ "$rc" -eq 1 ]; check "six transient failures end with exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 6 ]; check "transient failures stop at six attempts" "$?"
 [ "$(cat "$work/sleep")" = "5
 15
-30" ]; check "transient retries use bounded backoff" "$?"
+30
+60
+120" ]; check "transient retries use bounded backoff" "$?"
 grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 502)' "$work/err"
 check "exhausted retries preserve the final HTTP error" "$?"
 
@@ -194,7 +209,9 @@ retry_key=$(head -n 1 "$work/idempotency-keys")
 [ "$(cat "$work/idempotency-keys")" = "$retry_key
 $retry_key
 $retry_key
-$retry_key" ]; check "all four attempts send the same Idempotency-Key" "$?"
+$retry_key
+$retry_key
+$retry_key" ]; check "all six attempts send the same Idempotency-Key" "$?"
 rc=$(run_launch)
 [ "$rc" -eq 0 ]; check "separate invocation succeeds" "$?"
 next_key=$(cat "$work/idempotency-keys")
@@ -276,6 +293,36 @@ rc=$(run_launch STUB_HANG=oidc)
 grep -q 'OIDC token request failed or timed out' "$work/err"; check "hung OIDC request names the stage" "$?"
 rc=$(run_launch STUB_HANG=dispatch)
 grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 000)' "$work/err"; check "hung dispatch POST names the stage" "$?"
+
+# --- cumulative retry budget (#2697) ------------------------------------------
+# Per-call caps alone summed to 1010s > the 600s job timeout. With a
+# 3s total budget the first 5s backoff cannot fit, so exactly one
+# attempt runs and the script reaches its own final diagnostic
+# instead of being killed mid-retry by the job timeout.
+rc=$(run_launch STUB_TRANSIENT_FAILURES=6 STUB_TRANSIENT_HTTP_CODE=502 PM_DISPATCH_BUDGET_SECONDS=3)
+[ "$rc" -eq 1 ]; check "budget-exhausted retries exit 1" "$?"
+[ "$(cat "$work/dispatch-count")" -eq 1 ]; check "backoff that cannot fit the budget is not slept" "$?"
+grep -q 'retry budget (3s) exhausted' "$work/err"; check "budget exhaustion is named" "$?"
+grep -q 'pm-dispatch POST /v1/sessions failed (HTTP 502)' "$work/err"
+check "budget exhaustion preserves the final HTTP error" "$?"
+# Cumulative oracle: worst-case declared spend fits the default budget
+# only because caps shrink to remaining time; pin the arithmetic so a
+# future cap/backoff raise must revisit the budget with it.
+worst=$(( 60 + 6 * (60 + 60) + 5 + 15 + 30 + 60 + 120 ))
+[ "$worst" -eq 1010 ]; check "declared worst case is 1010s uncapped (budget caps it)" "$?"
+grep -q 'PM_DISPATCH_BUDGET_SECONDS:-540' "$SCRIPT"; check "default budget 540s < 600s job timeout" "$?"
+
+# --- invalid budget values refuse before dispatch (#2758) --------------------
+for bad_budget in abc 0 541 99999999999999999999 -5 " 3"; do
+  rc=$(run_launch PM_DISPATCH_BUDGET_SECONDS="$bad_budget")
+  [ "$rc" -eq 1 ]; check "2758 budget '$bad_budget' exits 1" "$?"
+  grep -q 'PM_DISPATCH_BUDGET_SECONDS must be a plain decimal from 1 to 540' "$work/err"
+  check "2758 budget '$bad_budget' refusal names the variable" "$?"
+  [ ! -s "$work/payload.json" ]; check "2758 budget '$bad_budget' dispatches nothing" "$?"
+done
+# A leading zero is plain decimal data, never octal: 08 is a valid 8s budget.
+rc=$(run_launch PM_DISPATCH_BUDGET_SECONDS=08)
+[ "$rc" -eq 0 ]; check "2758 budget 08 accepted as decimal 8" "$?"
 
 if [ "$failures" -gt 0 ]; then
   echo "FAILURES: $failures"

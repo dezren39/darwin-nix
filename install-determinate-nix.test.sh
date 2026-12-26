@@ -83,7 +83,7 @@ export SEGMENT
 PROBE="$TMP_ROOT/probe.zsh"
 cat >"$PROBE" <<'EOF'
 #!/usr/bin/env zsh
-scutil() { print -r -- "scutil $*" >> "$STUB_LOG"; echo StubLocalName; }
+scutil() { print -r -- "scutil $*" >> "$STUB_LOG"; echo "${STUB_HOST:-StubLocalName}"; }
 source "$SEGMENT" "$@"
 echo "host=$host"
 EOF
@@ -122,11 +122,42 @@ expect_reject "--help with an extra argument" "unexpected argument: extra" --hel
 expect_help "--help alone prints usage, no side effects" --help
 expect_help "-h alone prints usage, no side effects" -h
 
+# Invalid hostnames (#2772): judged at parse time, before the scutil
+# lookup -- an explicit bad name records zero stub calls, exactly like
+# the extra-argument and flag-shaped cases above. adopt's charset is
+# the oracle: alnum first, then alnum/underscore/hyphen.
+expect_reject "empty hostname" "invalid hostname:" ""
+expect_reject "whitespace hostname" "invalid hostname: foo bar" "foo bar"
+expect_reject "slash hostname" "invalid hostname: foo/bar" "foo/bar"
+expect_reject "dotted hostname" "invalid hostname: foo.bar" "foo.bar"
+expect_reject "underscore-leading hostname" "invalid hostname: _foo" "_foo"
+
 run myhost
 if [ "$STATUS" -eq 0 ] && [ "$OUT" = "host=myhost" ] && [ -z "$STUB" ]; then
   ok "valid explicit hostname: host=myhost, scutil never called"
 else
   fail "valid explicit hostname: status=$STATUS out='$OUT' stub='$STUB'"
+fi
+
+run 3DPrinter
+if [ "$STATUS" -eq 0 ] && [ "$OUT" = "host=3DPrinter" ] && [ -z "$STUB" ]; then
+  ok "digit-leading hostname accepted (adopt quotes it in the flake)"
+else
+  fail "digit-leading hostname: status=$STATUS out='$OUT' stub='$STUB'"
+fi
+
+# The default name is judged too (#2772): a scutil LocalHostName adopt
+# would reject must stop the parse segment, not the post-install adopt.
+export STUB_HOST="foo bar"
+run
+unset STUB_HOST
+if [ "$STATUS" -eq 2 ] && [ "$STUB" = "scutil --get LocalHostName" ]; then
+  case "$ERR" in
+    *"invalid hostname: foo bar"*) ok "invalid default hostname rejected after the lookup, before side effects" ;;
+    *) fail "invalid default hostname stderr lacks the name: $ERR" ;;
+  esac
+else
+  fail "invalid default hostname: status=$STATUS out='$OUT' stub='$STUB'"
 fi
 
 run

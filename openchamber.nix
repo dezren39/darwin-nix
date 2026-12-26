@@ -289,6 +289,24 @@ let
     # mcpx/git/openssh by store path restarted OpenChamber, and dropped every
     # client connection, whenever any of them changed (dezren39/darwin-nix#663).
     export PATH="${state}/bin:/run/current-system/sw/bin:${config.environment.systemPath}"
+    # Database start gate (opencode-db-protection.nix, 2026-12-15 incident):
+    # never start OpenChamber -- and with it a managed `opencode serve` that
+    # bootstraps whatever file it finds -- while opencode-db-guard holds a
+    # quarantine, or while the database is missing, 0-byte, unreadable,
+    # 0-session, or far below its high-water mark. Runs BEFORE claiming any
+    # one-shot rotate-next-start request so a refused start never consumes
+    # credential rotation. Fails closed if the guard binary is missing.
+    # The gate sleeps before exiting so KeepAlive does not spin. By its stable
+    # profile path, like service-event above, so guard changes do not change
+    # this script (OpenChamber's deploy key).
+    if [ ! -x /run/current-system/sw/bin/opencode-db-guard ]; then
+      echo "openchamber-serve: refusing to start: /run/current-system/sw/bin/opencode-db-guard is missing or not executable" >&2
+      if [ -x /run/current-system/sw/bin/service-event ]; then
+        /run/current-system/sw/bin/service-event openchamber-agent agent.db-guard-missing pid=$$ || true
+      fi
+      exit 1
+    fi
+    /run/current-system/sw/bin/opencode-db-guard gate || exit 1
     # One-shot managed-credential rotation (docs/services.md, "Deferred
     # activation"). The pinned fork's runtime reads
     # OPENCHAMBER_ROTATE_MANAGED_CREDENTIALS=true once at boot and deletes it
@@ -356,6 +374,42 @@ let
   '';
 in
 {
+  # Global sw/bin/openchamber is NOT this overridden service package. Export
+  # immutable restart/replacement identities so the generic switch controller
+  # cannot mistake unchanged CLI wrappers for an unchanged running service.
+  # Older generations use a strict immutable-artifact comparison instead;
+  # missing/ambiguous evidence deliberately requires the reviewed deploy lane.
+  environment.etc."darwin-switch-identities.json".text = builtins.toJSON {
+    schema = 1;
+    servicePackage = toString openchamber;
+    startScript = toString start;
+    opencodePackage = toString ocPkgs.opencode;
+    desktopPackage = toString openchamber-desktop;
+    statePath = state;
+    deployHash =
+      builtins.hashString "sha256"
+        config.home-manager.users.${user}.home.activation.openchamberDeploy.data;
+    launchdHash = builtins.hashString "sha256" (
+      builtins.toJSON config.launchd.user.agents.openchamber.serviceConfig
+    );
+    desktopLaunchdHash = builtins.hashString "sha256" (
+      builtins.toJSON config.launchd.user.agents.openchamber-desktop.serviceConfig
+    );
+    # Hash the EFFECTIVE secret configuration, not this repo's default source
+    # file: host overrides can select a different encrypted input/key/job.
+    effectiveSecretHash = builtins.hashString "sha256" (
+      builtins.toJSON config.home-manager.users.${user}.sops.secrets.openchamber_ui_password
+    );
+    sopsLaunchdHash =
+      let
+        jobs = lib.filterAttrs (
+          name: _: lib.hasInfix "sops" name
+        ) config.home-manager.users.${user}.launchd.agents;
+      in
+      assert builtins.attrNames jobs != [ ];
+      builtins.hashString "sha256" (builtins.toJSON jobs);
+  };
+
   # nix-darwin links it into /Applications/Nix Apps; mac-app-util adds the
   # Launchpad/Spotlight trampoline. At login, org.nixos.openchamber-desktop
   # opens it once after the server answers, supplying attach-only variables via

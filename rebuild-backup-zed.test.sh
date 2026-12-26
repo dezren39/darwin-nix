@@ -120,16 +120,9 @@ EOF
 chmod +x "$HOME_DIR/.nix-profile/bin/cp" "$HOME_DIR/.nix-profile/bin/mv" \
   "$HOME_DIR/.nix-profile/bin/rm"
 
-# --- rebuild.sh fixture -------------------------------------------------------
-REBUILD_WORK="$TMP_ROOT/rebuild"
-mkdir -p "$REBUILD_WORK"
-cp "$SELF_DIR/rebuild.sh" "$REBUILD_WORK/rebuild.sh"
-cat > "$REBUILD_WORK/simple-rebuild.sh" <<EOF
-#!/bin/sh
-echo "simple-rebuild.sh \$*" >> "$LOG"
-exit 0
-EOF
-chmod +x "$REBUILD_WORK/simple-rebuild.sh"
+# rebuild.sh now delegates to the Python controller. Its help, strict argument
+# validation, update ordering and zero-side-effect dry run are covered by
+# scripts/darwin_switch.test.py; retain all independent Zed backup tests here.
 
 # --- backup-zed.sh fixture ----------------------------------------------------
 BACKUP_WORK="$TMP_ROOT/backup"
@@ -163,61 +156,6 @@ expect_no_steps() { # expect_no_steps <desc>
     fail "$1 made step calls — log: $(cat "$LOG")"
   fi
 }
-
-# --- rebuild.sh: --help / -h --------------------------------------------------
-for arg in --help -h; do
-  : > "$LOG"
-  run_script "$REBUILD_WORK" rebuild.sh "$arg"
-  expect_rc "rebuild.sh $arg exits 0" 0
-  check "rebuild.sh $arg prints usage on stdout" \
-    grep -q "Usage: rebuild.sh" "$TMP_ROOT/out"
-  expect_no_steps "rebuild.sh $arg"
-done
-
-# --- rebuild.sh: unknown argument ---------------------------------------------
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh --bogus
-expect_rc "rebuild.sh --bogus exits 2" 2
-check "rebuild.sh --bogus is named on stderr" \
-  grep -q -- "--bogus" "$TMP_ROOT/err"
-check "rebuild.sh --bogus prints usage on stderr" \
-  grep -q "Usage: rebuild.sh" "$TMP_ROOT/err"
-expect_no_steps "rebuild.sh --bogus"
-
-# --- rebuild.sh: help followed by an extra argument (#1830) -------------------
-# The complete argument list is validated before help is honored: a help
-# flag plus anything else is a usage error naming the extra argument.
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh --help unexpected
-expect_rc "rebuild.sh --help unexpected exits 2" 2
-check "rebuild.sh --help unexpected names the extra argument on stderr" \
-  grep -q -- "unexpected" "$TMP_ROOT/err"
-check "rebuild.sh --help unexpected prints usage on stderr" \
-  grep -q "Usage: rebuild.sh" "$TMP_ROOT/err"
-expect_no_steps "rebuild.sh --help unexpected"
-
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh -h --bogus
-expect_rc "rebuild.sh -h --bogus exits 2" 2
-check "rebuild.sh -h --bogus names the extra argument on stderr" \
-  grep -q -- "--bogus" "$TMP_ROOT/err"
-check "rebuild.sh -h --bogus prints usage on stderr" \
-  grep -q "Usage: rebuild.sh" "$TMP_ROOT/err"
-expect_no_steps "rebuild.sh -h --bogus"
-
-# --- rebuild.sh: no-argument control ------------------------------------------
-: > "$LOG"
-run_script "$REBUILD_WORK" rebuild.sh
-expect_rc "rebuild.sh no argument exits 0" 0
-if grep -q "^git " "$LOG"; then
-  fail "rebuild.sh no argument must not run git (a053a8e) — log: $(cat "$LOG")"
-else
-  echo "ok: rebuild.sh no argument runs no git command"
-fi
-check "rebuild.sh no argument runs nix flake update" \
-  grep -q "^nix .* flake update$" "$LOG"
-check "rebuild.sh no argument runs ./simple-rebuild.sh" \
-  grep -q "^simple-rebuild.sh" "$LOG"
 
 # --- backup-zed.sh: --help / -h ------------------------------------------------
 for arg in --help -h; do
@@ -381,6 +319,19 @@ check "backup-zed.sh failed enumeration names the enumeration on stderr" \
   grep -q "cannot enumerate installed extensions" "$TMP_ROOT/err"
 check_prior_snapshot "backup-zed.sh failed enumeration"
 check_no_zed_leftovers "backup-zed.sh failed enumeration leaves no temp files"
+
+# Installed source replaced by a regular file (#2762): find on a file
+# with -mindepth 1 exits 0 printing nothing, so this used to publish
+# an empty installed.txt as a successful snapshot. It must fail like
+# the missing-directory case, preserving the prior snapshot.
+echo "not a directory" > "$ZED_INSTALLED_SRC"
+run_script "$BACKUP_WORK" backup-zed.sh
+expect_rc "backup-zed.sh installed source a regular file exits nonzero" 1
+check "backup-zed.sh installed source a regular file names the enumeration on stderr" \
+  grep -q "cannot enumerate installed extensions" "$TMP_ROOT/err"
+check_prior_snapshot "backup-zed.sh installed source a regular file"
+check_no_zed_leftovers "backup-zed.sh installed source a regular file leaves no temp files"
+rm "$ZED_INSTALLED_SRC"
 mv "$ZED_INSTALLED_SRC.away" "$ZED_INSTALLED_SRC"
 
 # Success: all three outputs publish the new backup, temps cleaned up.
@@ -542,6 +493,51 @@ else
   check "concurrent snapshot installed list belongs to B" grep -qx 'b-ext' "$ZED_OUT/installed.txt"
   check_no_zed_leftovers "concurrent runs leave no lock or temporary files"
 fi
+
+# --- backup-zed.sh: missing / non-directory .zed (#2715) ---------------------
+# The lock mkdir can never succeed when .zed is absent or a regular
+# file, and the wait loop is unbounded, so both shapes used to hang
+# forever. Missing .zed is created and the backup proceeds; a regular
+# file at .zed exits 1 promptly, naming the path.
+MISSING_WORK="$TMP_ROOT/backup-missing-zed"
+mkdir -p "$MISSING_WORK"
+cp "$SELF_DIR/backup-zed.sh" "$MISSING_WORK/backup-zed.sh"
+run_script "$MISSING_WORK" backup-zed.sh
+expect_rc "backup-zed.sh with missing .zed exits 0" 0
+check "backup-zed.sh with missing .zed creates it and copies settings" \
+  cmp -s "$HOME_DIR/.config/zed/settings.json" "$MISSING_WORK/.zed/settings.json"
+check "backup-zed.sh with missing .zed lists installed extensions" \
+  grep -qx "ext-a" "$MISSING_WORK/.zed/installed.txt"
+
+FILE_WORK="$TMP_ROOT/backup-file-zed"
+mkdir -p "$FILE_WORK"
+cp "$SELF_DIR/backup-zed.sh" "$FILE_WORK/backup-zed.sh"
+echo "not a directory" > "$FILE_WORK/.zed"
+run_script "$FILE_WORK" backup-zed.sh
+expect_rc "backup-zed.sh with .zed a regular file exits 1" 1
+check "backup-zed.sh with .zed a regular file names the problem" \
+  grep -q ".zed exists but is not a directory" "$TMP_ROOT/err"
+check "backup-zed.sh with .zed a regular file leaves it untouched" \
+  grep -qx "not a directory" "$FILE_WORK/.zed"
+
+# Symlinked .zed (#2743): refused by name, target untouched, link
+# intact -- the snapshot must not be written through the link.
+LINK_WORK="$TMP_ROOT/backup-link-zed"
+LINK_TARGET="$TMP_ROOT/backup-link-target"
+mkdir -p "$LINK_WORK" "$LINK_TARGET"
+cp "$SELF_DIR/backup-zed.sh" "$LINK_WORK/backup-zed.sh"
+echo "keep me" > "$LINK_TARGET/keep-me"
+ln -s "$LINK_TARGET" "$LINK_WORK/.zed"
+run_script "$LINK_WORK" backup-zed.sh
+expect_rc "backup-zed.sh with symlinked .zed exits 1" 1
+check "backup-zed.sh with symlinked .zed names the problem" \
+  grep -q ".zed is a symlink" "$TMP_ROOT/err"
+check "backup-zed.sh with symlinked .zed writes nothing into the target" \
+  test ! -e "$LINK_TARGET/settings.json"
+check "backup-zed.sh with symlinked .zed leaves target contents intact" \
+  grep -qx "keep me" "$LINK_TARGET/keep-me"
+check "backup-zed.sh with symlinked .zed leaves the link intact" \
+  test -L "$LINK_WORK/.zed"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all rebuild/backup-zed tests passed"

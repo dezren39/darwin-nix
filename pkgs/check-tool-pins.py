@@ -14,6 +14,7 @@ argument, a pin file missing, unreadable, or malformed, or upstream that
 cannot be read. Invocation errors are one line on stderr naming the file.
 """
 
+import http.client
 import json
 import re
 import subprocess
@@ -24,6 +25,12 @@ from pathlib import Path
 INSTALLER_URL = "https://teamwork-graph.atlassian.com/cli/install"
 CODEDB_REPO = "justrach/codedb"
 GH_TIMEOUT_S = 30
+# Only the DEFAULT_VERSION line of the twg installer is needed, so the
+# response is read with an explicit bound (#2543): the urlopen timeout
+# limits a single blocking read, not the total bytes accepted. One extra
+# byte is read so an oversized body is detected and rejected instead of
+# being silently truncated and parsed.
+INSTALLER_MAX_BYTES = 1024 * 1024
 PINS = {
     "twg-cli": Path("pkgs/twg-cli/hashes.json"),
     "codedb": Path("pkgs/codedb/hashes.json"),
@@ -34,34 +41,76 @@ class InvocationError(Exception):
     pass
 
 
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def pinned_version(root: Path, rel: Path) -> str:
     path = root / rel
     try:
-        data = json.loads(path.read_text())
+        # Duplicate keys are malformed, never last-wins (#2774): a pin
+        # file two readers can read differently must not be compared
+        # against upstream as if it named one version.
+        data = json.loads(path.read_text(), object_pairs_hook=_no_duplicate_keys)
     except OSError as exc:
         raise InvocationError(f"{rel}: {exc.strerror or exc}")
     except UnicodeDecodeError as exc:
         raise InvocationError(f"{rel}: not valid UTF-8: {exc}")
     except ValueError as exc:
+        if str(exc).startswith("duplicate key"):
+            raise InvocationError(f"{rel}: {exc}")
         raise InvocationError(f"{rel}: invalid JSON: {exc}")
     if not isinstance(data, dict):
         raise InvocationError(f"{rel}: expected a JSON object")
     version = data.get("version")
-    if not isinstance(version, str) or not version:
-        raise InvocationError(f"{rel}: 'version' must be a non-empty string")
+    # #2727: a whitespace-only or whitespace-padded version (" ", " 1.6.2 ")
+    # is malformed, not drift -- it used to pass the non-empty check and
+    # exit 1 as if the pin merely lagged upstream. Sibling check-pin-sync
+    # rejects the same shape as malformed.
+    if (
+        not isinstance(version, str)
+        or not version
+        or any(ch.isspace() for ch in version)
+    ):
+        raise InvocationError(
+            f"{rel}: 'version' must be a non-empty string without whitespace"
+        )
     return version
 
 
 def twg_upstream() -> str:
     try:
         with urllib.request.urlopen(INSTALLER_URL, timeout=30) as resp:
-            text = resp.read().decode("utf-8", "replace")
-    except OSError as exc:
+            body = resp.read(INSTALLER_MAX_BYTES + 1)
+    except (OSError, http.client.HTTPException) as exc:
+        # IncompleteRead (#2855): a body truncated mid-transfer raises
+        # http.client.IncompleteRead from resp.read() -- an
+        # HTTPException, not an OSError -- so it used to escape as a
+        # traceback at exit 1 (the drift signal) instead of this
+        # invocation error.
         raise InvocationError(f"cannot read twg installer: {exc}")
+    if len(body) > INSTALLER_MAX_BYTES:
+        raise InvocationError(
+            f"twg installer response exceeds {INSTALLER_MAX_BYTES} bytes; "
+            "refusing to parse an oversized response"
+        )
+    text = body.decode("utf-8", "replace")
     match = re.search(r'^DEFAULT_VERSION="([^"]+)"', text, re.MULTILINE)
     if match is None:
         raise InvocationError("twg installer has no DEFAULT_VERSION")
-    return match.group(1)
+    version = match.group(1)
+    # #2727: DEFAULT_VERSION=" " is unreadable upstream, not a version the
+    # pin drifts from.
+    if any(ch.isspace() for ch in version):
+        raise InvocationError(
+            "twg installer DEFAULT_VERSION is blank or whitespace-padded"
+        )
+    return version
 
 
 def codedb_upstream(timeout=GH_TIMEOUT_S) -> str:
@@ -83,7 +132,14 @@ def codedb_upstream(timeout=GH_TIMEOUT_S) -> str:
     tag = proc.stdout.strip()
     if proc.returncode != 0 or not tag:
         raise InvocationError(f"cannot read latest codedb release: {proc.stderr.strip()}")
-    return tag.removeprefix("v")
+    version = tag.removeprefix("v")
+    # #2727: a bare "v" tag (or "v 1.2") leaves an empty/whitespace version;
+    # that is unreadable upstream, not drift.
+    if not version or any(ch.isspace() for ch in version):
+        raise InvocationError(
+            f"cannot read latest codedb release: malformed tag {tag!r}"
+        )
+    return version
 
 
 def usage() -> str:

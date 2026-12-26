@@ -14,10 +14,12 @@ copies; do not assume they match the installed runtime. Missing assets do not
 deny tools.
 
 The plugin also shortens selected skill triggers without changing bodies, paths
-or invocation flags. It keeps comms.msg pinned, but puts ancillary session and
-worktree signatures behind Code Mode search. Plan administration and mcpx
-catalog/project/retract tools move from native schemas to unpinned Code Mode;
-mcpx_exec remains native. Routing can register later and override this local
+or invocation flags. Messaging, session and worktree signatures are found with
+Code Mode search rather than always printed in full. Plan administration, web
+fetch/search and mcpx catalog/project/retract tools move from native schemas to
+unpinned Code Mode; mcpx_exec remains native. Discover the exact callable paths
+with `execute` search before calling them; no tool is removed. A task that needs
+one of these tools pays a lookup, so this is not a claim that lookup is free. Routing can register later and override this local
 placement, so the fork's routing registrations must also allow Code Mode.
 UI and secret-card tools remain native: their host UI cannot run in Code Mode.
 Find more with `execute`'s `search`, or `mcpx search <task>` in the shell.

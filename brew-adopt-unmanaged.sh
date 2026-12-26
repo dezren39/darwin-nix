@@ -117,15 +117,22 @@ cask_version() {
 }
 
 # Dotted-numeric version compare: echoes -1, 0 or 1 for $1 <, =, > $2.
-# Missing trailing components count as 0 (26.198.1011 = 26.198.1011.0).
+# Missing trailing components count as 0 (26.198.1011 = 26.198.1011.0),
+# and every component present is compared (#2718): stopping at the
+# fourth called 26.198.1011.0006.9 equal to the vendored
+# 26.198.1011.0006, so the downgrade guard passed a newer install.
 vercmp() {
-  local a b x y i
+  local a b x y i count
   local IFS=.
   # shellcheck disable=SC2206
   a=($1)
   # shellcheck disable=SC2206
   b=($2)
-  for i in 0 1 2 3; do
+  count=${#a[@]}
+  if [ "${#b[@]}" -gt "$count" ]; then
+    count=${#b[@]}
+  fi
+  for ((i = 0; i < count; i++)); do
     x=${a[i]:-0}
     y=${b[i]:-0}
     x=${x//[!0-9]/}
@@ -154,6 +161,16 @@ file_owner() {
 
 # ---------------------------------------------------------------- chrome
 chrome_app="$APPLICATIONS/Google Chrome.app"
+# A symlinked bundle is not the bundle (#2744): [ -d ] follows the
+# link, so the ownership fix below would chown -R the target tree
+# outside $APPLICATIONS, as root, and then try to adopt it. Fail
+# closed before any chown or brew call.
+if [ -L "$chrome_app" ]; then
+  log "ERROR: $chrome_app is a symlink, not the Chrome bundle; refusing to chown or adopt through it."
+  log "ERROR: remedy: replace the link with the real Google Chrome.app bundle, then re-run ./s."
+  log "ERROR: aborting before brew bundle so the failure is this message, not a recursive chown of the link target."
+  exit 1
+fi
 if [ -d "$chrome_app" ]; then
   owner=$(file_owner "$chrome_app")
   if [ "$owner" != "$PRIMARY_USER" ]; then
@@ -202,6 +219,20 @@ if [ -n "$vendored_version" ] && [ -n "$upstream_version" ] &&
   log "onedrive: upstream cask ($upstream_version) has caught up with the vendored cask ($vendored_version) — retire homebrew-local and switch casks.nix back to plain \"onedrive\" (#1791)"
 fi
 
+# A symlinked OneDrive bundle is not the bundle (#2763), the OneDrive
+# form of the Chrome refusal (#2744): [ -d ] follows the link, so
+# PlistBuddy would read the target's Info.plist outside $APPLICATIONS
+# and the downgrade guard would judge a bundle that is not the
+# installed OneDrive.app -- a link to an old-version bundle passes
+# the guard while brew bundle installs the vendored pkg over the
+# link. Fail closed before any PlistBuddy or brew step for it.
+if [ -L "$APPLICATIONS/OneDrive.app" ]; then
+  log "ERROR: $APPLICATIONS/OneDrive.app is a symlink, not the OneDrive bundle; refusing to judge or adopt through it."
+  log "ERROR: remedy: replace the link with the real OneDrive.app bundle, then re-run ./s."
+  log "ERROR: aborting before brew bundle so the failure is this message, not a downgrade guard passed on the link target."
+  exit 1
+fi
+
 if brew_has_cask dezren39/local/onedrive; then
   log "onedrive: already brew-managed via the vendored cask (dezren39/local/onedrive); nothing to do"
 elif [ -d "$APPLICATIONS/OneDrive.app" ]; then
@@ -214,6 +245,19 @@ elif [ -d "$APPLICATIONS/OneDrive.app" ]; then
   # A four-part CFBundleVersion (the older format) is used as-is.
   if [[ "$bundle_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$short_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     installed_version="$short_version.${bundle_version##*.}"
+  elif [[ "$bundle_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    # Three-part CFBundleVersion without a readable three-part short
+    # version: the bundle value is the dotless mangled form above, and
+    # without CFBundleShortVersionString it cannot be reconstructed —
+    # the missing first component is not recoverable from the raw
+    # value. Comparing or recommending the raw value as a dotted cask
+    # version would name a version that does not exist (#2516), so
+    # fail closed like the both-fields-unreadable case (#1845).
+    log "ERROR: OneDrive is present at $APPLICATIONS/OneDrive.app and its CFBundleVersion ($bundle_version) is Microsoft's dotless form, but CFBundleShortVersionString is missing or unreadable in $APPLICATIONS/OneDrive.app/Contents/Info.plist, so the installed version cannot be reconstructed."
+    log "ERROR: without the reconstructed version, the downgrade guard cannot prove the vendored pkg (${vendored_version:-unknown}) is not a downgrade, and the raw dotless value is not a valid cask version, so it fails closed."
+    log "ERROR: remedy: fix or reinstall OneDrive so both CFBundleVersion and CFBundleShortVersionString are readable in its Info.plist, or remove $APPLICATIONS/OneDrive.app if the bundle is corrupt — then re-run ./s."
+    log "ERROR: aborting before brew bundle so the failure is this message, not the installer's."
+    exit 1
   else
     installed_version=${bundle_version:-$short_version}
   fi

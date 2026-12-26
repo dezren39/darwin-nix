@@ -30,8 +30,14 @@ class Mcp:
         def read():
             for line in self.proc.stdout:
                 try:
-                    self.responses.put(json.loads(line))
+                    reply = json.loads(line)
                 except json.JSONDecodeError:
+                    reply = None
+                # A JSON array/scalar line is not a JSON-RPC response
+                # (#2849): route it to the named failure, not reply.get.
+                if isinstance(reply, dict):
+                    self.responses.put(reply)
+                else:
                     self.responses.put({"unexpected_stdout": line[:160]})
             self.responses.put({"eof": True})
 
@@ -71,6 +77,54 @@ class Mcp:
         self.proc.stdout.close()
 
 
+
+def kubernetes_api_handler(requests):
+    """Fake Kubernetes API recording every method+path it receives.
+
+    Recording only GET would let a non-GET Secret request reach the API
+    unrecorded (501 from the base handler) while the smoke still passes.
+    """
+
+    class Api(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _handle(self):
+            path = self.path.split("?")[0]
+            requests.append((self.command, path))
+            data = {
+                "/api": {"kind": "APIVersions", "apiVersion": "v1", "versions": ["v1"]},
+                "/apis": {"kind": "APIGroupList", "apiVersion": "v1", "groups": []},
+                "/api/v1": {"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "v1",
+                            "resources": [
+                                {"name": "namespaces", "singularName": "namespace", "namespaced": False,
+                                 "kind": "Namespace", "verbs": ["get", "list"]},
+                                {"name": "secrets", "singularName": "secret", "namespaced": True,
+                                 "kind": "Secret", "verbs": ["get", "list"]},
+                            ]},
+                "/api/v1/namespaces/smoke-test": {"kind": "Namespace", "apiVersion": "v1",
+                                                  "metadata": {"name": "smoke-test"}},
+                # If the guard fails this response would be returned to the
+                # model. The request assertion below catches that too.
+                "/api/v1/namespaces/default/secrets": {"kind": "SecretList", "apiVersion": "v1",
+                                                       "items": []},
+            }.get(path) if self.command == "GET" else None
+            self.send_response(200 if data is not None else 404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(data or {"error": "unknown fake API path"}).encode())
+
+        do_GET = _handle
+        do_POST = _handle
+        do_PUT = _handle
+        do_PATCH = _handle
+        do_DELETE = _handle
+        do_HEAD = _handle
+        do_OPTIONS = _handle
+
+    return Api
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("record", "azure", "kubernetes"):
@@ -100,37 +154,7 @@ def main():
             azure.close()
 
         requests = []
-
-        class Api(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def do_GET(self):
-                path = self.path.split("?")[0]
-                requests.append(path)
-                data = {
-                    "/api": {"kind": "APIVersions", "apiVersion": "v1", "versions": ["v1"]},
-                    "/apis": {"kind": "APIGroupList", "apiVersion": "v1", "groups": []},
-                    "/api/v1": {"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "v1",
-                                "resources": [
-                                    {"name": "namespaces", "singularName": "namespace", "namespaced": False,
-                                     "kind": "Namespace", "verbs": ["get", "list"]},
-                                    {"name": "secrets", "singularName": "secret", "namespaced": True,
-                                     "kind": "Secret", "verbs": ["get", "list"]},
-                                ]},
-                    "/api/v1/namespaces/smoke-test": {"kind": "Namespace", "apiVersion": "v1",
-                                                         "metadata": {"name": "smoke-test"}},
-                    # If the guard fails this response would be returned to the
-                    # model. The request assertion below catches that too.
-                    "/api/v1/namespaces/default/secrets": {"kind": "SecretList", "apiVersion": "v1",
-                                                           "items": []},
-                }.get(path)
-                self.send_response(200 if data is not None else 404)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(data or {"error": "unknown fake API path"}).encode())
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), kubernetes_api_handler(requests))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         kubeconfig = root / "kubeconfig"
         kubeconfig.write_text(json.dumps({
@@ -155,13 +179,13 @@ def main():
                 "context": "smoke", "apiVersion": "v1", "kind": "Namespace", "name": "smoke-test"}})
             assert not namespace.get("isError"), namespace
             assert "smoke-test" in json.dumps(namespace), namespace
-            assert "/api/v1/namespaces/smoke-test" in requests, requests
+            assert ("GET", "/api/v1/namespaces/smoke-test") in requests, requests
             print("PASS kubernetes: positive control read the fake Namespace")
             secret = kube.call("tools/call", {"name": "resources_list", "arguments": {
                 "context": "smoke", "apiVersion": "v1", "kind": "Secret", "namespace": "default"}})
             assert secret.get("isError") is True, secret
             assert "denied" in json.dumps(secret).lower() or "not allowed" in json.dumps(secret).lower(), secret
-            assert "/api/v1/namespaces/default/secrets" not in requests, requests
+            assert all(path != "/api/v1/namespaces/default/secrets" for _method, path in requests), requests
             print("PASS kubernetes: Secret refused without a Secret request reaching the API")
         finally:
             if kube is not None:

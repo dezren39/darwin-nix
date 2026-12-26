@@ -319,6 +319,82 @@ class SpotlightPrivacyExcludeTests(unittest.TestCase):
             [(self.canon_worktree, False), (canon_deleted, False)],
         )
 
+    def test_remove_allows_file_or_symlink_replacement(self) -> None:
+        # #2728: remove is stale-entry cleanup. An excluded directory
+        # replaced by a regular file or by a symlink must still be
+        # removable; the symlink's target entry must not be touched.
+        replaced_file = self.root / "replaced-by-file"
+        replaced_file.write_text("hi\n", encoding="utf-8")
+        replaced_link = self.root / "replaced-by-link"
+        replaced_link.symlink_to(self.worktree)
+        canon_file = os.path.join(os.path.realpath(self.root), "replaced-by-file")
+        canon_link = os.path.join(os.path.realpath(self.root), "replaced-by-link")
+        backend = FakeBackend(
+            initial=[canon_file, canon_link, self.canon_worktree]
+        )
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(replaced_file), str(replaced_link)],
+            backend,
+            mode="remove",
+            out=out,
+            err=err,
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertEqual(backend.entries, [self.canon_worktree])
+        self.assertEqual(
+            backend.set_calls, [(canon_file, False), (canon_link, False)]
+        )
+
+    def test_trailing_slash_stored_entry_is_recognized(self) -> None:
+        # #2787: a stored "/path/" entry names the same exclusion as
+        # the canonical "/path": check sees it, add does not duplicate
+        # it, and remove drops it by its stored spelling.
+        stored = self.canon_worktree + "/"
+        backend = FakeBackend(initial=[stored])
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="check", out=out, err=err
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertIn(f"excluded: {self.canon_worktree}", out.getvalue())
+        self.assertEqual(backend.set_calls, [])
+
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="add", out=io.StringIO(), err=io.StringIO()
+        )
+        self.assertEqual(rc, MOD.EXIT_OK)
+        self.assertEqual(backend.set_calls, [])
+        self.assertEqual(backend.entries, [stored])
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="remove", out=out, err=err
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertEqual(backend.set_calls, [(stored, False)])
+        self.assertEqual(backend.entries, [])
+
+    def test_remove_drops_duplicate_stored_spellings(self) -> None:
+        # #2852: one exclusion stored under both spellings (canonical
+        # and trailing-separator, #2787). Remove must drop both;
+        # dropping only the first left the second in the readback, so
+        # remove reported "retained after removal" and exited 1 on
+        # every rerun, never clearing the stale duplicate.
+        backend = FakeBackend(
+            initial=[self.canon_worktree, self.canon_worktree + "/"]
+        )
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            [str(self.worktree)], backend, mode="remove", out=out, err=err
+        )
+        self.assertEqual(rc, MOD.EXIT_OK, err.getvalue())
+        self.assertEqual(
+            backend.set_calls,
+            [(self.canon_worktree, False), (self.canon_worktree + "/", False)],
+        )
+        self.assertEqual(backend.entries, [])
+
     def test_remove_failures_retained_and_unrelated_dropped(self) -> None:
         backend_retained = FakeBackend(
             initial=[self.canon_worktree],
@@ -456,6 +532,45 @@ class SpotlightPrivacyExcludeTests(unittest.TestCase):
         # Valid path was still processed and symlink target was never added.
         self.assertEqual(backend.entries, [self.canon_tmp])
         self.assertEqual(backend.set_calls, [(self.canon_tmp, True)])
+
+    def test_root_and_nul_paths_refused_but_root_removable(self) -> None:
+        # #2764: "/" (and "/." realpathing to it) is never a
+        # per-directory exclusion; a NUL-bearing path would be
+        # truncated by CFStringCreateWithCString to its prefix.
+        backend = FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        rc = MOD.reconcile_paths(
+            ["/", "/.", f"{self.worktree}\x00evil", str(self.tmp_dir)],
+            backend,
+            mode="add",
+            out=out,
+            err=err,
+        )
+        self.assertEqual(rc, MOD.EXIT_ERROR)
+        self.assertIn("refusing to exclude the filesystem root", err.getvalue())
+        self.assertIn("NUL byte", err.getvalue())
+        # Only the valid path was excluded; no prefix of the
+        # NUL-bearing path was touched.
+        self.assertEqual(backend.entries, [self.canon_tmp])
+        self.assertEqual(backend.set_calls, [(self.canon_tmp, True)])
+
+        # Check mode refuses the root too.
+        out2, err2 = io.StringIO(), io.StringIO()
+        rc2 = MOD.reconcile_paths(
+            ["/"], backend, mode="check", out=out2, err=err2
+        )
+        self.assertEqual(rc2, MOD.EXIT_ERROR)
+        self.assertIn("filesystem root", err2.getvalue())
+
+        # Remove mode stays allowed for a root entry that somehow
+        # exists, so it can be cleaned up.
+        backend_root = FakeBackend(initial=["/", self.canon_tmp])
+        out3, err3 = io.StringIO(), io.StringIO()
+        rc3 = MOD.reconcile_paths(
+            ["/"], backend_root, mode="remove", out=out3, err=err3
+        )
+        self.assertEqual(rc3, MOD.EXIT_OK, err3.getvalue())
+        self.assertEqual(backend_root.entries, [self.canon_tmp])
 
     def test_core_services_backend_decode_and_set_with_release_checks(self) -> None:
         dlopen, state = make_fake_cf_env(

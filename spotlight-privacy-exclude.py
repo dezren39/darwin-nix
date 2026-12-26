@@ -196,6 +196,10 @@ class CoreServicesBackend:
             self._cf_release(arr)
 
     def set_exclusion(self, path: str, excluded: bool) -> None:
+        if "\x00" in path:
+            # CFStringCreateWithCString would truncate at the NUL
+            # and exclude the prefix instead (#2764).
+            raise SpotlightError(f"path contains a NUL byte: {path!r}")
         try:
             encoded = path.encode("utf-8")
         except UnicodeEncodeError as exc:
@@ -219,11 +223,45 @@ def _strip_trailing_sep(path: str) -> str:
     return stripped if stripped else os.sep
 
 
+def _normalize_entry(entry: str) -> str:
+    # Stored entries may carry a trailing separator (#2787): another
+    # tool (or an older version) can record "/path/to/dir/" where the
+    # canonical target here is "/path/to/dir". Compare normalized, or
+    # check reports a false "not excluded", add duplicates the entry,
+    # and remove silently exits 0 without dropping the stale entry.
+    return _strip_trailing_sep(entry) if entry else entry
+
+
 def _canonicalize_target(raw_path: str, *, allow_missing: bool) -> str:
     if not raw_path or not raw_path.strip():
         raise SpotlightError("target path must not be empty")
+    if "\x00" in raw_path:
+        # CFStringCreateWithCString stops at the NUL (#2764): the
+        # backend would exclude the prefix path, not the named one.
+        raise SpotlightError(f"target path contains a NUL byte: {raw_path!r}")
     expanded = os.path.expanduser(raw_path)
+    if not allow_missing and os.path.realpath(expanded) == os.sep:
+        # The filesystem root (#2764) is never a per-directory
+        # Search Privacy exclusion; "/", "/.", "//" and symlink
+        # routes to it all realpath here. Remove mode
+        # (allow_missing) stays allowed so a root entry that somehow
+        # exists can still be cleaned up.
+        raise SpotlightError(
+            f"refusing to exclude the filesystem root: {raw_path}"
+        )
     leaf_check = _strip_trailing_sep(expanded)
+    if allow_missing:
+        # Remove mode is stale-entry cleanup (#2728): the excluded
+        # directory may since have been deleted (already allowed),
+        # replaced by a regular file, or replaced by a symlink. None
+        # of those may block removing the entry. Resolve only the
+        # parent and join the leaf verbatim -- resolving a leaf
+        # symlink would name its target and remove the target's
+        # exclusion instead of this path's stale entry.
+        parent, leaf = os.path.split(leaf_check)
+        if leaf in ("", ".", ".."):
+            return os.path.realpath(expanded)
+        return os.path.join(os.path.realpath(parent or "."), leaf)
     if os.path.islink(leaf_check):
         raise SpotlightError(f"refusing symlinked target path: {raw_path}")
     if not os.path.exists(expanded):
@@ -278,11 +316,22 @@ def reconcile_paths(
         print(f"spotlight-privacy-exclude: {exc}", file=stderr)
         return EXIT_ERROR
 
-    current = set(initial)
+    # Remember each entry's stored spellings (#2787): remove must name
+    # the entry as stored (e.g. with its trailing separator) for the
+    # backend to drop that entry. One exclusion can be stored under
+    # several spellings at once ("/path" and "/path/", #2852); keep
+    # them all, or remove drops only the first and the readback still
+    # contains the rest, failing every rerun the same way.
+    stored_spellings: dict[str, list[str]] = {}
+    for entry in initial:
+        spellings = stored_spellings.setdefault(_normalize_entry(entry), [])
+        if entry not in spellings:
+            spellings.append(entry)
+    current = set(stored_spellings)
     target_set = {canon for _, canon in resolved}
     # Every pre-existing Search Privacy entry outside the paths being removed
     # must still be present after each mutation.
-    preserved = set(initial) if mode != "remove" else (set(initial) - target_set)
+    preserved = set(current) if mode != "remove" else (current - target_set)
 
     for _raw, canon in resolved:
         if mode == "check":
@@ -309,7 +358,7 @@ def reconcile_paths(
                 failures.append(msg)
                 continue
 
-            after_set = set(after)
+            after_set = {_normalize_entry(entry) for entry in after}
             if canon not in after_set:
                 msg = f"spotlight-privacy-exclude: Spotlight did not retain exclusion for {canon} on readback"
                 print(msg, file=stderr)
@@ -337,7 +386,10 @@ def reconcile_paths(
         if canon not in current:
             continue
         try:
-            backend.set_exclusion(canon, False)
+            # Drop every stored spelling of this exclusion (#2852),
+            # not just the first one remembered.
+            for spelling in stored_spellings.get(canon, [canon]):
+                backend.set_exclusion(spelling, False)
             after = backend.list_exclusions()
         except UnsupportedSpotlightAPIError as exc:
             print(f"spotlight-privacy-exclude: unsupported: {exc}", file=stderr)
@@ -348,7 +400,7 @@ def reconcile_paths(
             failures.append(msg)
             continue
 
-        after_set = set(after)
+        after_set = {_normalize_entry(entry) for entry in after}
         if canon in after_set:
             msg = f"spotlight-privacy-exclude: Spotlight retained {canon} after removal"
             print(msg, file=stderr)

@@ -448,6 +448,14 @@ SPOTLIGHT_MARKER=".metadata_never_index"
 #   0 = marked, 1 = already present, 2 = absent/unwritable
 #   A symlinked marker is never followed (#1586): it counts as 2 with a
 #   warning, so no file is created, updated, or chowned outside DIR.
+#   A non-regular marker path (directory/FIFO/device) is likewise 2,
+#   never 1 (#2739): only a regular file marks the tree.
+#   A failed chown to OWNER is likewise 2 with a warning (#2775): the
+#   marker would otherwise stay owned by its creator (e.g. root, from
+#   an activation run) inside another user's tree while counting as
+#   marked, and every later run returned 1 without retrying. An
+#   existing marker with an OWNER gets ownership re-asserted -- and
+#   checked -- before the already-present return.
 spotlight_mark() {
   local dir="$1" owner="${2:-}"
   [ -d "$dir" ] || return 2
@@ -455,8 +463,21 @@ spotlight_mark() {
     echo "spotlight_mark: warning: cannot write $dir/$SPOTLIGHT_MARKER (symlink; not followed)" >&2
     return 2
   fi
-  [ -e "$dir/$SPOTLIGHT_MARKER" ] && return 1
+  if [ -e "$dir/$SPOTLIGHT_MARKER" ] && [ ! -f "$dir/$SPOTLIGHT_MARKER" ]; then
+    echo "spotlight_mark: warning: cannot write $dir/$SPOTLIGHT_MARKER (not a regular file)" >&2
+    return 2
+  fi
+  if [ -f "$dir/$SPOTLIGHT_MARKER" ]; then
+    if [ -n "$owner" ] && ! chown "$owner" "$dir/$SPOTLIGHT_MARKER" 2>/dev/null; then
+      echo "spotlight_mark: warning: cannot chown $dir/$SPOTLIGHT_MARKER to $owner" >&2
+      return 2
+    fi
+    return 1
+  fi
   touch "$dir/$SPOTLIGHT_MARKER" 2>/dev/null || return 2
-  [ -n "$owner" ] && chown "$owner" "$dir/$SPOTLIGHT_MARKER" 2>/dev/null
+  if [ -n "$owner" ] && ! chown "$owner" "$dir/$SPOTLIGHT_MARKER" 2>/dev/null; then
+    echo "spotlight_mark: warning: cannot chown $dir/$SPOTLIGHT_MARKER to $owner" >&2
+    return 2
+  fi
   return 0
 }

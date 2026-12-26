@@ -192,6 +192,58 @@ def main():
                 f"(stderr={result.stderr!r})",
             )
 
+        # Empty/whitespace versions (#2721): malformed, exit 2, not drift.
+        for name, kwargs in (
+            ("empty-hashes", {"hashes_version": ""}),
+            ("space-hashes", {"hashes_version": " "}),
+            ("space-workflow", {"workflow_line": '        bun-version: " "\n'}),
+        ):
+            d = os.path.join(tmp, name)
+            seed_root(d, **kwargs)
+            result = run("--repo-root", d)
+            check(
+                f"{name} version exits 2 (malformed, not drift)",
+                result.returncode == 2 and "out of sync" not in result.stderr,
+                f"(rc={result.returncode}, stderr={result.stderr!r})",
+            )
+
+
+        # Duplicate pins (#2770): a second bun-version line (drifted)
+        # and a duplicate "version" key (last value in sync) both used
+        # to read as agreement. Malformed: exit 2 naming the file.
+        dup_wf = os.path.join(tmp, "dup-workflow")
+        seed_root(
+            dup_wf,
+            workflow_line='        bun-version: "1.3.14"\n'
+                          '        bun-version: "9.9.9"\n',
+        )
+        result = run("--repo-root", dup_wf)
+        expect_invocation_error(
+            "duplicate bun-version exits 2", result,
+            os.path.join(dup_wf, WORKFLOW),
+        )
+        check(
+            "duplicate bun-version is not in sync",
+            "in sync" not in result.stdout,
+            f"(stdout={result.stdout!r})",
+        )
+        dup_hashes = os.path.join(tmp, "dup-hashes")
+        seed_root(
+            dup_hashes,
+            hashes_text='{"version": "9.9.9", "version": "1.3.14",'
+                        ' "hashes": {}}',
+        )
+        result = run("--repo-root", dup_hashes)
+        expect_invocation_error(
+            "duplicate version key exits 2", result,
+            os.path.join(dup_hashes, HASHES),
+        )
+        check(
+            "duplicate version key is not in sync",
+            "in sync" not in result.stdout,
+            f"(stdout={result.stdout!r})",
+        )
+
         # Null hashes version: the deliberate pre-existing behaviour --
         # hashes_version is None, so the could-not-read branch reports
         # exit 1. Pinned here so the choice is documented, not drifted

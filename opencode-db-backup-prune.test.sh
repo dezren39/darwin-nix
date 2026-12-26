@@ -421,6 +421,32 @@ printf '%s' "$out" | grep -q -- "--db-dir may be given only once" \
   || fail "repeated --db-dir rejection does not name the only-once rule: $out"
 ok "loose copies respect --max-age-days and --db-dir rejects repeats"
 
+# A newline inside --db-dir must not corrupt the loose candidate records
+# (#2527): the old mtime<TAB>path<NEWLINE> protocol split one candidate
+# into fragments, rm -f "removed" a truncated nonexistent path, and the
+# run reported a deletion while both real backups remained.
+NLDB="$WORK/db
+dir"; rm -rf "$NLDB"; mkdir -p "$NLDB"
+echo old > "$NLDB/opencode.db.bak-old"
+echo new > "$NLDB/opencode.db.bak-new"
+touch -t 202601010000 "$NLDB/opencode.db.bak-old"
+touch -t 202602010000 "$NLDB/opencode.db.bak-new"
+
+out="$(bash "$PRUNE" --dir "$WORK/no-such-dir" --db-dir "$NLDB" --keep 1 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] || fail "newline db-dir dry run exited $rc: $out"
+printf '%s' "$out" | grep -qF "would delete loose: $NLDB/opencode.db.bak-old" \
+  || fail "newline db-dir dry run did not list the exact oldest path: $out"
+[ -f "$NLDB/opencode.db.bak-old" ] || fail "newline db-dir dry run deleted a copy"
+ok "loose dry run prints the exact path when --db-dir contains a newline"
+
+out="$(bash "$PRUNE" --dir "$WORK/no-such-dir" --db-dir "$NLDB" --keep 1 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] || fail "newline db-dir apply exited $rc: $out"
+printf '%s' "$out" | grep -q "deleted 1 of 2 loose backup(s)" \
+  || fail "newline db-dir apply miscounted deletions: $out"
+[ -f "$NLDB/opencode.db.bak-old" ] && fail "newline db-dir apply left the old backup it claimed to delete"
+[ -f "$NLDB/opencode.db.bak-new" ] || fail "newline db-dir apply deleted the kept newest backup"
+ok "loose apply removes exactly the intended backup when --db-dir contains a newline"
+
 # Without --db-dir nothing outside the backup dir is touched: the real
 # database directory is never swept by an existing invocation.
 out="$(bash "$PRUNE" --dir "$WORK/no-such-dir" 2>&1)"; rc=$?
@@ -478,6 +504,65 @@ out="$(PATH="$LOOSE_FAIL_SHIM:$PATH" bash "$PRUNE" --dir "$B" --db-dir "$L2" --k
 printf '%s' "$out" | grep -q "nothing to prune" \
   || fail "nothing-to-prune run did not report nothing to prune: $out"
 ok "loose failure is not masked by the nothing-to-prune exit-0 path"
+
+# --- unparseable candidate timestamp: nothing deleted (#2713) -------------
+# A calendar-valid DST-gap name whose local-time parse fails must fail
+# the run in preflight, before the loose sweep or any dir deletion.
+DATE_SHIM="$WORK/date-gap-shim"; mkdir -p "$DATE_SHIM"
+REAL_DATE="$(command -v date)"
+cat > "$DATE_SHIM/date" <<SHIM_EOF
+#!/bin/sh
+for a in "\$@"; do
+  case "\$a" in
+    *2026-03-08*) echo "date: invalid date" >&2; exit 1 ;;
+  esac
+done
+exec "$REAL_DATE" "\$@"
+SHIM_EOF
+chmod +x "$DATE_SHIM/date"
+B="$WORK/gap"; mkdir -p "$B"
+for d in 20260101T000000 20260308T023000 20260501T000000; do mkdir -p "$B/$d"; echo fixture > "$B/$d/opencode.db"; done
+L3="$WORK/loose-gap"; make_loose3 "$L3"
+out="$(PATH="$DATE_SHIM:$PATH" bash "$PRUNE" --dir "$B" --db-dir "$L3" --keep 1 --max-age-days 30 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 2 ] || fail "unparseable candidate exited $rc, expected 2: $out"
+printf '%s' "$out" | grep -q "cannot parse backup timestamp: 20260308T023000" \
+  || fail "unparseable candidate not named: $out"
+for d in 20260101T000000 20260308T023000 20260501T000000; do
+  [ -d "$B/$d" ] || fail "unparseable candidate run deleted $d before failing"
+done
+for n in a b c; do
+  [ -f "$L3/opencode.db.bak-$n" ] || fail "unparseable candidate run deleted loose copy $n before failing"
+done
+ok "unparseable candidate timestamp fails in preflight with nothing deleted"
+
+# --- symlinked roots are refused before any deletion (#2769) --------------
+B="$WORK/root-link-target"; mkdir -p "$B"
+for d in 20260101T000000 20260201T000000; do mkdir -p "$B/$d"; echo fixture > "$B/$d/opencode.db"; done
+ln -s "$B" "$WORK/root-link"
+L4="$WORK/loose-root-link"; make_loose3 "$L4"
+out="$(bash "$PRUNE" --dir "$WORK/root-link" --db-dir "$L4" --keep 1 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 2 ] || fail "symlinked --dir exited $rc, expected 2: $out"
+printf '%s' "$out" | grep -q "backup path is a symlink: $WORK/root-link" \
+  || fail "symlinked --dir not named: $out"
+for d in 20260101T000000 20260201T000000; do
+  [ -d "$B/$d" ] || fail "symlinked --dir run deleted $d in the target"
+done
+for n in a b c; do
+  [ -f "$L4/opencode.db.bak-$n" ] || fail "symlinked --dir run deleted loose copy $n before refusing"
+done
+[ -L "$WORK/root-link" ] || fail "symlinked --dir run removed the link"
+ok "symlinked --dir refused in preflight, target and loose copies untouched"
+
+B2="$WORK/db-root-link-target"; make_loose3 "$B2"
+ln -s "$B2" "$WORK/db-root-link"
+out="$(bash "$PRUNE" --dir "$WORK/does-not-exist" --db-dir "$WORK/db-root-link" --keep 1 --apply 2>&1)"; rc=$?
+[ "$rc" -eq 2 ] || fail "symlinked --db-dir exited $rc, expected 2: $out"
+printf '%s' "$out" | grep -q "database path is a symlink: $WORK/db-root-link" \
+  || fail "symlinked --db-dir not named: $out"
+for n in a b c; do
+  [ -f "$B2/opencode.db.bak-$n" ] || fail "symlinked --db-dir run deleted loose copy $n in the target"
+done
+ok "symlinked --db-dir refused, target untouched"
 
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "opencode-db-backup-prune.test: all checks passed"

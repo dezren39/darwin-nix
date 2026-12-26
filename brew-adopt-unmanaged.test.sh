@@ -387,6 +387,93 @@ check "dotless build, matching cask: exit 0" test $rc -eq 0
 check "dotless build, matching cask: bundle handoff logged" out_has "brew bundle will install the vendored pkg"
 cp "$tmp/onedrive.rb.orig" "$vendored_rb"
 
+# 18. Dotless CFBundleVersion with CFBundleShortVersionString missing
+# (#2516): the raw dotless value cannot be reconstructed (its first
+# component is unrecoverable), so it must not be compared or offered
+# as a cask version — fail closed with an actionable diagnostic.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26212.1029.0006" OD_CFSHORT=""
+run
+check "dotless build, short missing: exit 1" test $rc -eq 1
+check "dotless build, short missing: diagnostic names the dotless form" out_has "CFBundleVersion (26212.1029.0006) is Microsoft's dotless form"
+check "dotless build, short missing: no bogus self-updated remedy" out_has -v "self-updated to 26212.1029.0006"
+check "dotless build, short missing: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+
+# 19. Same, with the short version present but not a readable
+# three-part version (#2516): still unreconstructable, fail closed.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26212.1029.0006" OD_CFSHORT="26.212"
+run
+check "dotless build, short unreadable: exit 1" test $rc -eq 1
+check "dotless build, short unreadable: diagnostic names the dotless form" out_has "CFBundleVersion (26212.1029.0006) is Microsoft's dotless form"
+check "dotless build, short unreadable: no bogus self-updated remedy" out_has -v "self-updated to 26212.1029.0006"
+check "dotless build, short unreadable: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+
+# 20. Five-component installed version (#2718): vercmp used to compare
+# only the first four components, so 26.198.1011.0006.9 read as equal
+# to the vendored 26.198.1011.0006 and the downgrade guard passed a
+# newer install into brew bundle. It must fail closed like test 6,
+# and a vendored cask bumped to the same five components proceeds.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26.198.1011.0006.9" OD_CFSHORT="26.198.1011"
+run
+check "five-component build: newer still exits 1" test $rc -eq 1
+check "five-component build: remedy names the full version" out_has "bump homebrew-local/Casks/onedrive.rb to 26.198.1011.0006.9"
+check "five-component build: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+OD_CFVERSION="26.198.1011.0006.9" OD_CFSHORT="26.198.1011"
+vendored_rb="$tmp/taps/dezren39/homebrew-local/Casks/onedrive.rb"
+cp "$vendored_rb" "$tmp/onedrive.rb.orig"
+sed -i.bak 's/version "26.198.1011.0006"/version "26.198.1011.0006.9"/' "$vendored_rb"
+grep -q '26.198.1011.0006.9' "$vendored_rb" || { echo "FAIL: test 20 setup did not bump the vendored version" >&2; exit 1; }
+run
+check "five-component build, matching cask: exit 0" test $rc -eq 0
+check "five-component build, matching cask: bundle handoff logged" out_has "brew bundle will install the vendored pkg"
+cp "$tmp/onedrive.rb.orig" "$vendored_rb"
+
+# 21. Symlinked Chrome bundle (#2744): [ -d ] follows the link, so
+# the ownership fix would chown -R the target tree outside the
+# applications dir, as root. Fail closed: exit 1, no chown, no brew
+# install.
+reset_state
+echo root >"$tmp/state/chrome_owner"
+mkdir -p "$tmp/elsewhere/Google Chrome.app"
+rm -rf "$tmp/apps/Google Chrome.app"
+ln -s "$tmp/elsewhere/Google Chrome.app" "$tmp/apps/Google Chrome.app"
+run
+check "symlinked chrome: exit 1" test $rc -eq 1
+check "symlinked chrome: refusal named" out_has "is a symlink, not the Chrome bundle"
+check "symlinked chrome: no chown" out_has -v "chown -R"
+check "symlinked chrome: no brew install" out_has -v "brew install"
+rm "$tmp/apps/Google Chrome.app"
+mkdir -p "$tmp/apps/Google Chrome.app"
+
+# 22. Symlinked OneDrive bundle (#2763): [ -d ] follows the link, so
+# PlistBuddy would read the target's Info.plist and the downgrade
+# guard would judge a bundle outside the applications dir. Fail
+# closed: exit 1, refusal named, no bundle handoff.
+reset_state
+echo drewry.pope >"$tmp/state/chrome_owner"
+touch "$tmp/state/receipt_google-chrome"
+mkdir -p "$tmp/elsewhere/OneDrive.app"
+rm -rf "$tmp/apps/OneDrive.app"
+ln -s "$tmp/elsewhere/OneDrive.app" "$tmp/apps/OneDrive.app"
+run
+check "symlinked onedrive: exit 1" test $rc -eq 1
+check "symlinked onedrive: refusal named" out_has "is a symlink, not the OneDrive bundle"
+check "symlinked onedrive: no bundle handoff logged" out_has -v "brew bundle will install the vendored pkg"
+rm "$tmp/apps/OneDrive.app"
+mkdir -p "$tmp/apps/OneDrive.app"
+
 if [ $failures -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   echo "--- captured script output ---" >&2

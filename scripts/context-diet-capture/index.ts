@@ -5,7 +5,7 @@
 // CONTEXT_DIET_CUTS=1 tests this worktree's cuts; TOOL_DEFINITIONS_DIR points at its assets.
 // CONTEXT_DIET_LIVE=1 permits the real provider request for a token receipt.
 // Offline 400s can trigger model failover; only the FIRST request is a baseline.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import cuts from '../../plugins/tool-definitions.ts';
@@ -13,30 +13,55 @@ import cuts from '../../plugins/tool-definitions.ts';
 export default { id: 'context-diet-capture', async setup(ctx: any) {
   const path = process.env.CONTEXT_DIET_CAPTURE;
   if (!path?.startsWith('/')) throw new Error('CONTEXT_DIET_CAPTURE requires an absolute private output prefix');
+  // Fresh prefix only (#2828): mode 0o600 applies only on creation,
+  // so writing over a pre-existing capture file kept its old
+  // permissions and truncated it, and a symlinked output was
+  // followed into its target. Refuse any existing output (lstat,
+  // so a dangling symlink counts) before registering hooks, and
+  // write exclusively below so a race cannot reopen the hole.
+  for (const suffix of ['.context.json', '.measurement.json', '.request.json', '.wire.json', '.registry.json']) {
+    try { lstatSync(path + suffix); } catch (err: any) {
+      if (err?.code === 'ENOENT') continue;
+      throw err;
+    }
+    throw new Error(`CONTEXT_DIET_CAPTURE output already exists: ${path + suffix}; choose a fresh prefix`);
+  }
+  const writePrivate = (suffix: string, data: string) =>
+    writeFileSync(path + suffix, data, { mode: 0o600, flag: 'wx' });
   if (process.env.CONTEXT_DIET_CUTS === '1') await cuts.setup(ctx);
   const configPath = process.env.CONTEXT_DIET_CONFIG ?? `${homedir()}/.config/opencode/opencode.jsonc`;
   const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
   const config = { path: configPath, observedAt: Date.now(), observation: 'file bytes at plugin setup, not an engine-resolved config snapshot', sha256: sha256(readFileSync(configPath, 'utf8')),
     inlineConfigSha256: process.env.OPENCODE_CONFIG_CONTENT === undefined ? null : sha256(process.env.OPENCODE_CONFIG_CONTENT) };
   let captured = false;
+  let contextCaptured = false;
   await ctx.session.hook('context', (event: any) => {
-    if (captured) return;
-    writeFileSync(path + '.context.json', JSON.stringify({ sessionID: event.sessionID, model: event.model, system: event.system, tools: event.tools }), { mode: 0o600 });
-    writeFileSync(path + '.measurement.json', JSON.stringify({ sessionID: event.sessionID, agent: event.agent,
+    // Claim the first context synchronously (#2828): a second
+    // context event (failover/retry) must not overwrite the
+    // first-request baseline before the http hook runs.
+    if (contextCaptured) return;
+    contextCaptured = true;
+    writePrivate('.context.json', JSON.stringify({ sessionID: event.sessionID, model: event.model, system: event.system, tools: event.tools }));
+    writePrivate('.measurement.json', JSON.stringify({ sessionID: event.sessionID, agent: event.agent,
       kind: 'primary', freshHistory: event.messages.length === 1 && event.messages[0]?.role === 'user',
       messageCount: event.messages.length, config, cuts: process.env.CONTEXT_DIET_CUTS === '1',
-      live: process.env.CONTEXT_DIET_LIVE === '1' }), { mode: 0o600 });
+      live: process.env.CONTEXT_DIET_LIVE === '1' }));
   });
   await ctx.session.hook('title', (event: any) => { event.result = 'Context diet probe'; });
   await ctx.session.hook('http.request', async (event: any) => {
     if (event.kind !== 'primary') return;
-    if (!captured) {
-      writeFileSync(path + '.request.json', await event.request.clone().text(), { mode: 0o600 });
+    // Claim before any await (#2828): two concurrent primary
+    // requests both used to pass the !captured check while the
+    // first was cloning its body, and the later overwrote the
+    // first-request baseline.
+    const first = !captured;
+    if (first) captured = true;
+    if (first) {
+      writePrivate('.request.json', await event.request.clone().text());
       const url = new URL(event.request.url);
-      writeFileSync(path + '.wire.json', JSON.stringify({ sessionID: event.sessionID, model: event.model, kind: event.kind, endpoint: url.origin + url.pathname }), { mode: 0o600 });
+      writePrivate('.wire.json', JSON.stringify({ sessionID: event.sessionID, model: event.model, kind: event.kind, endpoint: url.origin + url.pathname }));
       const registry = await ctx.tool.list();
-      writeFileSync(path + '.registry.json', JSON.stringify(registry.map((tool: any) => ({ id: tool.id, options: tool.options }))), { mode: 0o600 });
-      captured = true;
+      writePrivate('.registry.json', JSON.stringify(registry.map((tool: any) => ({ id: tool.id, options: tool.options }))));
     }
     if (process.env.CONTEXT_DIET_LIVE === '1') return;
     event.response = new Response(JSON.stringify({ error: { message: 'Context diet capture complete; deliberate offline stop', type: 'invalid_request_error' } }),

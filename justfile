@@ -179,18 +179,15 @@ rebuild:
 adopt *args:
     ./adopt {{ args }}
 
-# Three entry points into one implementation (simple-rebuild.sh), split by
-# privilege: build needs no sudo and runs unattended, activate needs root.
-# Each commits --allow-empty to mark that it happened -- a build names the
-# store path it produced (no sudo), an activation names the generation.
+# Three entry points into scripts/darwin_switch.py, split by privilege.
+# Private per-run logs replace the old empty git marker commits.
 
 # Build the darwin system without activating it (no sudo)
 [group('nix')]
 build:
     ./simple-rebuild.sh --build-only
 
-# Same build, but stage only and skip the marker commit -- for iterating
-# until it passes; finish with `just build` to record it.
+# Compatibility recipe; builds never stage or commit now.
 
 # Build without committing (no sudo); `build-only` is an alias
 [group('nix')]
@@ -199,19 +196,10 @@ build-no-commit:
 
 alias build-only := build-no-commit
 
-# Activate ./result, which `just build` produced. The nix build inside this is
-# a cache hit in that case, so it is the "switch without building again" path.
-#
-# It uses `darwin-rebuild switch`, not `darwin-rebuild activate`. Reading
-# darwin-rebuild: `nix-env -p /nix/var/nix/profiles/system --set` runs under
-# `if [ "$action" = switch ]` only, so `activate` applies the configuration
-# without registering a generation -- it would not appear in
-# --list-generations and could not be rolled back to. The saving is one flake
-# evaluation; the cost is the undo button.
-#
-# With a generation number -- `just activate 283` -- it rolls back to that
-# generation instead, via -G, and skips the post-activation steps, which all
-# run things from the *current* flake.
+# Activate the exact ./result with no rebuild/re-evaluation. The sealed root
+# worker registers a generation first. With N, select that retained generation
+# and skip postwork. OpenCode/Chamber package changes refuse in either mode:
+# those need a new reviewed deploy-controller packet (docs/darwin-switch.md).
 
 # Activate what `just build` built, or roll back: `just activate [GENERATION]`
 [group('nix')]

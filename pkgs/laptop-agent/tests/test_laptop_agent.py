@@ -34,6 +34,34 @@ def free_port():
         return s.getsockname()[1]
 
 
+def close_proc_pipes(proc):
+    """Close a spawned agent's captured stdout/stderr streams (#2528)."""
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def stop_agent(proc):
+    """Terminate, wait for, and close the pipes of a spawned agent (#2528).
+
+    Idempotent, so it is safe both as an addCleanup hook (runs even
+    when an assertion fails) and as a direct teardown call.
+    """
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+    finally:
+        close_proc_pipes(proc)
+
+
 def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
     """Spawn laptop_agent.py on a fresh port, healing port theft (#2325).
 
@@ -50,7 +78,7 @@ def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
     returned port is the one the live agent actually bound.
     """
     proc = port = None
-    for _ in range(attempts):
+    for attempt in range(attempts):
         port = free_port()
         env = dict(env, LAPTOP_AGENT_PORT=str(port))
         proc = subprocess.Popen([sys.executable, str(AGENT)], env=env,
@@ -77,6 +105,13 @@ def spawn_agent(env, attempts=5, grace_s=5.0, **popen_kwargs):
             time.sleep(0.02)
         if proc.poll() is None:
             return proc, port
+        # A non-final attempt died early (lost the port race): its
+        # captured pipes are never returned to the caller, so close
+        # them here instead of leaking the descriptors (#2528). The
+        # final attempt is returned as-is so the caller can inspect
+        # it (and owns closing its pipes).
+        if attempt < attempts - 1:
+            close_proc_pipes(proc)
     return proc, port
 
 
@@ -95,6 +130,8 @@ class SpawnAgentPortRaceTest(unittest.TestCase):
                     LAPTOP_AGENT_TOKEN_FILE=f.name,
                     LAPTOP_AGENT_HOST="127.0.0.1",
                     LAPTOP_AGENT_STATE=tempfile.mkdtemp())
+
+    _stop_agent = staticmethod(stop_agent)
 
     def _health_ok(self, port):
         req = urllib.request.Request(
@@ -119,7 +156,7 @@ class SpawnAgentPortRaceTest(unittest.TestCase):
             proc, port = spawn_agent(
                 self._env(), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE)
-        self.addCleanup(proc.kill)
+        self.addCleanup(self._stop_agent, proc)
         return proc, port, stolen
 
     def test_spawn_agent_recovers_when_first_port_is_stolen(self):
@@ -133,8 +170,7 @@ class SpawnAgentPortRaceTest(unittest.TestCase):
             proc, port, stolen = self._spawn_with_stolen_first_port()
             self.assertNotEqual(port, stolen)
             self.assertTrue(self._health_ok(port))
-            proc.terminate()
-            proc.wait(timeout=10)
+            self._stop_agent(proc)
 
 
 
@@ -215,6 +251,21 @@ class StartupEnvValidationTest(unittest.TestCase):
                 self.assertIn(repr(value), p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
 
+    def test_oversized_slots_and_timeouts_refuse_to_start(self):
+        # #2820: maxima too -- oversized values remove the pool bound /
+        # overflow or effectively disable the handler deadlines.
+        for name, value in (
+            ("LAPTOP_AGENT_SLOTS", "1025"),
+            ("LAPTOP_AGENT_HEADER_TIMEOUT_S", "3601"),
+            ("LAPTOP_AGENT_WRITE_TIMEOUT_S", "3601"),
+            ("LAPTOP_AGENT_BODY_TIMEOUT_S", "3601"),
+        ):
+            with self.subTest(**{name: value}):
+                p = self._run_with_env({name: value})
+                self.assertEqual(p.returncode, 3, p.stderr)
+                self.assertIn(f"invalid {name}=", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+
     def test_invalid_header_timeout_refuses_to_start(self):
         for value in ("abc", "0", "-1"):
             with self.subTest(LAPTOP_AGENT_HEADER_TIMEOUT_S=value):
@@ -265,6 +316,7 @@ class AuthHeaderTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             os.unlink(token_path)
 
 
@@ -293,7 +345,7 @@ class AuthNonAsciiTest(unittest.TestCase):
         proc, port = spawn_agent(env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE)
         self.addCleanup(os.unlink, f.name)
-        self.addCleanup(proc.kill)
+        self.addCleanup(stop_agent, proc)
         deadline = time.time() + 10
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -387,6 +439,7 @@ class AuthFailureConnectionTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _conn(self):
@@ -470,6 +523,7 @@ class AuthedUnreadBodyConnectionTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _conn(self):
@@ -795,6 +849,121 @@ class TailFileTest(unittest.TestCase):
 
 
 
+class Utf8PagingTest(unittest.TestCase):
+    """Issue #2542: job_public must not corrupt UTF-8 across pages.
+
+    Oracle: concatenating every page while following the server's own
+    byte cursors reconstructs the spool bytes decoded as UTF-8 exactly,
+    on both streams; a running job whose spool currently ends mid-code
+    point withholds the partial character (cursor stops before it)
+    until its continuation bytes land.
+    """
+
+    def _import_agent(self):
+        with tempfile.NamedTemporaryFile("w", suffix="-token",
+                                         delete=False) as f:
+            f.write("utf8-paging-test-token\n")
+            token_path = f.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        return la
+
+    def _job(self, la, state_dir, job_id, out_bytes, err_bytes,
+             state="done"):
+        spool = la.job_dir(job_id)
+        spool.mkdir(parents=True)
+        (spool / "stdout").write_bytes(out_bytes)
+        (spool / "stderr").write_bytes(err_bytes)
+        return {"id": job_id, "state": state, "proc": None,
+                "exit": 0 if state == "done" else None, "cwd": "/",
+                "cmd_repr": "test", "started_at": time.time(),
+                "ended_at": time.time() if state == "done" else None,
+                "interrupted": False}
+
+    def _drain(self, la, job):
+        out_text, err_text = "", ""
+        out_off = err_off = 0
+        for _ in range(10):
+            page = la.job_public(job, out_off, err_off)
+            out_text += page["stdout"]
+            err_text += page["stderr"]
+            if (page["out_next"] == out_off
+                    and page["err_next"] == err_off):
+                break
+            out_off, err_off = page["out_next"], page["err_next"]
+        return out_text, err_text, out_off, err_off
+
+    def test_multibyte_characters_straddling_pages_survive(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                # '€' is 3 bytes: place it straddling the stdout page
+                # boundary (1 byte in page 1) and the stderr boundary
+                # (2 bytes in page 1) so both split shapes are covered.
+                expected_out = "a" * (la.MAX_OUT - 1) + "€z"
+                expected_err = "b" * (la.MAX_OUT - 2) + "€y"
+                job = self._job(
+                    la, state_dir, "utf8-pages",
+                    expected_out.encode("utf-8"),
+                    expected_err.encode("utf-8"))
+                out_text, err_text, out_off, err_off = self._drain(
+                    la, job)
+        self.assertEqual(out_text, expected_out)
+        self.assertEqual(err_text, expected_err)
+        self.assertEqual(out_off, len(expected_out.encode("utf-8")))
+        self.assertEqual(err_off, len(expected_err.encode("utf-8")))
+
+    def test_running_job_withholds_partial_character_until_it_lands(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                full = "a" * (la.MAX_OUT - 1) + "€z"
+                encoded = full.encode("utf-8")
+                # Spool ends one byte into the '€' while still running.
+                job = self._job(la, state_dir, "utf8-running",
+                                encoded[:la.MAX_OUT], b"",
+                                state="running")
+                # job_state only believes "running" with a live proc.
+                proc = subprocess.Popen(["sleep", "30"])
+                job["proc"] = proc
+                try:
+                    first = la.job_public(job)
+                finally:
+                    proc.terminate()
+                    proc.wait()
+                job["proc"] = None
+                self.assertEqual(first["stdout"], "a" * (la.MAX_OUT - 1))
+                self.assertEqual(first["out_next"], la.MAX_OUT - 1)
+                # The continuation lands and the job finishes: the next
+                # page completes the character and the cursor ends at
+                # EOF (no replacement characters, no stalled cursor).
+                spool = la.job_dir("utf8-running")
+                (spool / "stdout").write_bytes(encoded)
+                job["state"] = "done"
+                job["exit"] = 0
+                job["ended_at"] = time.time()
+                second = la.job_public(job, first["out_next"],
+                                       first["err_next"])
+                self.assertEqual(first["stdout"] + second["stdout"],
+                                 full)
+                self.assertEqual(second["out_next"], len(encoded))
+
+    def test_done_job_flushes_truncated_trailing_sequence(self):
+        la = self._import_agent()
+        with tempfile.TemporaryDirectory() as state_dir:
+            with patch.object(la, "STATE_DIR", Path(state_dir)):
+                # A finished job's spool ends mid-code point forever:
+                # the page must still terminate at EOF with a
+                # replacement character, not withhold forever.
+                payload = b"abc" + "€".encode("utf-8")[:2]
+                job = self._job(la, state_dir, "utf8-truncated",
+                                payload, b"")
+                page = la.job_public(job)
+                self.assertEqual(page["stdout"], "abc�")
+                self.assertEqual(page["out_next"], len(payload))
+
+
 class JobsListShapeTest(unittest.TestCase):
     """Issue #1503: GET /jobs is a summary; output lives on /jobs/<id>.
 
@@ -902,6 +1071,7 @@ class JobsListShapeTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             os.unlink(token_path)
 
 
@@ -990,6 +1160,7 @@ class JobSlotsTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             os.unlink(token_path)
 
     def test_spool_creation_failure_returns_400_and_releases_slot(self):
@@ -1065,6 +1236,7 @@ class JobSlotsTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             proc.stdout.close()
             proc.stderr.close()
             os.unlink(token_path)
@@ -1105,6 +1277,79 @@ class RunOneSpecValidationTest(unittest.TestCase):
             la.run_one({"argv": ["true"], "env": "not-a-dict"}, 1)
         self.assertEqual(str(cm.exception),
                          "command env must be an object")
+
+
+class ExecGroupCleanupTest(unittest.TestCase):
+    """Issue #2525: /exec returns while background descendants live on.
+
+    Oracle: when the shell leader exits but a background child keeps
+    running, run_one terminates the whole process group and reports the
+    cleanup (exit None + descendants_terminated) instead of an ordinary
+    successful completion; the child must not survive the call.
+    """
+
+    def _run_one(self, la, spec, timeout_s):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "exec").mkdir(parents=True)
+            with patch.object(la, "STATE_DIR", state):
+                return la.run_one(spec, timeout_s)
+
+    def test_leader_exit_with_live_child_terminates_group(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as t:
+            t.write("exec-group-test-token\n")
+            token_path = t.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "child.pid"
+            spec = {"shell": f"sleep 30 & echo $! > {pidfile}; echo leader-done"}
+            result = self._run_one(la, spec, 10)
+            child_pid = int(pidfile.read_text().strip())
+            try:
+                self.assertIsNone(result["exit"], result)
+                self.assertTrue(result.get("descendants_terminated"), result)
+                self.assertIn("leader-done", result["stdout"])
+                # The child must be gone (allow a brief settle window).
+                # A zombie counts as gone: after the leader exits the
+                # child is reparented, and a container PID 1 may not reap
+                # it promptly, so kill(pid, 0) alone can keep succeeding
+                # for a terminated child.
+                def child_gone():
+                    try:
+                        os.kill(child_pid, 0)
+                    except OSError:
+                        return True
+                    try:
+                        stat = Path(f"/proc/{child_pid}/stat").read_text()
+                        return stat.rsplit(")", 1)[1].split()[0] == "Z"
+                    except OSError:
+                        return False
+
+                deadline = time.time() + 5
+                while time.time() < deadline and not child_gone():
+                    time.sleep(0.05)
+                if not child_gone():
+                    self.fail(f"child {child_pid} survived run_one")
+            finally:
+                try:
+                    os.kill(child_pid, 9)
+                except OSError:
+                    pass
+
+    def test_ordinary_command_still_reports_success(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as t:
+            t.write("exec-group-test-token\n")
+            token_path = t.name
+        os.environ.setdefault("LAPTOP_AGENT_TOKEN_FILE", token_path)
+        sys.path.insert(0, str(AGENT.parent))
+        import laptop_agent as la
+        result = self._run_one(
+            la, {"argv": [sys.executable, "-c", "print(6789)"]}, 10)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertNotIn("descendants_terminated", result)
+        self.assertIn("6789", result["stdout"])
 
 
 class ExecSpoolFailureTest(unittest.TestCase):
@@ -1217,6 +1462,7 @@ class ExecSpoolFailureTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             proc.stdout.close()
             proc.stderr.close()
             os.unlink(token_path)
@@ -1260,6 +1506,7 @@ class MalformedRequestTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _conn(self):
@@ -1460,6 +1707,7 @@ class StalledHeaderTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path):
@@ -1549,6 +1797,7 @@ class StalledResponseReaderTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path, body=None):
@@ -1664,6 +1913,7 @@ class StalledBodyTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path, payload=None):
@@ -2945,6 +3195,7 @@ class ReaperStartupTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
+                close_proc_pipes(proc)
                 os.unlink(token_path)
 
     def test_unsafe_persisted_ids_do_not_escape_jobs_at_startup(self):
@@ -3003,6 +3254,7 @@ class ReaperStartupTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
+                close_proc_pipes(proc)
                 os.unlink(token_path)
 
 
@@ -3053,6 +3305,7 @@ class ExecBatchBoundsTest(unittest.TestCase):
     def tearDown(self):
         self.proc.terminate()
         self.proc.wait(timeout=10)
+        close_proc_pipes(self.proc)
         os.unlink(self.token_path)
 
     def _call(self, method, path, body=None):
@@ -3295,6 +3548,7 @@ class FileRoutesTest(unittest.TestCase):
         if proc is not None:
             proc.terminate()
             proc.wait(timeout=10)
+            close_proc_pipes(proc)
             proc.stdout.close()
             proc.stderr.close()
         tempdir = getattr(self, "tempdir", None)
@@ -3404,6 +3658,42 @@ class FileRoutesTest(unittest.TestCase):
         self.assertEqual(self._call("/files/abort", {
             "path": str(aborted), "sha256": abort_sha}), (200, {"ok": True}))
         self.assertFalse(abort_temp.exists())
+
+    def test_stat_rejects_symlink_like_read(self):
+        # Regression (#2526): /files/stat followed symlinks that
+        # /files/read rejects, returning the target's size/mtime and
+        # even its SHA-256. Oracle: stat reports a symlink as missing,
+        # with and without sha256, exactly as read refuses it -- while
+        # the regular file behind the link stats normally.
+        target = self.root / "real.bin"
+        data = b"link target payload"
+        target.write_bytes(data)
+        link = self.root / "link.bin"
+        link.symlink_to(target)
+
+        missing = (200, {"exists": False, "type": "missing", "size": 0})
+        self.assertEqual(
+            self._call("/files/stat", {"path": str(link)}), missing)
+        self.assertEqual(
+            self._call("/files/stat", {"path": str(link), "sha256": True}),
+            missing)
+        self.assertEqual(
+            self._call("/files/read", {
+                "path": str(link), "offset": 0, "length": 4}),
+            (200, {"error": "no such file"}))
+
+        stat = self._call("/files/stat", {
+            "path": str(target), "sha256": True})
+        self.assertEqual(stat, (200, {
+            "exists": True, "type": "file", "size": len(data),
+            "mtime": int(target.stat().st_mtime),
+            "sha256": hashlib.sha256(data).hexdigest()}))
+
+        # A symlink to a directory is likewise missing, not a dir.
+        dir_link = self.root / "dir-link"
+        dir_link.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(
+            self._call("/files/stat", {"path": str(dir_link)}), missing)
 
     def test_restrictive_mode_is_deferred_until_commit(self):
         # A read-only destination mode must not break the transfer: the
@@ -3552,3 +3842,20 @@ class FileRoutesTest(unittest.TestCase):
             "path": str(short_target), "sha256": short_digest}),
             (200, {"ok": True}))
         self.assertFalse(short_temp.exists())
+
+    def test_stat_reports_special_files_without_opening(self):
+        # #2534: /files/stat must never open a special file — opening a
+        # FIFO for reading blocks until a writer connects, pinning the
+        # handler. Both the metadata-only and sha256 forms report the
+        # documented type "special" from stat metadata, promptly.
+        fifo = self.root / "pipe"
+        os.mkfifo(fifo)
+        info = fifo.stat()
+        expected = (200, {"exists": True, "type": "special",
+                          "size": info.st_size,
+                          "mtime": int(info.st_mtime)})
+        for body in ({"path": str(fifo)},
+                     {"path": str(fifo), "sha256": True}):
+            started = time.monotonic()
+            self.assertEqual(self._call("/files/stat", body), expected)
+            self.assertLess(time.monotonic() - started, 10)

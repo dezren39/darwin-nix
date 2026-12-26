@@ -11,7 +11,10 @@ import { join } from "node:path"
 // Resolved from $HOME rather than import.meta.dir: this file is symlinked into
 // ~/.config/opencode/plugin/, and symlink resolution differs by runtime.
 // TOOL_DEFINITIONS_DIR exists only so the port can be tested in isolation.
-const DIR = process.env.TOOL_DEFINITIONS_DIR ?? join(homedir(), ".config", "nix", "tool-definitions")
+// An empty value is unset, not a directory (#2833): ?? kept "", so
+// readdirSync("") threw into load()'s outer catch and every override
+// silently disappeared.
+const DIR = process.env.TOOL_DEFINITIONS_DIR || join(homedir(), ".config", "nix", "tool-definitions")
 
 const ALIASES: Record<string, string> = { bash: "shell", task: "subagent" }
 
@@ -38,9 +41,10 @@ export const SKILL_DESCRIPTIONS: Record<string, string> = {
 }
 
 // These capabilities stay in Code Mode search; only their always-printed full
-// signatures go away. Keep comms.msg pinned so coordination needs no lookup.
+// signatures go away. Coordination tools remain executable after one search;
+// do not preload the full messaging administration schema into non-comms tasks.
 export const SEARCH_ONLY = [
-  "comms_topics", "comms_sessions", "opencode_session_move",
+  "comms_msg", "comms_topics", "comms_sessions", "opencode_session_move",
   "opencode_worktree_create", "opencode_worktree_list", "opencode_worktree_remove",
 ]
 
@@ -49,7 +53,7 @@ export const SEARCH_ONLY = [
 // UI/secret tools remain native: they cannot run in Code Mode's sandbox.
 export const NATIVE_TO_SEARCH = [
   "plan_info", "route_adjust", "route_stats", "route_usage",
-  "mcpx_discover", "mcpx_project", "mcpx_retract",
+  "mcpx_discover", "mcpx_project", "mcpx_retract", "webfetch", "websearch",
 ]
 
 function load() {
@@ -104,8 +108,10 @@ export default {
         }
       })
     }
-    if (overrides.size === 0) return
-
+    // The tool transform is registered unconditionally: the context-diet
+    // unpinning inside it must apply even when no description overrides
+    // remain (#2564). Only the override-driven description writes and the
+    // reapply hooks below are gated on a non-empty override set.
     await ctx.tool.transform((editor: any) => {
       // Clone options: never change the registration's namespace, executor,
       // schema, idempotence or permissions while changing catalog visibility.
@@ -124,10 +130,16 @@ export default {
       }
     })
 
+    if (overrides.size === 0) return
+
     const reapply = (event: any) => {
       for (const [id, body] of overrides) {
         const tool = event.tools?.[id]
-        if (tool && !tool.description.startsWith(body)) tool.description = body
+        // A missing/non-string description is not-yet-applied, not a
+        // crash (#2795): startsWith on it threw inside the session
+        // hook, breaking context generation instead of restoring the
+        // override body.
+        if (tool && !(typeof tool.description === "string" && tool.description.startsWith(body))) tool.description = body
       }
     }
     await ctx.session.hook("context", reapply)

@@ -66,6 +66,26 @@ fi
 folders="${1:?usage: var-folders-clean.sh <folders-root>}"
 
 failed=0
+# A symlinked root is not the named root (#2742): [ -d ] follows the
+# link, so the sweep would enumerate and delete the target's entries,
+# outside the named root, and report success -- the root-level form
+# of the symlinked-zz case (#2712). Refuse by name, delete nothing.
+if [ -L "$folders" ]; then
+  echo "var-folders-clean.sh: refusing to sweep symlinked root: $folders" >&2
+  exit 1
+fi
+# The filesystem root is not a var/folders root (#2767): "/" -- or a
+# path resolving to it, e.g. /tmp/.. -- passes the checks above, so
+# the sweep would rm -rf every top-level entry except zz. Refuse by
+# name before any deletion (sibling spotlight-privacy-exclude.py
+# refuses the root the same way, #2764).
+if [ -d "$folders" ]; then
+  physical="$(cd "$folders" 2>/dev/null && pwd -P)"
+  if [ "$physical" = "/" ]; then
+    echo "var-folders-clean.sh: refusing to sweep filesystem root: $folders" >&2
+    exit 1
+  fi
+fi
 if [ ! -d "$folders" ]; then
   echo "var-folders-clean.sh: $folders does not exist (nothing to do)"
 fi
@@ -80,7 +100,15 @@ if [ -d "$folders" ]; then
         sweep_ok=1
         continue
       fi
-      if [ "$(basename "$i")" != "zz" ] && ! rm -rf "$i" 2>/dev/null; then
+      # A symlinked zz is not the zz directory (#2712): keeping it
+      # and emptying through it would delete the target's contents,
+      # outside the named root. Remove the link itself (rm -rf on a
+      # symlink never follows it); only a real zz dir is kept. A zz
+      # that is not a directory at all -- a regular file, fifo, or
+      # socket -- is likewise not the zz directory (#2837): the
+      # second pass cannot empty it, so keeping it would leave it
+      # in place forever behind an exit-0 sweep.
+      if { [ "$(basename "$i")" != "zz" ] || [ -L "$i" ] || [ ! -d "$i" ]; } && ! rm -rf "$i" 2>/dev/null; then
         failed=$((failed + 1))
         echo "var-folders-clean.sh: failed to delete: $i" >&2
       fi
@@ -89,7 +117,7 @@ if [ -d "$folders" ]; then
       failed=$((failed + 1))
       echo "var-folders-clean.sh: failed to enumerate: $folders" >&2
     fi
-    if [ -d "$folders/zz" ]; then
+    if [ -d "$folders/zz" ] && [ ! -L "$folders/zz" ]; then
       if ! find "$folders/zz" -mindepth 1 -maxdepth 1 -print0 2>/dev/null >/dev/null; then
         failed=$((failed + 1))
         echo "var-folders-clean.sh: failed to enumerate: $folders/zz" >&2

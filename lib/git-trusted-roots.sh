@@ -36,10 +36,28 @@ GIT_TRUSTED_C_ARGS=()
 
 # git_trusted_c_args — rebuild GIT_TRUSTED_C_ARGS from the current home.
 # Safe under `set -u`; HOME is always set for a running shell.
+# #2821: the home must be absolute and slash-normalized before leaves
+# are joined onto it. A relative home emitted relative safe.directory
+# entries (trust scope then depends on the caller's cwd, not the
+# scanned home); a trailing slash emitted double-slash entries naming
+# no intended root. Returns the normalized home, or fails.
+_git_trusted_home() {
+  local _home="${SCAN_HOME:-${CALLER_USER_HOME:-$HOME}}"
+  case "$_home" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  while [ "$_home" != "/" ] && [ "${_home%/}" != "$_home" ]; do
+    _home="${_home%/}"
+  done
+  printf '%s' "$_home"
+}
+
 git_trusted_c_args() {
-  local _home="${SCAN_HOME:-${CALLER_USER_HOME:-$HOME}}" _leaf
+  local _home _leaf
   # Reset inherited multi-valued settings, including a system/global '*'.
   GIT_TRUSTED_C_ARGS=(-c safe.directory=)
+  _home="$(_git_trusted_home)" || return 0
   for _leaf in "${GIT_TRUSTED_LEAVES[@]}"; do
     GIT_TRUSTED_C_ARGS+=(-c "safe.directory=$_home/$_leaf" -c "safe.directory=$_home/$_leaf/*")
   done
@@ -51,7 +69,8 @@ git_trusted_c_args() {
 # Missing/inaccessible paths fail closed. Only existing approved roots
 # participate; cd -P also handles a symlinked home (common on macOS).
 git_trusted_path() {
-  local _path _root _leaf _home="${SCAN_HOME:-${CALLER_USER_HOME:-$HOME}}"
+  local _path _root _leaf _home
+  _home="$(_git_trusted_home)" || return 1
   _path="$(cd -- "$1" 2>/dev/null && pwd -P)" || return 1
   for _leaf in "${GIT_TRUSTED_LEAVES[@]}"; do
     _root="$(cd -- "$_home/$_leaf" 2>/dev/null && pwd -P)" || continue

@@ -724,6 +724,28 @@ out_u2="$(run_r "$SRC_A_U" "$U_TGT")"; rc_u2=$?
 grep -q "Already fully mounted" <<<"$out_u2" || fail "U: same-source backslash-n control lost the Already fully mounted skip"
 [[ $failures -eq $start ]] && ok "U: target path containing a literal backslash-n preserves its bytes in the mount-source match; foreign source errors naming both, same-source control unchanged"
 
+# ─── Scenario V (#2730): a foreign plans overlay is not kept ───────────────
+# The base mount got a foreign-source guard in #2244, but the plans
+# overlay did not: base mounted from the requested source + plans
+# overlay mounted from some other directory printed "Already fully
+# mounted" and exited 0 while plans resolved to the foreign directory.
+# Error naming both, counted, no bindfs. Same-source control is R3.
+start=$failures
+FOREIGN_PLANS_V="$TMP_ROOT/foreign-plans-v"; mkdir -p "$FOREIGN_PLANS_V"
+V_TGT="$TMP_ROOT/v-tgt"; mkdir -p "$V_TGT/.opencode"
+printf '%s %s\n%s %s\n' "$SRC_A_R" "$V_TGT/.opencode" "$FOREIGN_PLANS_V" "$V_TGT/.opencode/plans" > "$MOUNT_STATE_R"
+out_v1="$(run_r "$SRC_A_R" "$V_TGT")"; rc_v1=$?
+[[ $rc_v1 -ne 0 ]] || fail "V: foreign plans overlay expected non-zero exit, got $rc_v1"
+grep -q "Plans overlay" <<<"$out_v1" || fail "V: foreign plans overlay not named; output: $out_v1"
+grep -qF "mounted source is $FOREIGN_PLANS_V" <<<"$out_v1" || fail "V: error did not name the foreign plans source"
+grep -qF "expected project plans at $V_TGT/plans" <<<"$out_v1" || fail "V: error did not name the expected project plans"
+grep -q "1 target(s) had errors" <<<"$out_v1" || fail "V: foreign plans overlay not counted in the summary"
+if grep -q "Already fully mounted" <<<"$out_v1"; then
+  fail "V: foreign plans overlay still claimed as Already fully mounted (regression)"
+fi
+[[ ! -s "$BINDFS_LOG" ]] || fail "V: bindfs invoked on the foreign-plans path"
+[[ $failures -eq $start ]] && ok "V: foreign plans overlay errors naming both directories, counted, no bindfs; same-source control unchanged (R3)"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "all opencode-share tests passed"
 harness_summary

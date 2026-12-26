@@ -18,6 +18,7 @@ including on Ctrl-C.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import signal
@@ -402,12 +403,36 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    # Numeric arguments are judged now, before the status bar is
+    # stopped (#2785): a NaN/negative tempo or blackout, or an
+    # out-of-range palette level, otherwise fails inside playback
+    # (time.sleep / timing) after the device has been taken away
+    # from the status bar for a typo.
+    for name, value, ok, want in (
+        ("--purple-period", args.purple_period, args.purple_period > 0, "a positive number"),
+        ("--tempo", args.tempo, args.tempo > 0, "a positive number"),
+        ("--blackout", args.blackout, args.blackout >= 0, "a non-negative number"),
+        ("--palette-level", args.palette_level, 0 <= args.palette_level <= 1, "a number in 0..1"),
+    ):
+        if not math.isfinite(value) or not ok:
+            raise SystemExit(f"bad {name}: {value!r} (want {want})")
+    if args.min_signals < 0:
+        raise SystemExit(f"bad --min-signals: {args.min_signals!r} (want a non-negative integer)")
+
     layouts = LAYOUTS
     if args.modes:
         if args.modes.strip() == "static":
             wanted = [m for m, _ in LAYOUTS if not mode_is_dynamic(m)]
         else:
             wanted = [m.strip() for m in args.modes.split(",") if m.strip()]
+            # An all-separators list ("--modes ,") filters to empty
+            # (#2826): without this check the demo stops the status
+            # bar, plays nothing, and exits 0; duplicates replay a
+            # layout. Judge the list here, before the device.
+            if not wanted:
+                raise SystemExit(f"bad --modes: {args.modes!r} (want at least one layout)")
+            if len(set(wanted)) != len(wanted):
+                raise SystemExit(f"bad --modes: {args.modes!r} (duplicate layout)")
         unknown = [m for m in wanted if m not in dict(LAYOUTS)]
         if unknown:
             raise SystemExit(f"unknown layout(s): {', '.join(unknown)}")
@@ -444,6 +469,10 @@ def main() -> int:
             gain = tuple(float(x) for x in args.gain.split(","))
         except ValueError:
             raise SystemExit(f"bad --gain: {args.gain!r} (want e.g. 0.85,1.25)")
+        # Arity/finiteness judged here (#2785), not inside ModeTiming
+        # after the status bar has been stopped.
+        if len(gain) != 2 or not all(math.isfinite(x) and x >= 0 for x in gain):
+            raise SystemExit(f"bad --gain: {args.gain!r} (want two non-negative numbers, e.g. 0.85,1.25)")
 
     channel_gain = ((1.0, 1.0, 1.0), (1.0, 1.0, 1.0))
     if args.channel_gain:
@@ -454,6 +483,14 @@ def main() -> int:
             )
         except ValueError:
             raise SystemExit(f"bad --channel-gain: {args.channel_gain!r}")
+        if (
+            len(channel_gain) != 2
+            or any(len(part) != 3 for part in channel_gain)
+            or not all(math.isfinite(x) and x >= 0 for part in channel_gain for x in part)
+        ):
+            raise SystemExit(
+                f"bad --channel-gain: {args.channel_gain!r} (want 'r,g,b:r,g,b' non-negative numbers)"
+            )
 
     script = SCRIPT
     if args.min_signals or args.urgent_only:
@@ -473,6 +510,13 @@ def main() -> int:
         wanted = tuple(
             key.strip() for key in args.signals.split(",") if key.strip()
         )
+        # Same empty/duplicate list guard as --modes (#2826):
+        # "--signals ," otherwise holds a blank device for the
+        # one-hour step below, and a repeated signal is not a set.
+        if not wanted:
+            raise SystemExit(f"bad --signals: {args.signals!r} (want at least one signal)")
+        if len(set(wanted)) != len(wanted):
+            raise SystemExit(f"bad --signals: {args.signals!r} (duplicate signal)")
         unknown = [key for key in wanted if key not in SIGNAL_LABELS]
         if unknown:
             raise SystemExit(f"unknown signal(s): {', '.join(unknown)}")

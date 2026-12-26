@@ -42,9 +42,11 @@ lib.recursiveUpdate {
     ./services.nix
     # OpenChamber server agent + desktop client; see the header there.
     ./openchamber.nix
+    ./program-chrome.nix
     ./mcpx-agent.nix
     ./opencode-tmp-guard.nix
     ./opencode-prune-report.nix
+    ./opencode-db-protection.nix
     # ./home.nix
   ];
 
@@ -1053,6 +1055,23 @@ lib.recursiveUpdate {
       RunAtLoad = false;
       StandardErrorPath = "/var/log/git-maintenance.err.log";
       StandardOutPath = "/var/log/git-maintenance.out.log";
+    };
+  };
+
+  # ControlUp Edge DX's CoreAgent (a root job outside this config) leaked to
+  # 58-62 GB, mostly compressed, in about 20 hours (Drewry, 2026-12-15). Every
+  # 15 minutes this restarts that one job only when its footprint passes 4 GiB,
+  # logging each restart to /var/log/controlup-kick.log.
+  # Tested by tests/controlup-memory-kick.sh.
+  launchd.daemons.controlup-memory-kick = {
+    serviceConfig = {
+      ProgramArguments = [
+        "/bin/bash"
+        "${./scripts/controlup-memory-kick.sh}"
+      ];
+      StartInterval = 900;
+      RunAtLoad = true;
+      StandardErrorPath = "/var/log/controlup-kick.err.log";
     };
   };
 

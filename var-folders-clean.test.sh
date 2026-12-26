@@ -293,6 +293,64 @@ BASH_ENV="$bash32_env" bash "$HELPER" "$ok_root32" >"$TMP_ROOT/out" 2>"$TMP_ROOT
 if [ "$rc" -ne 0 ]; then fail "bash 3.2 success sweep: expected exit 0, got $rc"; fi
 if [ -e "$ok_root32/aa" ] || [ -e "$ok_root32/zz/file2" ] || [ ! -d "$ok_root32/zz" ]; then fail "bash 3.2 success sweep: sweep incomplete"; fi
 
+# Symlinked zz (#2712): the link is removed, its target outside the
+# root is never emptied.
+link_root="$TMP_ROOT/linkfolders"; outside="$TMP_ROOT/outside"
+mkdir -p "$link_root/aa" "$outside"
+touch "$outside/keep-me" "$link_root/aa/file1"
+ln -s "$outside" "$link_root/zz"
+rc=0
+bash "$HELPER" "$link_root" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -ne 0 ]; then fail "symlinked zz: expected exit 0, got $rc: $(cat "$TMP_ROOT/err")"; fi
+if [ ! -e "$outside/keep-me" ]; then fail "symlinked zz: target contents were deleted"; fi
+if [ -L "$link_root/zz" ] || [ -e "$link_root/zz" ]; then fail "symlinked zz: link was kept"; fi
+if [ -e "$link_root/aa" ]; then fail "symlinked zz: non-zz entries were not swept"; fi
+
+# Regular-file zz (#2837): not the zz directory -- removed like any
+# other top-level entry, not kept behind an exit-0 sweep.
+filezz_root="$TMP_ROOT/filezzfolders"
+mkdir -p "$filezz_root/aa"
+touch "$filezz_root/aa/file1" "$filezz_root/zz"
+rc=0
+bash "$HELPER" "$filezz_root" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -ne 0 ]; then fail "regular-file zz: expected exit 0, got $rc: $(cat "$TMP_ROOT/err")"; fi
+if [ -e "$filezz_root/zz" ]; then fail "regular-file zz: file was kept"; fi
+if [ -e "$filezz_root/aa" ]; then fail "regular-file zz: non-zz entries were not swept"; fi
+
+# Symlinked root (#2742): refused by name, target never emptied,
+# link left intact.
+linkroot_target="$TMP_ROOT/linkroot-target"
+mkdir -p "$linkroot_target/zz"
+touch "$linkroot_target/keep-me" "$linkroot_target/zz/keep-me-too"
+ln -s "$linkroot_target" "$TMP_ROOT/linkroot"
+rc=0
+bash "$HELPER" "$TMP_ROOT/linkroot" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -eq 0 ]; then fail "symlinked root: expected non-zero exit, got 0"; fi
+if ! grep -qF "refusing to sweep symlinked root: $TMP_ROOT/linkroot" "$TMP_ROOT/err"; then fail "symlinked root: refusal not named on stderr"; fi
+if [ ! -e "$linkroot_target/keep-me" ] || [ ! -e "$linkroot_target/zz/keep-me-too" ]; then fail "symlinked root: target contents were deleted"; fi
+if [ ! -L "$TMP_ROOT/linkroot" ]; then fail "symlinked root: link was removed"; fi
+
+# Filesystem root (#2767): "/" (or a path resolving to it) is not a
+# var/folders root -- sweeping it would rm -rf every top-level entry
+# except zz. Refused by name, non-zero, before any deletion. The
+# refusal is checked against the real "/" only for the message and
+# exit code; nothing is deleted because the guard runs first.
+rc=0
+bash "$HELPER" / >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -eq 0 ]; then fail "filesystem root: expected non-zero exit, got 0"; fi
+if ! grep -qF "refusing to sweep filesystem root: /" "$TMP_ROOT/err"; then fail "filesystem root: refusal not named on stderr"; fi
+# A ".." path that resolves to "/" is refused too. Only invoke it
+# when it really resolves to "/" -- invoking a non-root ancestor
+# would sweep that ancestor.
+dotdot="$TMP_ROOT"
+while [ "$(cd "$dotdot/.." && pwd -P)" != "/" ]; do dotdot="$dotdot/.."; done
+dotdot="$dotdot/.."
+rc=0
+bash "$HELPER" "$dotdot" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+if [ "$rc" -eq 0 ]; then fail "filesystem root via ..: expected non-zero exit, got 0"; fi
+if ! grep -qF "refusing to sweep filesystem root:" "$TMP_ROOT/err"; then fail "filesystem root via ..: refusal not named on stderr"; fi
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "PASS: /private/var/folders cleaning logic verified successfully."
 harness_summary
+

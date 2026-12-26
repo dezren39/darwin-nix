@@ -123,6 +123,7 @@ for old, new in {
     "${toString port}": "3000",
     "/run/current-system/sw/bin/service-event": "$ROOT/service-event",
     "/run/current-system/sw/bin/mcpx": "$ROOT/mcpx-stub",
+    "/run/current-system/sw/bin/opencode-db-guard": "$ROOT/opencode-db-guard",
     "/bin/sleep": "sleep",
     "/bin/mv": "mv",
     "/bin/ls": "ls",
@@ -304,8 +305,9 @@ if [ -n "${TARGET_AFTER:-}" ] && [ "$n" -ge "$TARGET_AFTER" ] && [ ! -x "$ROOT/s
   printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "${INTERP_PATH:-/bin/sh}" > "$ROOT/store-start"
   chmod +x "$ROOT/store-start"
 fi
-if [ -n "${INTERP_AFTER:-}" ] && [ "$n" -ge "$INTERP_AFTER" ] && [ ! -x "$ROOT/store-interp" ]; then
-  ln -sfn /bin/sh "$ROOT/store-interp"
+if [ -n "${INTERP_AFTER:-}" ] && [ "$n" -ge "$INTERP_AFTER" ] && [ ! -x "$ROOT/store-interp/sh" ]; then
+  mkdir -p "$ROOT/store-interp"
+  ln -sfn /bin/sh "$ROOT/store-interp/sh"
 fi
 EOF
 chmod +x "$work/bootbin/sleep"
@@ -351,9 +353,11 @@ rc=$(TARGET_AFTER=3 run_boot "$b_late_target")
 check "bootstrap: waits for dangling store symlink target and executes once mounted" $?
 
 # 2d. Executable start script whose store shebang interpreter arrives late -> waits for interpreter!
+# Keep basename "sh": in Linux's Nix sandbox /bin/sh is BusyBox, a multi-call
+# binary that dispatches on argv[0] (same pitfall as 2i's true).
 b_late_interp="$work/boot-late-interp"
 mkdir -p "$b_late_interp/state"
-printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "$b_late_interp/store-interp" > "$b_late_interp/store-start"
+printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "$b_late_interp/store-interp/sh" > "$b_late_interp/store-start"
 chmod +x "$b_late_interp/store-start"
 ln -sfn "$b_late_interp/store-start" "$b_late_interp/state/start"
 rc=$(INTERP_AFTER=5 run_boot "$b_late_interp")
@@ -417,6 +421,30 @@ ln -sfn "$true_bin" "$b_bin/true"
 [ -n "$true_bin" ] && [ "$(head -c 2 "$b_bin/true")" != '#!' ] && rc=$(run_boot "$b_bin" "$b_bin/true" -c /etc/skhdrc) \
   && [ "$rc" -eq 0 ] && [ ! -e "$b_bin/sleeps" ]
 check "bootstrap: compiled binary without a shebang is exec'd without waiting" $?
+
+# 2i. A shebang that directly names a missing late interpreter waits
+# boundedly and exits 1 without running. The env -S path is covered by
+# the following case without relying on /usr/bin/env.
+b_env_missing="$work/boot-env-missing"
+mkdir -p "$b_env_missing/state"
+printf '#!%s\necho ran-target > "$ROOT/ran.log"\n' "$b_env_missing/missing-store-interp" > "$b_env_missing/store-start"
+chmod +x "$b_env_missing/store-start"
+ln -sfn "$b_env_missing/store-start" "$b_env_missing/state/start"
+rc=$(run_boot "$b_env_missing")
+[ "$rc" -eq 1 ] && [ ! -e "$b_env_missing/ran.log" ] && [ "$(cat "$b_env_missing/sleeps" 2>/dev/null)" = 120 ]
+check "bootstrap: missing shebang interpreter is retried without running" $?
+b_env_ready="$work/boot-env-ready"
+mkdir -p "$b_env_ready/state"
+# The Linux Nix sandbox has coreutils env on PATH but not necessarily at
+# /usr/bin/env. Use the resolved executable so this fixture tests env -S
+# parsing and execution without depending on a host filesystem path.
+env_bin=$(command -v env)
+printf '#!%s -S BOOT_ENV_MARKER=present /bin/sh\necho "$BOOT_ENV_MARKER" > "$ROOT/ran.log"\n' "$env_bin" > "$b_env_ready/store-start"
+chmod +x "$b_env_ready/store-start"
+ln -sfn "$b_env_ready/store-start" "$b_env_ready/state/start"
+rc=$(run_boot "$b_env_ready")
+[ "$rc" -eq 0 ] && [ "$(cat "$b_env_ready/ran.log" 2>/dev/null)" = present ] && [ ! -e "$b_env_ready/sleeps" ]
+check "bootstrap: env shebang with a present interpreter runs immediately" $?
 
 # 2j. OpenChamber-only barrier guard + shared bootstrap (the openchamber
 # agent's exact argv). Either defer marker in any form blocks the start.
@@ -1099,7 +1127,12 @@ EOF
 printf '%s\n' "$*" >> "$ROOT/mcpx-called.log"
 exit 99
 EOF
-  chmod +x "$root/service-event" "$root/openchamber-stub" "$root/mcpx-stub"
+  cat > "$root/opencode-db-guard" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$ROOT/guard.log"
+exit 0
+EOF
+  chmod +x "$root/service-event" "$root/openchamber-stub" "$root/mcpx-stub" "$root/opencode-db-guard"
   if [ "$2" != missing ]; then
     printf '%s' "$2" > "$root/home/.config/openchamber/ui-password"
   fi
@@ -1228,6 +1261,32 @@ prepare_start "$r" hunter2
 rc=$(OPENCHAMBER_INJECTED_ENV='FOO,,bad-name' run_start "$r" "")
 [ "$rc" -eq 0 ] && grep -qx 'rotate=<unset>' "$r/exec.log"
 check "rotate: a malformed record does not block a normal start (no request)" $?
+
+# 4c. Database start gate wiring: fail closed when guard binary is missing,
+# block exec when gate refuses, and run gate BEFORE claiming rotate-next-start
+# so a refused start never consumes one-shot credential rotation.
+gm="$work/gate-missing"
+prepare_start "$gm" hunter2
+rm -f "$gm/opencode-db-guard"
+rc=$(run_start "$gm" "")
+[ "$rc" -eq 1 ] && [ ! -e "$gm/exec.log" ] \
+  && grep -q 'agent.db-guard-missing' "$gm/events.log" \
+  && grep -q 'opencode-db-guard' "$gm/out"
+check "gate: missing opencode-db-guard binary fails closed without exec" $?
+
+gr="$work/gate-refused"
+prepare_start "$gr" hunter2
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$ROOT/guard.log"\necho "stub guard: refused" >&2\nexit 1\n' > "$gr/opencode-db-guard"
+chmod +x "$gr/opencode-db-guard"
+ctl=$(make_ctl "$gr"); rn=$(new_nonce)
+make_marker "$ctl/rotate-next-start" "$rn
+"
+rc=$(run_start "$gr" "")
+[ "$rc" -eq 1 ] && [ ! -e "$gr/exec.log" ] \
+  && grep -qx 'gate' "$gr/guard.log" \
+  && [ "$(cat "$ctl/rotate-next-start" 2>/dev/null)" = "$rn" ] \
+  && [ ! -e "$ctl/rotate-consumed-$rn" ]
+check "gate: refusing gate blocks exec and leaves rotate-next-start unconsumed" $?
 
 # ---------------------------------------------------------------------------
 # 5. desktopLaunchBootstrap (one-shot /bin/sh login auto-open) behavioral tests

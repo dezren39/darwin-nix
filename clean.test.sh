@@ -796,6 +796,42 @@ if [ -s "$AU_LOG" ]; then
 else
   echo "ok: every git call went through as_user with core.fsmonitor=false and GIT_OPTIONAL_LOCKS=0"
 fi
+
+# ─── Tab in a repository path survives the discovery filters (#2490) ──
+# git-discover-repos guarantees a tab-containing path byte-for-byte
+# (#1921), but clean.sh's awk filters printed field $2/$4, truncating
+# the path at the embedded tab: REPOS_ONLY_FILE then named a
+# nonexistent directory, so the maintenance loop's [ -d ] check
+# silently skipped the real repo, and OWNERS_FILE never matched its
+# artifacts. The filters now take the remainder after the leading
+# field(s). Pin: a fixture HOME whose only repo has a tab in its name
+# is discovered AND handed to git-maintain-repos under its exact path
+# (the dry-run "would run" line names the --path it would be given).
+TAB_ROOT="$TMP_ROOT/tab-owner"
+TAB_HOME="$TAB_ROOT/$(id -un)"
+tab_repo="$TAB_HOME/git/repo"$'\t'"tab"
+mkdir -p "$tab_repo" "$TAB_HOME/.local/share/opencode/worktree" "$TAB_ROOT/vf" "$TAB_ROOT/bin"
+printf '#!/bin/sh\nexit 1\n' > "$TAB_ROOT/bin/lsof"
+chmod +x "$TAB_ROOT/bin/lsof"
+GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid \
+  git init -q "$tab_repo" || fail "#2490 fixture: init failed"
+echo src > "$tab_repo/src.txt"
+GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid \
+  git -C "$tab_repo" add src.txt || fail "#2490 fixture: add failed"
+GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t.invalid \
+  git -C "$tab_repo" commit -qm init || fail "#2490 fixture: commit failed"
+sqlite3 "$TAB_HOME/.local/share/opencode/opencode.db" "create table session(directory text);" \
+  || fail "#2490 fixture: sqlite3 failed"
+TAB_OUT="$(HOME="$TAB_HOME" VAR_FOLDERS_ROOT="$TAB_ROOT/vf" PATH="$TAB_ROOT/bin:$PATH" \
+  bash "$SCRIPT" --no-system --no-sudo --dry-run 2>&1)"
+case "$TAB_OUT" in
+  *"1 repos, 0 worktrees"*) echo "ok: #2490 discovery sees the tab repo" ;;
+  *) fail "#2490 discovery did not see the tab repo (got: $TAB_OUT)" ;;
+esac
+case "$TAB_OUT" in
+  *"git-maintain-repos --path $tab_repo "*) echo "ok: #2490 maintenance is handed the exact tab path" ;;
+  *) fail "#2490 maintenance was not handed the exact tab path (got: $TAB_OUT)" ;;
+esac
 # The oseries guard runs in the system half; pin its git calls statically.
 if sed -n '/^git_checkout_keep_reason() {/,/^}/p' "$SCRIPT" | grep -v '^[[:space:]]*#' \
   | grep -E '(^|[^_[:alnum:]])git -C' | grep -qv 'as_user git'; then

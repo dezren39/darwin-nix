@@ -91,13 +91,43 @@ try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-casks = data.get('casks')
+casks = data.get('casks') if isinstance(data, dict) else None
 if not isinstance(casks, list) or not casks:
     sys.exit(2)
+# Partial output is not a complete inventory (#2720): every requested
+# token must be accounted for, or its apps would be falsely reported
+# as not brew-installed. Duplicate requested tokens collapse in the set.
+returned = [c.get('token') if isinstance(c, dict) else None for c in casks]
+if set(returned) != set(sys.argv[1:]):
+    sys.exit(2)
 for c in casks:
-    for a in c.get('artifacts', []):
+    # Malformed artifact shapes are a partial inventory, not an empty
+    # one (#2768): artifacts as a string/dict/null, an app value that
+    # is neither string nor list, non-string/non-options elements, or
+    # a target with no basename used to be silently skipped while the
+    # cask still counted as accounted for, so its real app was falsely
+    # reported as not brew-installed. Fail closed like #2720.
+    artifacts = c.get('artifacts', [])
+    if not isinstance(artifacts, list):
+        sys.exit(2)
+    for a in artifacts:
         if isinstance(a, dict) and 'app' in a:
-            elements = a['app'] if isinstance(a['app'], list) else [a['app']]
+            if isinstance(a['app'], str):
+                elements = [a['app']]
+            elif isinstance(a['app'], list):
+                elements = a['app']
+            else:
+                sys.exit(2)
+            for e in elements:
+                if isinstance(e, str):
+                    if not e:
+                        sys.exit(2)
+                elif isinstance(e, dict):
+                    if 'target' in e and (not isinstance(e['target'], str)
+                                          or not os.path.basename(e['target'])):
+                        sys.exit(2)
+                else:
+                    sys.exit(2)
             targets = [os.path.basename(e['target']) for e in elements
                        if isinstance(e, dict) and isinstance(e.get('target'), str)]
             apps = targets if targets else [e for e in elements if isinstance(e, str)]
@@ -106,8 +136,10 @@ for c in casks:
                 if base.lower().endswith('.app'):
                     base = base[:-4]
                 lower = base.lower()
+                if not lower:
+                    sys.exit(2)
                 print(lower)
-"); then
+" "${TOKENS[@]}"); then
         echo "search: error: could not parse 'brew info --cask' output -- installed cask artifacts could not be enumerated" >&2
         exit 1
     fi
@@ -214,22 +246,45 @@ check_if_brew_installed() {
 # it no comparison is possible at all; a missing scan directory only
 # empties one of the two scan sources.)
 APPLICATIONS_DIR="${SEARCH_APPLICATIONS_DIR:-/Applications}"
-echo "Checking $APPLICATIONS_DIR..."
-if [ -d "$APPLICATIONS_DIR" ]; then
-    find "$APPLICATIONS_DIR" -maxdepth 1 -name "*.app" -print0 | while IFS= read -r -d '' app; do
-        check_if_brew_installed "$app"
-    done
-else
-    echo "$APPLICATIONS_DIR directory does not exist"
-fi
 
-echo "Checking ~/Applications..."
-if [ -d ~/Applications ]; then
-    find ~/Applications -maxdepth 1 -name "*.app" -print0 | while IFS= read -r -d '' app; do
+# A leg that exists but cannot be enumerated is not an empty leg
+# (#2834): the old `find | while` pipeline under pipefail + set -e
+# aborted the whole report on find's raw stderr -- the other leg
+# never ran and no summary distinguished partial from complete.
+# Capture each leg's enumeration with its status checked (the #957
+# treatment), name a failure, still run the other leg, and exit 1
+# at the end without claiming a complete inventory.
+SCAN_FAILED=0
+scan_applications() { # scan_applications <dir> <label>
+    local dir="$1" label="$2"
+    echo "Checking $label..."
+    if [ ! -d "$dir" ]; then
+        echo "$label directory does not exist"
+        return
+    fi
+    local list_file err_file app
+    list_file=$(mktemp)
+    err_file=$(mktemp)
+    if ! find "$dir" -maxdepth 1 -name "*.app" -print0 >"$list_file" 2>"$err_file"; then
+        echo "search: error: could not enumerate $dir -- its apps could not be inventoried" >&2
+        if [[ -s "$err_file" ]]; then
+            sed 's/^/  /' "$err_file" >&2
+        fi
+        SCAN_FAILED=1
+    fi
+    while IFS= read -r -d '' app; do
         check_if_brew_installed "$app"
-    done
-else
-    echo "~/Applications directory does not exist"
+    done < "$list_file"
+    rm -f "$list_file" "$err_file"
+}
+scan_applications "$APPLICATIONS_DIR" "$APPLICATIONS_DIR"
+scan_applications ~/Applications "~/Applications"
+
+if [[ "$SCAN_FAILED" -ne 0 ]]; then
+    count=$(wc -l < "$UNMANAGED_APPS_FILE" | tr -d ' ')
+    echo "search: error: inventory incomplete -- at least one directory could not be enumerated" >&2
+    echo "Found ${count} app(s) not installed via Homebrew in the directories that could be enumerated."
+    exit 1
 fi
 
 if [[ ! -s "$UNMANAGED_APPS_FILE" ]]; then

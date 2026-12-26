@@ -354,7 +354,7 @@ rec {
                 };
           in
           opencodePackage.override linuxHashCorrection;
-        # Three things the fork cannot know, set by an outer wrapper (only a
+        # Machine-specific defaults, set by an outer shell wrapper (only a
         # shell wrapper can expand $HOME at exec time; the fork wraps with
         # makeBinaryWrapper, whose C wrapper rejects --run):
         #
@@ -372,6 +372,9 @@ rec {
         # sweep. OPENCODE_TMPDIR still overrides. Scoped to this wrapper rather
         # than the whole machine, which would retarget nix builds too.
         # developing-today-forks/opencode#13 asks for this in core.
+        # LOCAL_EMBED_SNAPSHOT: a reproducible local Arctic snapshot, loaded only
+        # on an embeddings call; an explicit operator override still wins.
+        arctic-snapshot = pkgs.callPackage ./pkgs/arctic-snapshot/package.nix { };
         #
         # Managed single-server attach (opencode-managed-cli.mjs): OpenCode's
         # CLI (dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34) has no server-URL env
@@ -417,7 +420,8 @@ rec {
                 --set TOOL_DEFINITIONS_DIR "${./tool-definitions}" \
                 --run 'export OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"' \
                 --run 'export TMPDIR="''${OPENCODE_TMPDIR:-$HOME/.local/share/opencode/tmp}"' \
-                --run '${pkgs.coreutils}/bin/mkdir -p "$TMPDIR"'
+                --run '${pkgs.coreutils}/bin/mkdir -p "$TMPDIR"' \
+                --set-default LOCAL_EMBED_SNAPSHOT ${arctic-snapshot}
             '';
         # Not built here: the fork's mcpx, re-exposed so this flake's
         # package surface (systemPackages installs it) keeps its
@@ -501,6 +505,7 @@ rec {
       in
       ({
         inherit
+          arctic-snapshot
           bun-bin
           mcpx
           openchamber

@@ -15,8 +15,9 @@
 #   ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN
 #     (provided by the runner when the job grants id-token: write)
 #   GITHUB_OUTPUT -- receives task_id, session_id, issue_number,
-#     issue_url, the keys the Summarize step consumes.
-# Error messages and exit codes are unchanged from the inline version.
+#     issue_url, and dispatch_state, the keys the Summarize step consumes.
+# Other error messages and exit codes are unchanged from the inline version;
+# a narrowly recognized 409 claim race reports its distinct dispatch_state.
 set -euo pipefail
 # Total elapsed budget (#2697): per-call caps alone summed past the
 # caller's 10-minute job timeout (prompt 60 + 6x(OIDC 60 + POST 60)
@@ -172,6 +173,22 @@ while :; do
   attempt=$(( attempt + 1 ))
 done
 if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+  if [ "$http_code" = "409" ]; then
+    conflict_task_id="$(printf '%s' "$body" | jq -r 'if .task_id == null then empty else .task_id | tostring end' 2>/dev/null || true)"
+    conflict_error="$(printf '%s' "$body" | jq -r 'if (.error | type) == "string" then .error else empty end' 2>/dev/null || true)"
+    if [[ "$conflict_task_id" =~ ^[0-9]+$ ]] &&
+      [ "$conflict_error" = "task $conflict_task_id is no longer queued; another worker holds it" ]; then
+      echo "::notice::agents dispatch: task $conflict_task_id was claimed by another worker before this workflow launched a session." >&2
+      {
+        echo "task_id=$conflict_task_id"
+        echo "session_id="
+        echo "issue_number="
+        echo "issue_url="
+        echo "dispatch_state=already_claimed"
+      } >> "$GITHUB_OUTPUT"
+      exit 0
+    fi
+  fi
   echo "::error::agents dispatch: pm-dispatch POST /v1/sessions failed (HTTP $http_code):" >&2
   echo "$body" >&2
   exit 1
@@ -189,4 +206,5 @@ fi
   echo "session_id=$session_id"
   echo "issue_number=$issue_number"
   echo "issue_url=$issue_url"
+  echo "dispatch_state=launched"
 } >> "$GITHUB_OUTPUT"

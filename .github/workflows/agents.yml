@@ -239,14 +239,17 @@ jobs:
           BOLT_SESSION_ID: ${{ steps.bolt.outputs.session_id }}
           BOLT_ISSUE_NUMBER: ${{ steps.bolt.outputs.issue_number }}
           BOLT_ISSUE_URL: ${{ steps.bolt.outputs.issue_url }}
+          BOLT_DISPATCH_STATE: ${{ steps.bolt.outputs.dispatch_state }}
           PALETTE_TASK_ID: ${{ steps.palette.outputs.task_id }}
           PALETTE_SESSION_ID: ${{ steps.palette.outputs.session_id }}
           PALETTE_ISSUE_NUMBER: ${{ steps.palette.outputs.issue_number }}
           PALETTE_ISSUE_URL: ${{ steps.palette.outputs.issue_url }}
+          PALETTE_DISPATCH_STATE: ${{ steps.palette.outputs.dispatch_state }}
           SUGGESTIONS_TASK_ID: ${{ steps.suggestions.outputs.task_id }}
           SUGGESTIONS_SESSION_ID: ${{ steps.suggestions.outputs.session_id }}
           SUGGESTIONS_ISSUE_NUMBER: ${{ steps.suggestions.outputs.issue_number }}
           SUGGESTIONS_ISSUE_URL: ${{ steps.suggestions.outputs.issue_url }}
+          SUGGESTIONS_DISPATCH_STATE: ${{ steps.suggestions.outputs.dispatch_state }}
         run: |
           set -euo pipefail
           # One row per task with an explicit Status. The three cases
@@ -254,14 +257,17 @@ jobs:
           # not part of this run, dispatched, and dispatched but
           # returned nothing (worth a second look). The status is
           # derived from the resolve step's per-task booleans plus
-          # whether a task_id came back; the ids themselves are still
+          # the launch script's concurrent-claim state or a task_id;
+          # the ids themselves are still
           # reported verbatim, and the issue renders as a Markdown
           # link when its URL is known instead of a bare URL.
           row() {
-            local name="$1" selected="$2" task_id="$3" session_id="$4" issue_number="$5" issue_url="$6"
+            local name="$1" selected="$2" task_id="$3" session_id="$4" issue_number="$5" issue_url="$6" dispatch_state="$7"
             local status issue
             if [ "$selected" != "true" ]; then
               status="skipped - not in this run"
+            elif [ "$dispatch_state" = "already_claimed" ]; then
+              status="already claimed by another worker"
             elif [ -n "$task_id" ]; then
               status="dispatched"
             else
@@ -281,8 +287,8 @@ jobs:
             echo ""
             echo "| Task | Status | task_id | session_id | issue |"
             echo "| --- | --- | --- | --- | --- |"
-            row bolt "$RESOLVED_HAS_BOLT" "$BOLT_TASK_ID" "$BOLT_SESSION_ID" "$BOLT_ISSUE_NUMBER" "$BOLT_ISSUE_URL"
-            row palette "$RESOLVED_HAS_PALETTE" "$PALETTE_TASK_ID" "$PALETTE_SESSION_ID" "$PALETTE_ISSUE_NUMBER" "$PALETTE_ISSUE_URL"
-            row suggestions "$RESOLVED_HAS_SUGGESTIONS" "$SUGGESTIONS_TASK_ID" "$SUGGESTIONS_SESSION_ID" "$SUGGESTIONS_ISSUE_NUMBER" "$SUGGESTIONS_ISSUE_URL"
+            row bolt "$RESOLVED_HAS_BOLT" "$BOLT_TASK_ID" "$BOLT_SESSION_ID" "$BOLT_ISSUE_NUMBER" "$BOLT_ISSUE_URL" "$BOLT_DISPATCH_STATE"
+            row palette "$RESOLVED_HAS_PALETTE" "$PALETTE_TASK_ID" "$PALETTE_SESSION_ID" "$PALETTE_ISSUE_NUMBER" "$PALETTE_ISSUE_URL" "$PALETTE_DISPATCH_STATE"
+            row suggestions "$RESOLVED_HAS_SUGGESTIONS" "$SUGGESTIONS_TASK_ID" "$SUGGESTIONS_SESSION_ID" "$SUGGESTIONS_ISSUE_NUMBER" "$SUGGESTIONS_ISSUE_URL" "$SUGGESTIONS_DISPATCH_STATE"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "agents summary written for repo=${RESOLVED_REPO} tasks=${RESOLVED_TASKS}"

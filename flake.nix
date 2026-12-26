@@ -335,19 +335,19 @@ rec {
         # to maintain with a local override over a private mcpx build
         # is now true by construction (#1384).
         # The December fork pins carry stale Linux node_modules hashes.
-        # The 2026-12-05 flake-packages-build run measured these actual FOD
-        # hashes for the locked OpenCode and OpenChamber revisions; scope the
-        # corrections to Linux so the forks' other platform hashes still apply.
+        # Run 51956392699 measured this OpenCode FOD hash for revision
+        # b8146d1; scope the correction to Linux so other platform hashes
+        # from the fork still apply.
         opencode-unwrapped =
           let
             upstreamOpencode = inputs.openchamber.inputs.opencode;
             opencodePackage = upstreamOpencode.packages.${system}.opencode;
             linuxHashCorrection =
               pkgs.lib.optionalAttrs
-                (system == "x86_64-linux" && upstreamOpencode.rev == "dbee52db7c3544ad5f54e4e4854ea8d36ea4bc34")
+                (system == "x86_64-linux" && upstreamOpencode.rev == "b8146d1196f11280e79413b21eb77d85c1294f78")
                 {
                   node_modules = upstreamOpencode.packages.${system}.node_modules_updater.override {
-                    hash = "sha256-UYYhFypeHBRK0VgSm7/jGQQEMQ85CsyO6Kc84DmExwc=";
+                    hash = "sha256-dySitVzoY9H/nMx2f+XQXNWVbDDU8FsESqHwDD34+Dk=";
                   };
                 };
           in

@@ -902,15 +902,16 @@ def verify_adopted_core_registry(
     """Bind an orphaned (ppid=1) Core to OpenChamber's managed-process registry.
 
     `ppid=1` alone proves nothing: launchd re-parents any orphan. Acceptance
-    requires the registry record `managed-opencode/<pid>.json` (in the managed
-    store's directory, or OPENCODE_BARRIER_MANAGED_REGISTRY_DIR) to name the
+    requires the registry record `managed-opencode/web/<pid>.json` (OpenChamber
+    scopes its registry by runtime; OPENCODE_BARRIER_MANAGED_REGISTRY_DIR
+    overrides the directory) to name the
     ACTUAL live launchd Chamber (`ownerPid` == oc_pid) and, where the record
     carries process-birth identity, to match the live Core and Chamber
     lstarts. A missing, malformed, foreign-owned, or stale record refuses.
     This is Chamber-to-Core adoption evidence only; the Core-to-DB owner
     sidecar check (verify_owner_sidecar) stays separate.
     """
-    registry_dir = cfg["registry_dir"] or os.path.dirname(cfg["store_path"])
+    registry_dir = cfg["registry_dir"] or os.path.join(os.path.dirname(cfg["store_path"]), "web")
     record_path = os.path.join(registry_dir, f"{core_pid}.json")
     if not os.path.lexists(record_path):
         raise RuntimeError(

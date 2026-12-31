@@ -153,8 +153,8 @@ rec {
     # in that nixpkgs, and a different bun can lay node_modules out
     # differently and miss the fixed-output hash.
     openchamber = {
-      url = "github:developing-today-forks/openchamber/6588e06550b3b34a280db62d2bf7440e8c8a6b7b";
-      # Its own tested lock now carries the OpenCode Darwin hash repair.
+      url = "github:developing-today-forks/openchamber/84a231dbd2da27efb8915fb60dbf1c1a15a43f22";
+      # Pinned at the session-index page-cap fix (openchamber#3435).
       # Consume that whole chain without a consumer override; retain the
       # matching nixpkgs/Bun and mcpx rather than floating mcpx separately.
     };
@@ -1029,7 +1029,7 @@ rec {
               cp $src/scripts/skill-trigger-eval.mjs $src/scripts/skill-trigger-eval.test.mjs scripts/
               cp $src/.agents/skills/delegate/scripts/jsonc.mjs $src/.agents/skills/delegate/scripts/pools.mjs $src/.agents/skills/delegate/scripts/pools.test.mjs .agents/skills/delegate/scripts/
               cp $src/opencode-managed-cli.mjs $src/opencode-managed-cli.test.mjs ./
-              cp $src/opencode-global.jsonc $src/opencode-pool-levels.test.mjs $src/opencode-managed-ps.test.py ./
+              cp $src/opencode-global.jsonc $src/opencode-pool-levels.test.mjs $src/opencode-routing-retirement.test.mjs $src/opencode-managed-ps.test.py ./
               chmod -R u+w scripts .agents opencode-managed-cli.mjs opencode-managed-cli.test.mjs
               export HOME="$TMPDIR/home"
               export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
@@ -1042,6 +1042,7 @@ rec {
               node .agents/skills/delegate/scripts/pools.test.mjs
               node --test opencode-managed-cli.test.mjs
               node --test opencode-pool-levels.test.mjs
+              node --test opencode-routing-retirement.test.mjs
               node --test pkgs/codedb/auto-mcp.test.mjs
               python3 opencode-managed-ps.test.py ${managedWrapperRecipe} "${psPkg}/bin/ps"
               touch $out

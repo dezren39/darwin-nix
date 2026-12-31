@@ -15,8 +15,9 @@
   //
   // The live file's original header (caller-level compatibility updated below):
   // Copilot-machine pools — built 2026-11-16 from AA Intelligence Index v5.1
-  // (score + time/task only; cost ignored). Each pool leg below is annotated
-  // "AA <score> @ <minutes> min" from that index.
+  // (score + time/task only; cost ignored). Retained "AA <score> @ <minutes>
+  // min" annotations apply only to the original indexed model, not to the
+  // updated Opus and Sonnet legs.
   // Gemini 4 Hydrogen: every route, hidden entry and pool leg for it is kept
   // below but commented out; uncomment those lines to re-enable it.
   // Models blocked for this use case, or leaving Copilot, are deliberately
@@ -41,7 +42,7 @@
   "compaction": { "auto": true, "buffer": 8192 },
   "websearch": { "provider": "random" },
 
-  "model": "github-copilot/claude-opus-5.5",
+  "model": "github-copilot/claude-opus-5.6",
   "default_agent": "build",
   // No agent pins a model, so a subagent runs its parent's model unless its
   // launch names one (instructions/work-strategies.md, the delegate skill).
@@ -72,6 +73,7 @@
         "claude-haiku-5.5": { "limit": { "input": 98192 } },
         "claude-haiku-4.5": { "limit": { "input": 98192 } },
         "claude-sonnet-5.5": { "limit": { "input": 208192 } },
+        "claude-sonnet-5.6": { "limit": { "input": 208192 } },
         "claude-sonnet-5": { "limit": { "input": 208192 } },
         "gemini-4-carbon": { "limit": { "input": 208192 } },
         "gemini-4-neon": { "limit": { "input": 208192 } },
@@ -81,6 +83,7 @@
         "gpt-5.3-codex": { "limit": { "input": 208192 } },
         // End warming trial: insufficient telemetry to attribute savings.
         "claude-opus-5.5": { "limit": { "input": 208192 }, "settings": { "cache": { "warming": false } } },
+        "claude-opus-5.6": { "limit": { "input": 208192 }, "settings": { "cache": { "warming": false } } },
         "gpt-6.1-sol": { "disabled": true, "settings": { "cache": { "warming": false } } },
         "gpt-6.2-sol": {
           "limit": { "input": 248192 },
@@ -134,8 +137,9 @@
         }
       },
       "sol": {
-        "name": "GPT-6.2 Sol (Copilot)",
-        "targets": ["github-copilot/gpt-6.2-sol"],
+        // Keep the route ID for existing callers; it now serves Sonnet.
+        "name": "Claude Sonnet 5.6 (Sol compatibility)",
+        "targets": ["github-copilot/claude-sonnet-5.6"],
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
@@ -152,8 +156,8 @@
         }
       },
       "sonnet": {
-        "name": "Claude Sonnet 5.5 (Copilot)",
-        "targets": ["github-copilot/claude-sonnet-5.5"],
+        "name": "Claude Sonnet 5.6 (Copilot)",
+        "targets": ["github-copilot/claude-sonnet-5.6"],
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
@@ -161,8 +165,8 @@
         }
       },
       "opus": {
-        "name": "Claude Opus 5.5 (Copilot)",
-        "targets": ["github-copilot/claude-opus-5.5"],
+        "name": "Claude Opus 5.6 (Copilot)",
+        "targets": ["github-copilot/claude-opus-5.6"],
         "selection": "ordered",
         "autonomy": "rules",
         "health": {
@@ -204,7 +208,7 @@
       "small": {
         "levels": ["low", "medium", "high"],
         "targets": [
-          "opencode-route/sol#low",          // AA 34.8 @ 1.9 min
+          "opencode-route/sol#low",
           // "opencode-route/hydrogen#low",  // AA 26.9 @ 1.4 min
           "opencode-route/haiku#medium"      // AA 24.6 @ 4.0 min
         ],
@@ -219,7 +223,7 @@
         "targets": [
           "opencode-route/terra#medium",        // AA 38.2 @ 2.8 min
           // "opencode-route/hydrogen#medium",  // AA 41.2 @ 3.8 min
-          "opencode-route/opus#low"             // AA 34.8 @ 3.0 min
+          "opencode-route/opus#low"
         ],
         "selection": "ordered",
         "autonomy": "agent",
@@ -230,9 +234,9 @@
       "scout": {
         "levels": ["low", "medium", "high"],
         "targets": [
-          "opencode-route/sol#medium",          // AA 46.4 @ 4.3 min
+          "opencode-route/sol#medium",
           // "opencode-route/hydrogen#medium",  // AA 41.2 @ 3.8 min
-          "opencode-route/opus#low"             // AA 34.8 @ 3.0 min
+          "opencode-route/opus#low"
         ],
         "selection": "ordered",
         "autonomy": "agent",
@@ -243,8 +247,8 @@
       "workhorse": {
         "levels": ["low", "medium", "high"],
         "targets": [
-          "opencode-route/opus#medium",       // AA 48.2 @ 6.9 min
-          "opencode-route/sol#high",          // AA 50.3 @ 7.6 min
+          "opencode-route/opus#medium",
+          "opencode-route/sol#high",
           // "opencode-route/hydrogen#high",  // AA 50.8 @ 8.4 min
         ],
         "selection": "ordered",
@@ -256,8 +260,8 @@
       "specialist": {
         "levels": ["low", "medium", "high"],
         "targets": [
-          "opencode-route/sol#xhigh",         // AA 52.5 @ 9.9 min
-          "opencode-route/opus#xhigh",        // AA 57.4 @ 15.7 min
+          "opencode-route/sol#xhigh",
+          "opencode-route/opus#xhigh",
           // "opencode-route/hydrogen#xhigh", // AA 53.9 @ 14.8 min
         ],
         "selection": "ordered",
@@ -270,8 +274,8 @@
         "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/carbon#high",       // AA 60.0 @ 32.1 min
-          "opencode-route/opus#max",          // AA 59.1 @ 24.9 min
-          "opencode-route/sol#max"            // AA 54.6 @ 22.9 min
+          "opencode-route/opus#max",
+          "opencode-route/sol#max"
         ],
         "selection": "ordered",
         "autonomy": "agent",
@@ -283,8 +287,7 @@
         "levels": ["low", "medium", "high"],
         "targets": [
           "opencode-route/carbon#medium",     // AA 58.3 @ 28.4 min
-          "opencode-route/sol#max",           // AA 54.6 @ 22.9 min
-          "opencode-route/sonnet#max"         // AA 54.5 @ 31.4 min
+          "opencode-route/sol#high"          // Same live effort; the Sonnet leaf appears only once.
         ],
         "selection": "ordered",
         "autonomy": "agent",

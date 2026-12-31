@@ -1,0 +1,883 @@
+SidePulse patch 5/6 -- local, dezren39/darwin-nix.
+Source: the dezren39 patch stack on inteliwear/sidepulse ffb1d3c, ported by hand.
+Base: inteliwear/sidepulse 4fb9f1de2909903ab9526342af7d683c31d114b4
+Applies after sidepulse-04-opencode-t3.patch at zero fuzz. Tracking: dezren39/darwin-nix#327.
+
+Status-bar menu and settings window: the controls and views of every patch above.
+
+diff --git a/src/sidepulse/status_bar.py b/src/sidepulse/status_bar.py
+index 53d298acbbdf..9a8c69695f4c 100644
+--- a/src/sidepulse/status_bar.py
++++ b/src/sidepulse/status_bar.py
+@@ -74,7 +74,7 @@ try:
+         NSWindowStyleMaskTitled,
+         NSSquareStatusItemLength,
+     )
+-    from Foundation import NSDate, NSMutableAttributedString, NSRunLoop, NSRunLoopCommonModes, NSObject, NSString, NSTimer, NSTimeZone, NSURL
++    from Foundation import NSDate, NSMutableAttributedString, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSObject, NSString, NSTimer, NSTimeZone, NSURL
+ except ImportError as exc:  # pragma: no cover - only exercised on non-macOS setups.
+     raise SystemExit(
+         f"The status-bar app requires PyObjC/AppKit ({exc}):\n"
+@@ -97,7 +97,9 @@ from .audit import (
+     export_status_audit_csv,
+     export_status_audit_html,
+     read_status_history_records,
++    rotate_status_audit_log,
+ )
++from .collector import is_child_row
+ from .device_writer import (
+     DEFAULT_FILE_NAME,
+     MOUNT_ROOT,
+@@ -146,6 +148,14 @@ from .led_status import (
+     program_for_agent_mode,
+ )
+ from .links import IOSLink, load_ios_links, remove_ios_link, send_ios_program
++from .display_policy import (
++    correct_for_device,
++    dnd_is_active,
++    dnd_suppresses_mode,
++    resolve_agent_animation,
++    settings_after_dnd_schedule_transition,
++)
++from .settings import AGENT_ANIMATION_CUSTOM, AgentAnimationSetting
+ from .virtual_device import (
+     FRAME_INTERVAL,
+     VIRTUAL_DEVICE_ID,
+@@ -170,6 +180,7 @@ from .providers import (
+     detect_grok_config,
+     detect_junie_config,
+     detect_opencode_config,
++    opencode_plugin_is_legacy,
+     default_state_dir,
+ )
+ from .sd_eject_guard_launch import (
+@@ -189,6 +200,7 @@ from .session_actions import (
+     available_session_open_targets,
+     default_session_open_action,
+     default_session_open_target,
++    is_bare_t3_origin,
+     is_t3_origin,
+     jetbrains_terminal_ide,
+     preferred_session_open_actions,
+@@ -230,6 +242,8 @@ from .settings import (
+     AGENT_ANIMATION_PURPLE_LID_OPEN,
+     AGENT_ANIMATION_PURPLE_TIDE,
+     AGENT_ANIMATION_SOLID_GREEN,
++    AGENT_ANIMATION_ERROR_RED,
++    AGENT_ANIMATION_SUCCESS_FLASH,
+     AGENT_ANIMATION_BUILT_IN_PROFILE_IDS,
+     DEFAULT_HISTORY_TIMEFRAME_SECONDS,
+     DEFAULT_SESSION_TIMEOUT_SECONDS,
+@@ -409,6 +423,8 @@ STATUS_BAR_KEEPALIVE_VOLUME_NAMES = (
+ STATUS_BAR_REFRESH_SECONDS = 2.0
+ STATUS_HISTORY_SAMPLE_SECONDS = 15.0
+ STATUS_BAR_DEVICE_POLL_SECONDS = 2.0
++SETTINGS_MESSAGE_SECONDS = 6.0
++CONTEXT_PERCENT_MENU_THRESHOLD = 70.0
+ SIDEPULSE_NOTCH_FEATURE_ENABLED = True
+ STATUS_BAR_MAX_LINES_PER_SOURCE = 500
+ SETTINGS_WINDOW_WIDTH = 680
+@@ -564,12 +580,14 @@ class StatusBarController(NSObject):
+         self.setup_window = None
+         self.settings_fields = {}
+         self.settings_buttons = {}
++        self.settings_message_generation = 0
+         self.setup_fields = {}
+         self.setup_buttons = {}
+         self.last_snapshot = None
+         self.last_battery_snapshot = None
+         self.last_battery_error = None
+         self.battery_preview_until = 0.0
++        self.last_lid_closed = None
+         self.current_state = STATE_IDLE
+         self.device_errors = {}
+         self.firmware_reader = FirmwareStatusReader()
+@@ -588,8 +606,10 @@ class StatusBarController(NSObject):
+         return self
+ 
+     def applicationDidFinishLaunching_(self, _notification):
++        NSProcessInfo.processInfo().setProcessName_("SidePulse")
+         NSApp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+         install_standard_edit_menu()
++        self.remove_unavailable_virtual_device()
+         log_status_bar("launching status item")
+         self.start_event_server()
+ 
+@@ -629,6 +649,22 @@ class StatusBarController(NSObject):
+             # Let the status item reach the menu bar before opening its menu.
+             self.performSelector_withObject_afterDelay_("openStatusMenu:", None, 0.3)
+ 
++    def remove_unavailable_virtual_device(self) -> None:
++        if SIDEPULSE_NOTCH_FEATURE_ENABLED:
++            return
++        has_virtual_device = any(
++            device.device_id == VIRTUAL_DEVICE_ID for device in self.settings.devices
++        )
++        if not self.settings.virtual_status_device_enabled and not has_virtual_device:
++            return
++        try:
++            self.settings = self.settings.with_virtual_status_device(False)
++            self.settings = self.settings.without_device(VIRTUAL_DEVICE_ID)
++            save_settings(self.settings)
++            log_status_bar("removed unavailable SidePulse Notch setting")
++        except Exception as exc:
++            log_status_bar(f"could not remove unavailable SidePulse Notch setting: {exc}")
++
+     def applicationShouldHandleReopen_hasVisibleWindows_(self, _application, _visible):
+         # Launching the app again from Spotlight, Finder or the Dock.
+         self.show_status_menu()
+@@ -649,6 +685,7 @@ class StatusBarController(NSObject):
+ 
+     @objc.IBAction
+     def refresh_(self, _sender):
++        self.apply_due_dnd_schedule()
+         try:
+             snapshot = self.monitor.snapshot(include_stale=False)
+         except Exception as exc:
+@@ -669,6 +706,7 @@ class StatusBarController(NSObject):
+ 
+         self.daemon_unavailable_since = time.monotonic()
+         self.last_snapshot = snapshot
++        self.last_lid_closed = getattr(self.monitor, 'runtime', {}).get('lid_closed')
+         self.refresh_t3_monitoring()
+         battery_snapshot = self.read_battery_snapshot()
+         state = state_for_mode(snapshot.aggregate.mode)
+@@ -1124,6 +1162,34 @@ class StatusBarController(NSObject):
+         self.set_settings_message(message)
+         self.refresh_settings_window()
+ 
++    @objc.IBAction
++    def toggleLidClosedLedIdle_(self, _sender):
++        self.set_lid_closed_led_idle(not self.settings.lid_closed_led_idle_enabled)
++
++    @objc.IBAction
++    def setLidClosedLedIdleFromCheckbox_(self, sender):
++        self.set_lid_closed_led_idle(sender.state() == NSOnState)
++
++    @objc.IBAction
++    def clearAgents_(self, _sender):
++        self.clear_agents()
++
++    @objc.IBAction
++    def acknowledgeErrors_(self, _sender):
++        self.acknowledge_errors()
++
++    @objc.IBAction
++    def toggleDnd_(self, _sender):
++        self.set_dnd_enabled(not self.settings.dnd_enabled)
++
++    @objc.IBAction
++    def setDndFromCheckbox_(self, sender):
++        self.set_dnd_enabled(sender.state() == NSOnState)
++
++    @objc.IBAction
++    def saveDndSettings_(self, _sender):
++        self.save_dnd_schedule_from_fields()
++
+     @objc.IBAction
+     def toggleCodexTranscripts_(self, sender):
+         self.set_transcript_monitoring("codex", sender.state() == NSOnState)
+@@ -1361,6 +1427,22 @@ class StatusBarController(NSObject):
+         if previous != state:
+             log_status_bar(f"state={state.label}")
+ 
++    def menuNeedsUpdate_(self, menu):
++        # Rebuild as the menu opens, so it never shows the last tick's sessions.
++        if self.status_item is None or menu != self.status_item.menu():
++            return
++        try:
++            snapshot = self.monitor.snapshot(include_stale=False)
++        except Exception as exc:
++            log_status_bar(f"menu rebuild error: {exc}")
++            return
++        self.last_snapshot = snapshot
++        source = build_menu(snapshot, state_for_mode(snapshot.aggregate.mode), self)
++        menu.removeAllItems()
++        for item in list(source.itemArray()):
++            source.removeItem_(item)
++            menu.addItem_(item)
++
+     def menuWillOpen_(self, menu):
+         self.tracking_status_menu = menu
+         self.update_status_menu_icons()
+@@ -1516,6 +1598,8 @@ class StatusBarController(NSObject):
+         NSApp.activateIgnoringOtherApps_(True)
+ 
+     def tabView_didSelectTabViewItem_(self, tab_view, tab_item) -> None:
++        self.settings_message_generation += 1
++        set_field_value(self.settings_fields.get("message"), "")
+         window = self.settings_window or tab_view.window()
+         if window is None:
+             return
+@@ -1649,6 +1733,16 @@ class StatusBarController(NSObject):
+         set_field_value(self.setup_fields.get("herdr_status"), hook_status_text(herdr))
+         self.set_setup_checkbox("herdr", herdr_available, enabled=herdr_available and not herdr.hooks_enabled)
+         self.set_setup_checkbox("t3code", True, enabled=not self.settings.t3code_enabled)
++        integrations_installed = all(
++            config.hooks_enabled for config in (
++                detect_codex_config(), detect_claude_config(), detect_grok_config(), detect_opencode_config(),
++            )
++        )
++        set_field_value(
++            self.setup_fields.get("opencode_status"),
++            "Installed" if integrations_installed else "Not installed",
++        )
++        self.set_setup_checkbox("opencode", True, enabled=not integrations_installed)
+         eject_uninstall = self.setup_buttons.get("eject_guard_uninstall")
+         if eject_uninstall is not None:
+             eject_uninstall.setEnabled_(eject_installed)
+@@ -1699,6 +1793,20 @@ class StatusBarController(NSObject):
+         errors: list[str] = []
+         opened_sleep_installer = False
+ 
++        if checkbox_is_on(self.setup_buttons.get("opencode")):
++            try:
++                results = (
++                    install_codex_hooks(), install_claude_hooks(),
++                    install_grok_hooks(), install_opencode_plugin(),
++                )
++                messages.append(
++                    "Agent integrations installed."
++                    if any(result.changed for result in results)
++                    else "Agent integrations already installed."
++                )
++            except Exception as exc:
++                errors.append(f"Agent integrations failed: {exc}")
++
+         if checkbox_is_on(self.setup_buttons.get("launch")) and not launch_agent_installed():
+             try:
+                 result = install_launch_agent(start=False)
+@@ -1805,6 +1913,17 @@ class StatusBarController(NSObject):
+         set_checkbox_state(
+             self.settings_buttons.get("hide_sessions_on_exit"), self.settings.hide_sessions_on_exit,
+         )
++        set_checkbox_state(
++            self.settings_buttons.get("lid_closed_led_idle"),
++            self.settings.lid_closed_led_idle_enabled,
++        )
++        set_checkbox_state(self.settings_buttons.get("dnd_enabled"), self.settings.dnd_enabled)
++        set_checkbox_state(
++            self.settings_buttons.get("dnd_schedule"), self.settings.dnd_schedule_enabled,
++        )
++        set_field_value(self.settings_fields.get("dnd_start_time"), self.settings.dnd_start_time)
++        set_field_value(self.settings_fields.get("dnd_end_time"), self.settings.dnd_end_time)
++        set_field_value(self.settings_fields.get("dnd_status"), dnd_status_text(self.settings))
+ 
+         codex = detect_codex_config()
+         claude = detect_claude_config()
+@@ -1973,9 +2092,22 @@ class StatusBarController(NSObject):
+             chart.setRecords_(records)
+ 
+     def set_settings_message(self, message: str) -> None:
++        self.settings_message_generation += 1
+         set_field_value(self.settings_fields.get("message"), message)
+         if message:
+             log_status_bar(f"settings: {message}")
++            NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
++                SETTINGS_MESSAGE_SECONDS,
++                self,
++                "clearSettingsMessage:",
++                self.settings_message_generation,
++                False,
++            )
++
++    @objc.IBAction
++    def clearSettingsMessage_(self, timer):
++        if int(timer.userInfo()) == self.settings_message_generation:
++            set_field_value(self.settings_fields.get("message"), "")
+ 
+     def set_session_terminal(
+         self,
+@@ -2015,6 +2147,15 @@ class StatusBarController(NSObject):
+     def exportDebugHtml_(self, _sender):
+         self.export_debug_log("html")
+ 
++    @objc.IBAction
++    def archiveDebugLog_(self, _sender):
++        path = default_status_audit_log_path()
++        if rotate_status_audit_log(path, max_bytes=1):
++            self.set_settings_message("Debug log archived and cleared.")
++        else:
++            self.set_settings_message("Debug log is already empty.")
++        self.refresh_settings_window()
++
+     @objc.IBAction
+     def refreshHistoryChart_(self, _sender):
+         self.refresh_history_chart()
+@@ -2155,6 +2296,118 @@ class StatusBarController(NSObject):
+         self.refresh_settings_window()
+         self.refresh_(None)
+ 
++    def set_lid_closed_led_idle(self, enabled: bool) -> None:
++        try:
++            settings = load_settings().with_lid_closed_led_idle(enabled)
++            save_settings(settings)
++        except Exception as exc:
++            self.set_settings_message(f"Could not save settings: {exc}")
++            self.refresh_settings_window()
++            return
++
++        self.settings = settings
++        self.set_settings_message(
++            "LEDs idle while the lid is closed."
++            if enabled
++            else "LEDs keep their normal display while the lid is closed."
++        )
++        self.refresh_settings_window()
++        self.refresh_(None)
++
++    def acknowledge_errors(self) -> None:
++        """Mark every latched session error handled."""
++        try:
++            cleared = daemon_command({'type': 'acknowledge_errors'})['cleared']
++        except Exception as exc:
++            log_status_bar(f"acknowledge errors error: {exc}")
++            self.set_settings_message(f"Could not clear session errors: {exc}")
++            return
++        if not cleared:
++            self.set_settings_message("No session errors to clear.")
++            return
++        log_status_bar(f"session errors acknowledged count={cleared}")
++        self.set_settings_message(
++            f"Cleared {cleared} session error{'' if cleared == 1 else 's'}."
++        )
++        self.refresh_(None)
++
++    def clear_agents(self) -> None:
++        try:
++            cleared = daemon_command({'type': 'clear_agents'})['cleared']
++            daemon_command({'type': 'release_agents'})
++        except Exception as exc:
++            log_status_bar(f"clear agents error: {exc}")
++            self.set_settings_message(f"Could not clear agents: {exc}")
++            return
++
++        log_status_bar(f"agents cleared count={cleared}")
++        self.refresh_(None)
++
++    def set_dnd_enabled(self, enabled: bool) -> None:
++        try:
++            settings = load_settings().with_dnd(enabled=enabled)
++            save_settings(settings)
++        except Exception as exc:
++            self.set_settings_message(f"Could not save DND setting: {exc}")
++            self.refresh_settings_window()
++            return
++
++        self.settings = settings
++        self.set_settings_message(dnd_status_text(self.settings))
++        self.refresh_settings_window()
++        self.refresh_(None)
++
++    def save_dnd_schedule_from_fields(self) -> None:
++        start_time = text_control_value(
++            self.settings_fields.get("dnd_start_time")
++        ).strip()
++        end_time = text_control_value(
++            self.settings_fields.get("dnd_end_time")
++        ).strip()
++        schedule_enabled = checkbox_is_on(
++            self.settings_buttons.get("dnd_schedule")
++        )
++        try:
++            settings = load_settings().with_dnd(
++                schedule_enabled=schedule_enabled,
++                start_time=start_time,
++                end_time=end_time,
++                schedule_transition="",
++            )
++            if schedule_enabled:
++                settings = settings_after_dnd_schedule_transition(settings, force=True)
++            save_settings(settings)
++        except Exception as exc:
++            self.set_settings_message(f"Could not save DND schedule: {exc}")
++            self.refresh_settings_window()
++            return
++
++        self.settings = settings
++        self.set_settings_message(
++            f"DND schedule {'enabled' if schedule_enabled else 'disabled'}: "
++            f"{self.settings.dnd_start_time}–{self.settings.dnd_end_time}."
++        )
++        self.refresh_settings_window()
++        self.refresh_(None)
++
++    def apply_due_dnd_schedule(self, now: datetime | None = None) -> bool:
++        if settings_after_dnd_schedule_transition(self.settings, now) == self.settings:
++            return False
++        previous_enabled = self.settings.dnd_enabled
++        try:
++            settings = settings_after_dnd_schedule_transition(load_settings(), now)
++            save_settings(settings)
++        except Exception as exc:
++            log_status_bar(f"dnd schedule save error: {exc}")
++            return False
++        self.settings = settings
++        self.refresh_settings_window()
++        if previous_enabled != self.settings.dnd_enabled:
++            log_status_bar(
++                f"dnd schedule switched {'on' if self.settings.dnd_enabled else 'off'}"
++            )
++        return True
++
+     def set_device_display(self, device_id: str | None, display: str) -> None:
+         if not device_id:
+             return
+@@ -2263,6 +2516,7 @@ class StatusBarController(NSObject):
+         if not SIDEPULSE_NOTCH_FEATURE_ENABLED:
+             try:
+                 self.settings = self.settings.with_virtual_status_device(False)
++                self.settings = self.settings.without_device(VIRTUAL_DEVICE_ID)
+                 save_settings(self.settings)
+             except Exception as exc:
+                 self.set_settings_message(f"Could not disable SidePulse Notch: {exc}")
+@@ -2489,6 +2743,8 @@ class StatusBarController(NSObject):
+         kind, value = target
+         if kind == "url":
+             open_url(value)
++        elif kind == "application":
++            open_host_application(value)
+         elif kind == "terminal":
+             open_terminal_command(
+                 value,
+@@ -2798,6 +3054,10 @@ class StatusBarController(NSObject):
+                     animation_style=animation_style,
+                     custom_program=custom_program,
+                 )
++                # A preview must look like the device the user owns.
++                program = correct_for_device(
++                    getattr(self, 'settings', None), program, led_count_for_target(device.target),
++                )
+                 target = write_led_program(
+                     program,
+                     device_path=device.target,
+@@ -2999,6 +3259,8 @@ class StatusBarController(NSObject):
+     def active_led_display_kind(self, snapshot: BatterySnapshot | None) -> str:
+         if self.settings.led_display == LED_DISPLAY_CUSTOM:
+             return LED_DISPLAY_CUSTOM
++        if self.led_idle_override_active():
++            return LED_DISPLAY_AGENT
+         if self.settings.led_display == LED_DISPLAY_BATTERY:
+             return LED_DISPLAY_BATTERY
+         if snapshot is not None and time.monotonic() < self.battery_preview_until:
+@@ -3179,13 +3441,23 @@ class StatusBarController(NSObject):
+     ) -> str:
+         if device.display == LED_DISPLAY_CUSTOM:
+             return LED_DISPLAY_CUSTOM
++        if self.led_idle_override_active():
++            return LED_DISPLAY_AGENT
+         if device.display == LED_DISPLAY_BATTERY:
+             return LED_DISPLAY_BATTERY
+         if battery_snapshot is not None and time.monotonic() < self.battery_preview_until:
+             return LED_DISPLAY_BATTERY
+         return LED_DISPLAY_AGENT
+ 
++    def led_idle_override_active(self) -> bool:
++        """True while the lid-closed setting should force the LEDs to Idle."""
++        return bool(self.settings.lid_closed_led_idle_enabled) and self.last_lid_closed is True
++
+     def sync_leds(self, mode, battery_snapshot, display_kind) -> None:
++        if self.led_idle_override_active():
++            mode = AgentMode.IDLE_READY
++            battery_snapshot = None
++            display_kind = LED_DISPLAY_AGENT
+         # The virtual Notch is a view. Physical output and timers belong to the daemon.
+         if self.leds_enabled:
+             self.sync_virtual_status_device(mode, battery_snapshot)
+@@ -3214,6 +3486,13 @@ class StatusBarController(NSObject):
+         if display == LED_DISPLAY_CUSTOM:
+             self.virtual_status_device.hide()
+             return
++        # The daemon decides what the LEDs show; the Notch repeats its last answer.
++        frame = getattr(getattr(self, 'monitor', None), 'runtime', {}).get('display') or {}
++        if frame:
++            mode = AgentMode(frame['mode'])
++        if frame.get('off', dnd_suppresses_mode(self.settings, mode)):
++            self.virtual_status_device.hide()
++            return
+         if display == LED_DISPLAY_BATTERY and battery_snapshot is not None:
+             self.virtual_status_device.set_program(
+                 program_for_battery(
+@@ -3223,15 +3502,21 @@ class StatusBarController(NSObject):
+                 )
+             )
+         else:
+-            animation = self.settings.agent_animation(mode)
++            if frame.get('arrival'):
++                animation = AgentAnimationSetting(
++                    style=AGENT_ANIMATION_CUSTOM, custom_program=frame['arrival'])
++            else:
++                animation = resolve_agent_animation(
++                    self.settings, frame.get('signals', ()), mode, frame.get('phase', 0))
+             try:
+-                program = program_for_agent_mode(
++                program = correct_for_device(self.settings, program_for_agent_mode(
+                     mode,
+                     led_count=8,
+                     brightness=device.brightness,
+                     animation_style=animation.style,
+                     custom_program=animation.custom_program,
+-                )
++                    active_count=frame.get('active_count', 1),
++                ), 8)
+             except DeviceWriteError as exc:
+                 log_status_bar(f"virtual animation error {MODE_LABELS[mode]}: {exc}")
+                 return
+@@ -3250,6 +3535,23 @@ class StatusBarController(NSObject):
+             daemon_command(command, timeout=5)
+         except Exception as exc:
+             self.set_settings_message(f'Could not play lid animation: {exc}')
++            return
++        devices = [
++            device for device in self.status_bar_devices(remember=False)
++            if (
++                device.connected
++                and device.device_id != VIRTUAL_DEVICE_ID
++                and device.remote_link is None
++                and device.display != LED_DISPLAY_CUSTOM
++            )
++        ]
++        if not devices:
++            self.set_settings_message("No connected SidePulse device is available for preview.")
++            return
++        self.set_settings_message(
++            f"Previewing {LID_ANIMATION_LABELS[kind]} on {len(devices)} device"
++            f"{'s' if len(devices) != 1 else ''}."
++        )
+ 
+ 
+     def connect_device(self) -> None:
+@@ -3326,6 +3628,23 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) ->
+             )
+             menu.addItem_(session_item)
+ 
++    if any(statuses for _title, statuses in sections):
++        clear_agents = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
++            "Clear Agents & Idle LEDs", "clearAgents:", "",
++        )
++        clear_agents.setTarget_(target)
++        menu.addItem_(clear_agents)
++    # Offered only when there is something to acknowledge, so the menu does not
++    # grow a permanently dead entry.
++    latched = getattr(getattr(target, 'monitor', None), 'runtime', {}).get('latched_errors', 0)
++    if latched:
++        acknowledge = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
++            f"Clear {latched} Session Error{'' if latched == 1 else 's'}",
++            "acknowledgeErrors:", "",
++        )
++        acknowledge.setTarget_(target)
++        menu.addItem_(acknowledge)
++
+     menu.addItem_(NSMenuItem.separatorItem())
+     devices = target.status_bar_devices()
+     errors = getattr(target, 'device_errors', {})
+@@ -3344,6 +3663,26 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) ->
+         virtual_toggle.setTarget_(target)
+         menu.addItem_(virtual_toggle)
+ 
++    menu.addItem_(NSMenuItem.separatorItem())
++    menu.addItem_(disabled_menu_item("Closed Lid"))
++    lid_idle = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
++        "Idle LEDs When Lid Closed", "toggleLidClosedLedIdle:", "",
++    )
++    lid_idle.setTarget_(target)
++    lid_idle.setState_(1 if target.settings.lid_closed_led_idle_enabled else 0)
++    menu.addItem_(lid_idle)
++    menu.addItem_(disabled_menu_item("Do Not Disturb"))
++    dnd_enabled = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
++        "DND On", "toggleDnd:", "",
++    )
++    dnd_enabled.setTarget_(target)
++    dnd_enabled.setState_(1 if target.settings.dnd_enabled else 0)
++    menu.addItem_(dnd_enabled)
++    if target.settings.dnd_schedule_enabled:
++        menu.addItem_(disabled_menu_item(
++            f"Schedule: {target.settings.dnd_start_time}–{target.settings.dnd_end_time}"
++        ))
++
+     menu.addItem_(NSMenuItem.separatorItem())
+     menu.addItem_(disabled_menu_item("Closed-Lid Sleep Prevention"))
+     for policy in SLEEP_PREVENTION_CHOICES:
+@@ -3400,6 +3739,20 @@ def add_app_info(menu, target):
+     menu.addItem_(item)
+ 
+ 
++def dnd_status_text(
++    settings: AgentMonitorSettings,
++    now: datetime | None = None,
++) -> str:
++    if settings.dnd_enabled:
++        status = "DND is on. LEDs are off."
++    else:
++        status = "DND is off."
++    if settings.dnd_schedule_enabled:
++        schedule = f"{settings.dnd_start_time}–{settings.dnd_end_time}"
++        return f"{status} Schedule: {schedule}."
++    return status
++
++
+ def build_sleep_prevention_policy_item(policy: str, target: StatusBarController) -> NSMenuItem:
+     item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+         SLEEP_PREVENTION_LABELS[policy],
+@@ -3563,7 +3916,7 @@ def build_brightness_slider_item(
+ 
+ def build_setup_window(target: StatusBarController) -> NSWindow:
+     width = 620
+-    height = 412
++    height = 472
+     style = (
+         NSWindowStyleMaskTitled
+         | NSWindowStyleMaskClosable
+@@ -3580,8 +3933,12 @@ def build_setup_window(target: StatusBarController) -> NSWindow:
+     window.center()
+     content = window.contentView()
+ 
+-    add_label(content, "SidePulse", 24, 364, 180, 28)
+-    add_label(content, "Finish setup for this Mac.", 24, 336, 340, 22)
++    add_label(content, "SidePulse", 24, 424, 180, 28)
++    add_label(content, "Finish setup for this Mac.", 24, 396, 340, 22)
++
++    opencode = add_checkbox(content, "Agent Integrations (OpenCode / T3 Code)", 32, 348, 340, 24, target, "")
++    add_label(content, "Install the hooks and plugin that report your agents.", 56, 326, 360, 20)
++    opencode_status = add_label(content, "", 440, 348, 150, 22)
+ 
+     launch = add_checkbox(
+         content,
+@@ -3640,6 +3997,7 @@ def build_setup_window(target: StatusBarController) -> NSWindow:
+         "sleep_status": sleep_status,
+         "herdr_status": herdr_status,
+         "t3code_status": t3code_status,
++        "opencode_status": opencode_status,
+         "message": message,
+     }
+     target.setup_buttons = {
+@@ -3649,6 +4007,7 @@ def build_setup_window(target: StatusBarController) -> NSWindow:
+         "sleep_helper": sleep_helper,
+         "herdr": herdr,
+         "t3code": t3code,
++        "opencode": opencode,
+     }
+     return window
+ 
+@@ -3740,6 +4099,8 @@ def choose_debug_export_path(format_name: str) -> Path | None:
+     panel.setNameFieldStringValue_(f"sidepulse-agent-debug.{extension}")
+     if hasattr(panel, "setAllowedFileTypes_"):
+         panel.setAllowedFileTypes_([extension])
++    NSApp.activateIgnoringOtherApps_(True)
++    panel.orderFrontRegardless()
+     if panel.runModal() != 1:
+         return None
+     url = panel.URL()
+@@ -4467,6 +4828,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
+         tab_height,
+     )
+     dark_hours_tab = add_settings_tab(tab_view, "dark_hours", "Dark Hours", tab_width, tab_height)
++    dnd_tab = add_settings_tab(tab_view, "dnd", "Do Not Disturb", tab_width, tab_height)
+     behavior_tab = add_settings_tab(
+         tab_view,
+         "behavior",
+@@ -4826,6 +5188,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
+     debug_log_status = add_label(diagnostics_tab, "", 32, 360, 588, 22)
+     add_button(diagnostics_tab, "Export CSV", 32, 318, 110, 28, target, "exportDebugCsv:")
+     add_button(diagnostics_tab, "Export HTML", 152, 318, 120, 28, target, "exportDebugHtml:")
++    add_button(diagnostics_tab, "Archive & Clear", 282, 318, 130, 28, target, "archiveDebugLog:")
+     add_separator(diagnostics_tab, 24, 280, tab_width - 48)
+     add_label(diagnostics_tab, "Settings File", 24, 246, 240, 24)
+     settings_path = add_label(diagnostics_tab, "", 32, 208, 588, 22)
+@@ -4835,10 +5198,36 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
+     t3code_log_directory = add_label(diagnostics_tab, "", 32, 96, 588, 22)
+     t3code_links = add_label(diagnostics_tab, "", 32, 68, 588, 22)
+ 
++    add_label(dnd_tab, "Closed Lid", 24, 398, 240, 24)
++    lid_closed_led_idle = add_checkbox(
++        dnd_tab, "Idle LEDs while the lid is closed", 32, 356, 320, 24,
++        target, "setLidClosedLedIdleFromCheckbox:",
++    )
++    add_separator(dnd_tab, 24, 276, tab_width - 48)
++    add_label(dnd_tab, "Do Not Disturb", 24, 248, 240, 24)
++    dnd_enabled = add_checkbox(dnd_tab, "DND On", 32, 210, 240, 24, target, "setDndFromCheckbox:")
++    dnd_schedule = add_checkbox(
++        dnd_tab, "Use a daily schedule", 32, 174, 220, 24, target, "saveDndSettings:",
++    )
++    add_label(dnd_tab, "From", 280, 176, 44, 22)
++    dnd_start_time = add_editable_field(dnd_tab, "", 328, 174, 70, 24)
++    add_label(dnd_tab, "until", 410, 176, 44, 22)
++    dnd_end_time = add_editable_field(dnd_tab, "", 458, 174, 70, 24)
++    add_label(dnd_tab, "24-hour time", 540, 176, 90, 22)
++    add_button(dnd_tab, "Save Schedule", 328, 132, 124, 28, target, "saveDndSettings:")
++    dnd_status = add_label(dnd_tab, "", 32, 94, 590, 22)
++    add_label(
++        dnd_tab, "The schedule switches this toggle on/off; you can override it at any time.",
++        32, 62, 590, 22,
++    )
++
+     message = add_label(content, "", 24, 12, width - 48, 22)
+ 
+     target.settings_fields = {
+         "tabs": tab_view,
++        "dnd_start_time": dnd_start_time,
++        "dnd_end_time": dnd_end_time,
++        "dnd_status": dnd_status,
+         "dark_hours": build_dark_hours_controls(dark_hours_tab, target, target_settings.dark_hours),
+         "codex_hook_status": codex_status,
+         "claude_hook_status": claude_status,
+@@ -4879,6 +5268,9 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
+         },
+     }
+     target.settings_buttons = {
++        "lid_closed_led_idle": lid_closed_led_idle,
++        "dnd_enabled": dnd_enabled,
++        "dnd_schedule": dnd_schedule,
+         "show_menu_bar_icon": show_menu_bar_icon,
+         "hide_sessions_on_exit": hide_sessions_on_exit,
+         "codex_transcripts": codex_transcripts,
+@@ -5203,6 +5595,8 @@ def agent_animation_label(settings: AgentMonitorSettings, animation_id: str) ->
+         AGENT_ANIMATION_CYAN_COMPLETE: "Cyan Complete",
+         AGENT_ANIMATION_AMBER_PULSE: "Amber Pulse",
+         AGENT_ANIMATION_SOLID_GREEN: "Solid Green",
++        AGENT_ANIMATION_ERROR_RED: "Error Alarm",
++        AGENT_ANIMATION_SUCCESS_FLASH: "Success Flash",
+         AGENT_ANIMATION_KITT: "KITT Scanner",
+         AGENT_ANIMATION_KITT_RED: "KITT Scanner Red",
+         AGENT_ANIMATION_EMBER_IDLE: "Ember Idle",
+@@ -5652,9 +6046,10 @@ def open_terminal_setup_command(command: str, *, filename: str = "install-sleep-
+             'echo "macOS may ask for your administrator password."',
+             'echo ""',
+             command,
+-            "status=$?",
++            # `status` is read-only in zsh; assigning to it aborts the script.
++            "rc=$?",
+             'echo ""',
+-            'if [ "$status" -eq 0 ]; then',
++            'if [ "$rc" -eq 0 ]; then',
+             '  echo "Done. You can close this window."',
+             "else",
+             '  echo "Setup failed. Leave this window open if you want to inspect it."',
+@@ -5706,6 +6101,8 @@ def hook_status_text(config: ProviderConfig) -> str:
+     if config.provider == "opencode":
+         if config.hooks_enabled:
+             return "Plugin installed"
++        if opencode_plugin_is_legacy(config.config_path):
++            return "Old plugin — install to replace it"
+         return "Existing plugin is unmanaged" if config.exists else "Plugin not installed"
+     if config.provider == "antigravity" and config.hook_events and not config.hooks_enabled:
+         return "Disabled in Antigravity"
+@@ -5867,8 +6264,12 @@ def build_session_menu_item(
+     return item
+ 
+ 
+-def native_session_menu_title(status: AgentStatus, *, disambiguate: bool = False) -> str:
++def native_session_menu_title(
++    status: AgentStatus, *, disambiguate: bool = False, include_context: bool = True,
++) -> str:
+     title, project = session_title_parts(status)
++    if is_bare_t3_origin(status.origin):
++        title = t3_session_menu_title(status.provider, title)
+     if status.mode == AgentMode.WAITING_FOR_INPUT and status.message:
+         title = truncate_text(" ".join(status.message.split()), 120)
+     if disambiguate and status.session_id:
+@@ -5879,9 +6280,37 @@ def native_session_menu_title(status: AgentStatus, *, disambiguate: bool = False
+         parts.insert(0, status.origin.removeprefix(REMOTE_HERDR_ORIGIN))
+     if project:
+         parts.append(project)
++    if include_context:
++        context = format_context_percent(status, threshold=CONTEXT_PERCENT_MENU_THRESHOLD)
++        if context:
++            parts.append(context)
+     return "  ".join(parts)
+ 
+ 
++def t3_session_menu_title(provider: str, title: str) -> str:
++    """Name the hosted provider on a row whose origin only says T3 Code."""
++    label = provider_label(provider)
++    prefix = f"T3 · {label}"
++    stripped = title.strip()
++    lowered = stripped.casefold()
++    generic = f"{label} session ".casefold()
++    if lowered.startswith(generic):
++        rest = stripped[len(generic):].strip()
++        return f"{prefix}  {rest}" if rest else prefix
++    if lowered.startswith(f"{label} ".casefold()):
++        stripped = stripped[len(label) + 1:].strip() or stripped
++    if lowered.startswith(("t3 ·", "t3 code")):
++        return stripped
++    return f"{prefix}  {stripped}" if stripped else prefix
++
++
++def format_context_percent(status: AgentStatus, *, threshold: float = 0.0) -> str | None:
++    percent = status.context_percent
++    if percent is None or not threshold <= percent <= 100 or round(percent) <= 0:
++        return None
++    return f"{round(percent)}% context"
++
++
+ def build_session_options_menu(
+     status: AgentStatus,
+     now: datetime,
+@@ -6039,6 +6468,8 @@ def session_origin_icon_for_status(status: AgentStatus):
+     host_icon = host_icon_for_origin(status.origin)
+     if host_icon is None:
+         return provider_icon
++    if is_bare_t3_origin(status.origin):
++        return host_icon
+     return composite_app_icons(host_icon, provider_icon)
+ 
+ 
+@@ -6342,14 +6773,17 @@ def menu_statuses(snapshot, settings=None) -> tuple[AgentStatus, ...]:
+         if settings is not None
+         else DEFAULT_SESSION_TIMEOUT_SECONDS
+     )
++    # Subagents often outlive their work and duplicate their session's row.
+     statuses = [
+         status for status in snapshot.statuses
+-        if status.mode != AgentMode.COMPLETED or status.age_seconds(now) <= retention_seconds
++        if not is_child_row(status)
++        and (status.mode != AgentMode.COMPLETED or status.age_seconds(now) <= retention_seconds)
+     ]
+     statuses.extend(
+         status
+         for status in getattr(snapshot, "stale_statuses", ())
+         if status.mode == AgentMode.COMPLETED
++        and not is_child_row(status)
+         and status.age_seconds(now) <= retention_seconds
+     )
+     if settings is not None and settings.hide_sessions_on_exit:
+@@ -6368,7 +6802,7 @@ def session_title_collision_keys(statuses: list[AgentStatus]) -> set[tuple[str,
+ def session_title_collision_key(status: AgentStatus) -> tuple[str, str]:
+     return (
+         status.provider.lower(),
+-        normalized_menu_part(native_session_menu_title(status)),
++        normalized_menu_part(native_session_menu_title(status, include_context=False)),
+     )
+ 
+ 
+@@ -6424,6 +6858,9 @@ def session_detail_for_status(status: AgentStatus, now: datetime) -> str:
+         details.append(status.origin)
+     if status.tool_name:
+         details.append(status.tool_name)
++    context = format_context_percent(status)
++    if context:
++        details.append(context)
+     return " · ".join(details)
+ 
+ 
+@@ -6528,6 +6965,19 @@ def format_age(seconds: float) -> str:
+     return f"{hours}h{minutes:02d}m"
+ 
+ 
++def open_host_application(host: str) -> None:
++    if host != "t3code":
++        return
++    paths = (
++        "/Applications/T3 Code.app",
++        "/Applications/T3 Code (Alpha).app",
++        "/Applications/T3 Code (Nightly).app",
++        "/Applications/t3-code.app",
++    )
++    path = next((candidate for candidate in paths if Path(candidate).exists()), None)
++    subprocess.Popen(["open", path] if path else ["open", "-a", "T3 Code"])
++
++
+ def open_url(url: str) -> None:
+     ns_url = NSURL.URLWithString_(url)
+     if ns_url is not None:

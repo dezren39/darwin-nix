@@ -239,8 +239,8 @@ just sidepulse-led-demo -- --breathe
 Plays all nine composition layouts — every mode except `priority` — on a real
 device, about 160 s each with a 2 s blackout between, against a scripted busy
 day that rises and falls between one and four live signals. It stops the
-status-bar app for the duration and restarts it afterwards, including on
-Ctrl-C. Purple is sped up so the heartbeat is visible inside the run.
+status-bar app and the background service for the duration and restarts them
+afterwards, including on Ctrl-C. Purple is sped up so the heartbeat is visible inside the run.
 
 ## Simulating without hardware
 

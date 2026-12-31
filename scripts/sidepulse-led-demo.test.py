@@ -517,6 +517,59 @@ def test_main_does_not_start_demo_when_stop_fails():
         check("main stop failure: failure surfaced", "exit 5" in err.getvalue(), err.getvalue())
 
 
+def bootstrapped_jobs(fake):
+    return [Path(c[-1]).stem for c in fake.commands if "bootstrap" in c]
+
+
+BOTH_JOBS = ["io.sidepulse.service", "io.sidepulse.agentstatus"]
+
+
+def test_both_jobs_stop_before_the_demo_and_restart_after():
+    fake = FakeRun(0)
+    seen = []
+    argv, sys.argv = sys.argv, ["sidepulse-led-demo.py", "--device", "/unused", "--palette"]
+    try:
+        with mocked_run(fake), contextlib.redirect_stdout(io.StringIO()), \
+             mock.patch.object(demo, "device_path", return_value=Path("/unused")), \
+             mock.patch.object(demo, "write_program"), \
+             mock.patch.object(demo, "run_palette", side_effect=lambda *_a: seen.extend(fake.commands)), \
+             mock.patch.object(demo.signal, "signal"):
+            demo.main()
+    finally:
+        sys.argv = argv
+    booted_out = [c[-1].rsplit("/", 1)[-1] for c in seen if "bootout" in c]
+    check("both jobs: stopped before playback", sorted(booted_out) == sorted(BOTH_JOBS), str(seen))
+    check("both jobs: service restarts first", bootstrapped_jobs(fake) == BOTH_JOBS, str(fake.commands))
+
+
+def test_service_stop_failure_restores_the_status_bar():
+    class ServiceStuck(FakeRun):
+        def __call__(self, command, **kwargs):
+            result = super().__call__(command, **kwargs)
+            stuck = "bootout" in command and command[-1].endswith("io.sidepulse.service")
+            result.returncode = 5 if stuck else 0
+            return result
+
+    fake = ServiceStuck(0)
+    argv, sys.argv = sys.argv, ["sidepulse-led-demo.py", "--device", "/unused"]
+    try:
+        with mocked_run(fake), contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             mock.patch.object(demo, "device_path", return_value=Path("/unused")), \
+             mock.patch.object(demo, "write_program") as write:
+            try:
+                demo.main()
+                raised = None
+            except SystemExit as exc:
+                raised = str(exc)
+    finally:
+        sys.argv = argv
+    check("service stuck: demo not started", raised is not None and "background service" in raised, str(raised))
+    check("service stuck: nothing written", not write.called)
+    check("service stuck: status bar restarted",
+          bootstrapped_jobs(fake) == ["io.sidepulse.agentstatus"], str(fake.commands))
+
+
 def test_double_restore_runs_one_bootstrap():
     """Ctrl-C invokes restore() twice (handler + finally); the second is a no-op (#2141)."""
     fake = FakeRun(0)
@@ -540,10 +593,9 @@ def test_double_restore_runs_one_bootstrap():
                 exited = exc
     finally:
         sys.argv = argv
-    bootstraps = [c for c in fake.commands if "bootstrap" in c]
     check("double restore: SIGINT handler exits 130", exited is not None and exited.code == 130,
           str(getattr(exited, "code", None)))
-    check("double restore: exactly one bootstrap", len(bootstraps) == 1, str(fake.commands))
+    check("double restore: one bootstrap per job", bootstrapped_jobs(fake) == BOTH_JOBS, str(fake.commands))
     check("double restore: no false restart failure", "restart FAILED" not in err.getvalue(), err.getvalue())
 
 
@@ -574,11 +626,10 @@ def test_sigterm_and_sighup_restore_once_and_exit_conventionally():
                     exited = exc
         finally:
             sys.argv = argv
-        bootstraps = [command for command in fake.commands if "bootstrap" in command]
         label = demo.signal.Signals(signum).name
         check(f"{label}: exits with 128 + signal", exited is not None and exited.code == 128 + signum,
               str(getattr(exited, "code", None)))
-        check(f"{label}: exactly one bootstrap", len(bootstraps) == 1, str(fake.commands))
+        check(f"{label}: one bootstrap per job", bootstrapped_jobs(fake) == BOTH_JOBS, str(fake.commands))
         check(f"{label}: no false restart failure", "restart FAILED" not in err.getvalue(), err.getvalue())
 
 
@@ -617,7 +668,8 @@ def test_restore_retries_after_failed_bootstrap():
     exited, handlers, out, err = _run_palette_until_sigint(fake)
     check("retry after failure: SIGINT exits 130", exited is not None and exited.code == 130,
           str(getattr(exited, "code", None)))
-    check("retry after failure: bootstrap attempted twice", fake.bootstraps == 2, str(fake.commands))
+    check("retry after failure: only the failed job is retried",
+          bootstrapped_jobs(fake) == BOTH_JOBS + BOTH_JOBS[:1], str(fake.commands))
     check("retry after failure: failed attempt reported", "restart FAILED" in err.getvalue(), err.getvalue())
     check("retry after failure: retry reports restarted", "status bar restarted" in out.getvalue(), out.getvalue())
     # Once a restore has succeeded, later calls latch again (#2141).
@@ -626,7 +678,7 @@ def test_restore_retries_after_failed_bootstrap():
             handlers[demo.signal.SIGINT](demo.signal.SIGINT, None)
         except SystemExit:
             pass
-    check("retry after failure: no third bootstrap after success", fake.bootstraps == 2, str(fake.commands))
+    check("retry after failure: nothing bootstrapped after success", fake.bootstraps == 3, str(fake.commands))
 
 
 def test_restore_reports_every_failed_attempt():
@@ -635,7 +687,7 @@ def test_restore_reports_every_failed_attempt():
     exited, _handlers, out, err = _run_palette_until_sigint(fake)
     check("all attempts fail: SIGINT exits 130", exited is not None and exited.code == 130,
           str(getattr(exited, "code", None)))
-    check("all attempts fail: bootstrap attempted twice", fake.bootstraps == 2, str(fake.commands))
+    check("all attempts fail: each job attempted twice", fake.bootstraps == 4, str(fake.commands))
     check("all attempts fail: both failures reported", err.getvalue().count("restart FAILED") == 2, err.getvalue())
     check("all attempts fail: never claims restarted", "status bar restarted" not in out.getvalue(), out.getvalue())
 
@@ -652,9 +704,8 @@ def test_normal_palette_completion_restores_once():
             result = demo.main()
     finally:
         sys.argv = argv
-    bootstraps = [command for command in fake.commands if "bootstrap" in command]
     check("normal completion: returns success", result == 0, str(result))
-    check("normal completion: exactly one bootstrap", len(bootstraps) == 1, str(fake.commands))
+    check("normal completion: one bootstrap per job", bootstrapped_jobs(fake) == BOTH_JOBS, str(fake.commands))
 
 
 test_stop_failure_is_surfaced()
@@ -666,6 +717,8 @@ test_main_does_not_start_demo_when_stop_times_out()
 test_restart_failure_is_reported_accurately()
 test_restart_success()
 test_main_does_not_start_demo_when_stop_fails()
+test_both_jobs_stop_before_the_demo_and_restart_after()
+test_service_stop_failure_restores_the_status_bar()
 test_double_restore_runs_one_bootstrap()
 test_sigterm_and_sighup_restore_once_and_exit_conventionally()
 test_restore_retries_after_failed_bootstrap()

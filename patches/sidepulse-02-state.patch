@@ -1,0 +1,1259 @@
+SidePulse patch 2/6 -- local, dezren39/darwin-nix.
+Source: the dezren39 patch stack on inteliwear/sidepulse ffb1d3c, ported by hand.
+Base: inteliwear/sidepulse 4fb9f1de2909903ab9526342af7d683c31d114b4
+Applies after sidepulse-01-runtime.patch at zero fuzz. Tracking: dezren39/darwin-nix#327.
+
+Daemon session state: waits on a person persist, only a dead run is red, background
+tasks keep a session busy, subagents do not speak for it. Carries the old
+sidepulse-pr-30 and sidepulse-dezren39-nix-329, -331 and -333 state rules.
+
+diff --git a/src/sidepulse/collector.py b/src/sidepulse/collector.py
+index 21a9c6b9830b..0f4ee181940a 100644
+--- a/src/sidepulse/collector.py
++++ b/src/sidepulse/collector.py
+@@ -6,7 +6,7 @@ import re
+ import stat
+ import threading
+ import time
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from datetime import datetime, timezone
+ from functools import lru_cache
+ from pathlib import Path
+@@ -20,6 +20,7 @@ from .models import (
+     HookEvent,
+     parse_datetime,
+     provider_label,
++    row_policy_fields,
+ )
+ from .junie_index import junie_session_info, junie_session_project_dir
+ from .origin import origin_label_from_payload
+@@ -42,6 +43,40 @@ COMPLETED_VISIBLE_SECONDS = 20 * 60.0
+ IDLE_VISIBLE_SECONDS = 0.0
+ POST_TOOL_WORKING_VISIBLE_SECONDS = 2 * 60.0
+ 
++# Modes addressed to a person. Every other mode describes the machine, and a
++# timeout is honest for those; being ignored for an hour answers neither a
++# failure nor a prompt, so these two never age out while their owner is alive.
++# Prompting the session, acknowledging, clearing or deleting it still does.
++MODES_AWAITING_A_HUMAN = frozenset({AgentMode.BLOCKED_ERROR, AgentMode.WAITING_FOR_INPUT})
++
++
++def mode_awaits_a_human(mode: AgentMode) -> bool:
++    return mode in MODES_AWAITING_A_HUMAN
++
++
++def process_is_alive(pid: int | None) -> bool:
++    """Whether `pid` still names a running process. Unknown counts as alive."""
++    if pid is None:
++        return True
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except (OSError, OverflowError):
++        # Someone else's process still exists, and an unexpected errno is not
++        # evidence of death: guessing "dead" would discard a real prompt.
++        pass
++    return True
++
++
++def status_awaits_a_reachable_human(status: AgentStatus) -> bool:
++    """A prompt or failure somebody could still answer.
++
++    A closed terminal sends no further event, so a dead owner puts these rows
++    back on the ordinary timeout. A recycled pid only makes a row linger.
++    """
++    return mode_awaits_a_human(status.mode) and process_is_alive(status.agent_pid)
++
+ 
+ @dataclass(frozen=True)
+ class SourceSpec:
+@@ -54,6 +89,8 @@ class StatusMetadata:
+     cwd: str | None = None
+     title: str | None = None
+     origin: str | None = None
++    parent_session_id: str | None = None
++    last_user_prompt_at: datetime | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -169,7 +206,9 @@ class AgentMonitor:
+             else:
+                 fresh.append(current)
+ 
+-        if any(status_counts_active(status) for status in fresh):
++        # Only session rows may demote completed sessions: an orphaned subagent
++        # (its Stop event lost) would otherwise hide its parent's COMPLETED row.
++        if any(status_counts_active(status) and not is_child_row(status) for status in fresh):
+             inactive = [status for status in fresh if not status_counts_active(status)]
+             fresh = [status for status in fresh if status_counts_active(status)]
+             stale.extend(_replace_stale(status, True) for status in inactive)
+@@ -201,6 +240,7 @@ class AgentMonitor:
+         metadata_by_session: dict[str, StatusMetadata] = {}
+         metadata_by_status: dict[str, StatusMetadata] = {}
+         pending_permissions_by_key: dict[str, set[str]] = {}
++        deleted_keys: set[str] = set()
+ 
+         records = sorted(
+             self._iter_records(),
+@@ -220,6 +260,11 @@ class AgentMonitor:
+                 metadata_by_session,
+                 metadata_by_status,
+             )
++            if record_deletes_session(record):
++                mark_ignored_session(record, metadata, statuses_by_key, deleted_keys)
++                continue
++            if record.status_key in deleted_keys:
++                continue
+             status = status_from_event(record, metadata)
+             if status is not None:
+                 track_pending_permissions(record, pending_permissions_by_key)
+@@ -232,6 +277,7 @@ class AgentMonitor:
+                 ):
+                     continue
+                 statuses_by_key[status.agent_id] = status
++                complete_subagents_for_ended_session(record, statuses_by_key)
+ 
+         self._latest_status_signature = signature
+         self._latest_statuses_by_key = dict(statuses_by_key)
+@@ -371,6 +417,8 @@ class AgentMonitor:
+         return records
+ 
+     def is_stale_status(self, status: AgentStatus, now: datetime) -> bool:
++        if status_awaits_a_reachable_human(status):
++            return False
+         age = status.age_seconds(now)
+         if status.mode == AgentMode.COMPLETED and self.completed_visible_seconds >= 0:
+             return age > self.completed_visible_seconds
+@@ -415,6 +463,7 @@ class LiveAgentMonitor:
+         self.metadata_by_session: dict[str, StatusMetadata] = {}
+         self.metadata_by_status: dict[str, StatusMetadata] = {}
+         self.pending_permissions_by_key: dict[str, set[str]] = {}
++        self.deleted_status_keys: set[str] = set()
+         self._suppressed_codex_sessions: set[str] = set()
+         self.load_latest_state()
+         self.reconcile_recovery_sources()
+@@ -434,6 +483,12 @@ class LiveAgentMonitor:
+                 self.metadata_by_session,
+                 self.metadata_by_status,
+             )
++            if record_deletes_session(record):
++                mark_ignored_session(record, metadata, self.statuses_by_key, self.deleted_status_keys)
++                self.write_latest_state()
++                return
++            if record.status_key in self.deleted_status_keys:
++                return
+             status = status_from_event(record, metadata)
+             if status is None:
+                 return
+@@ -448,8 +503,25 @@ class LiveAgentMonitor:
+             ):
+                 return
+             self.statuses_by_key[status.agent_id] = status
++            complete_subagents_for_ended_session(record, self.statuses_by_key)
+             self.write_latest_state()
+ 
++    def clear_statuses(self) -> int:
++        """Forget every tracked agent session and persist the empty state.
++
++        Live agents re-register on their next hook event; this only drops what
++        the monitor is currently holding.
++        """
++        with self.lock:
++            cleared = len(self.statuses_by_key)
++            self.statuses_by_key.clear()
++            self.metadata_by_session.clear()
++            self.metadata_by_status.clear()
++            self.pending_permissions_by_key.clear()
++            self.deleted_status_keys.clear()
++            self.write_latest_state()
++        return cleared
++
+     def snapshot(self, include_stale: bool = False) -> MonitorSnapshot:
+         now = datetime.now(timezone.utc)
+         with self.lock:
+@@ -1037,6 +1109,11 @@ def metadata_for_record(
+         cwd=status_metadata.cwd or session_metadata.cwd,
+         title=status_metadata.title or session_metadata.title,
+         origin=status_metadata.origin or session_metadata.origin,
++        parent_session_id=status_metadata.parent_session_id or session_metadata.parent_session_id,
++        last_user_prompt_at=max(
++            filter(None, (status_metadata.last_user_prompt_at, session_metadata.last_user_prompt_at)),
++            default=None,
++        ),
+     )
+ 
+ 
+@@ -1053,6 +1130,17 @@ def update_metadata(metadata: StatusMetadata, record: HookEvent) -> None:
+     if origin:
+         metadata.origin = origin
+ 
++    parent_session_id = _string_or_none(record.raw.get("parent_session_id"))
++    if parent_session_id:
++        metadata.parent_session_id = parent_session_id
++
++    # A real human prompt, flagged by the provider. A session merely going busy
++    # happens for many other reasons.
++    if record.raw.get("sidepulse_user_prompt"):
++        metadata.last_user_prompt_at = max(
++            record.logged_at, metadata.last_user_prompt_at or record.logged_at
++        )
++
+ 
+ def project_dir_from_event(record: HookEvent) -> str | None:
+     if record.provider == "junie":
+@@ -1106,9 +1194,23 @@ def status_from_event(record: HookEvent, metadata: StatusMetadata | None = None)
+         message=record.message,
+         origin=record.origin or metadata.origin or origin_label_from_payload(record.provider, record.raw),
+         t3_link=record.t3_link,
++        parent_session_id=metadata.parent_session_id,
++        last_user_prompt_at=metadata.last_user_prompt_at,
++        agent_pid=_agent_pid_from_raw(record.raw),
+     )
+ 
+ 
++def _agent_pid_from_raw(raw: dict[str, Any]) -> int | None:
++    """PID of the agent process, when the provider reports one."""
++    for key in ("agent_pid", "agentPid"):
++        value = raw.get(key)
++        if isinstance(value, str) and value.strip().isdecimal():
++            value = int(value.strip())
++        if type(value) is int and value > 0:
++            return value
++    return None
++
++
+ def codex_question_tool(record: HookEvent | AgentStatus) -> str | None:
+     if record.provider == "codex" and record.tool_name:
+         name = record.tool_name.rsplit(".", 1)[-1]
+@@ -1130,8 +1232,12 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
+     if record.provider == 'codex' and event in {'PostToolUseFailure', 'PermissionDenied'}:
+         # A failed/denied tool call is handled by Codex, not a request for input.
+         return AgentMode.WORKING
+-    if event in {"PostToolUseFailure", "PermissionDenied", "StopFailure"}:
++    # Red means the run cannot continue, and it is latched until a person
++    # retires it. A failed tool call is ordinary agent work, so it is not red.
++    if event in {"PermissionDenied", "StopFailure"}:
+         return AgentMode.BLOCKED_ERROR
++    if event == "PostToolUseFailure":
++        return AgentMode.WORKING
+     if event in {"PermissionRequest"}:
+         return AgentMode.WAITING_FOR_INPUT
+     if event == "Notification":
+@@ -1155,8 +1261,6 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
+             return AgentMode.WAITING_FOR_INPUT
+         return AgentMode.TOOL_RUNNING
+     if event in {"PostToolUse"}:
+-        if record.provider != 'codex' and _tool_response_looks_failed(raw.get("tool_response")):
+-            return AgentMode.BLOCKED_ERROR
+         if codex_question_tool(record) == "request_user_input_async":
+             response = raw.get("tool_response")
+             if isinstance(response, str):
+@@ -1181,6 +1285,14 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
+                 return AgentMode.WAITING_FOR_INPUT
+         if _assistant_message_asks_question(raw.get("last_assistant_message")):
+             return AgentMode.WAITING_FOR_INPUT
++        # The turn ended with background tasks still running. The session is
++        # not done until they close and the harness re-invokes it.
++        background_tasks = raw.get("background_tasks")
++        if isinstance(background_tasks, list) and any(
++            isinstance(task, dict) and task.get("status") == "running"
++            for task in background_tasks
++        ):
++            return AgentMode.LONG_TASK_PROGRESS
+         return AgentMode.COMPLETED
+     if event in {"SessionEnd"}:
+         return AgentMode.COMPLETED
+@@ -1191,7 +1303,7 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
+ 
+ def explicit_mode_for_record(record: HookEvent) -> AgentMode | None:
+     raw = record.raw
+-    for key in ("sidepulse_status", "sidepulse_mode", "sidepulse_status", "sidepulse_mode"):
++    for key in ("sidepulse_status", "sidepulse_mode"):
+         mode = explicit_mode_from_value(raw.get(key))
+         if mode is not None:
+             return mode
+@@ -1290,7 +1402,10 @@ def aggregate_status(
+     statuses: tuple[AgentStatus, ...],
+     stale_statuses: tuple[AgentStatus, ...] = (),
+ ) -> AggregateStatus:
+-    if not statuses:
++    # A subagent's activity is subsumed by its session, and an orphaned
++    # subagent must not keep the overall state "working".
++    effective = tuple(status for status in statuses if not is_child_row(status))
++    if not effective:
+         return AggregateStatus(
+             mode=AgentMode.IDLE_READY,
+             active_count=0,
+@@ -1299,7 +1414,7 @@ def aggregate_status(
+         )
+ 
+     representative = min(
+-        statuses,
++        effective,
+         key=lambda status: (
+             MODE_PRIORITY.get(status.mode, MODE_PRIORITY[AgentMode.UNKNOWN]),
+             -status.updated_at.timestamp(),
+@@ -1308,7 +1423,7 @@ def aggregate_status(
+ 
+     return AggregateStatus(
+         mode=representative.mode,
+-        active_count=sum(1 for status in statuses if status_counts_active(status)),
++        active_count=sum(1 for status in effective if status_counts_active(status)),
+         stale_count=len(stale_statuses),
+         representative=representative,
+     )
+@@ -1348,7 +1463,7 @@ def snapshot_from_statuses(
+         else:
+             fresh.append(current)
+ 
+-    if any(status_counts_active(status) for status in fresh):
++    if any(status_counts_active(status) and not is_child_row(status) for status in fresh):
+         inactive = [status for status in fresh if not status_counts_active(status)]
+         fresh = [status for status in fresh if status_counts_active(status)]
+         stale.extend(_replace_stale(status, True) for status in inactive)
+@@ -1376,6 +1491,8 @@ def status_is_stale(
+     completed_visible_seconds: float,
+     idle_visible_seconds: float,
+ ) -> bool:
++    if status_awaits_a_reachable_human(status):
++        return False
+     age = status.age_seconds(now)
+     if status.mode == AgentMode.COMPLETED and completed_visible_seconds >= 0:
+         return age > completed_visible_seconds
+@@ -1439,6 +1556,8 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
+ 
+         mode = AgentMode(str(data["mode"]))
+         updated_at = parse_datetime(data["updated_at"])
++        # Without its pid, lineage and last prompt a reloaded failure or prompt
++        # would have nothing left that could ever retire it.
+         return AgentStatus(
+             provider=provider,
+             agent_id=agent_id,
+@@ -1453,6 +1572,7 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
+             origin=_string_or_none(data.get("origin")),
+             stale=bool(data.get("stale", False)),
+             t3_link=_string_or_none(data.get("t3_link")),
++            **row_policy_fields(data),
+         )
+     except Exception:
+         return None
+@@ -1462,6 +1582,36 @@ def status_counts_active(status: AgentStatus) -> bool:
+     return status.mode not in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
+ 
+ 
++def is_child_row(status: AgentStatus) -> bool:
++    """Whether this row is a subagent's own, rather than its session's.
++
++    A daemon session row whose latest event came from a nested subagent also
++    carries subagent_id; it is still the session's row.
++    """
++    if ":agent:" in status.agent_id:
++        return True
++    return bool(status.subagent_id) and (
++        status.subagent_id == status.session_id or bool(status.parent_session_id)
++    )
++
++
++def complete_subagents_for_ended_session(
++    record: HookEvent,
++    statuses_by_key: dict[str, AgentStatus],
++) -> None:
++    """Mark a session's subagent rows completed when the session itself ends."""
++    if record.event_name != "SessionEnd" or record.agent_id or not record.session_id:
++        return
++    for key, status in statuses_by_key.items():
++        if (
++            key != record.status_key
++            and status.provider == record.provider
++            and record.session_id in (status.session_id, status.parent_session_id)
++            and status_counts_active(status)
++        ):
++            statuses_by_key[key] = _replace_mode(status, AgentMode.COMPLETED)
++
++
+ def track_pending_permissions(
+     record: HookEvent,
+     pending_permissions_by_key: dict[str, set[str]],
+@@ -1522,6 +1672,9 @@ def should_ignore_status_transition(
+     ):
+         return True
+ 
++    if failure_would_be_erased_by_silence(previous, current):
++        return True
++
+     return (
+         previous is not None
+         and previous.mode == AgentMode.WAITING_FOR_INPUT
+@@ -1531,6 +1684,45 @@ def should_ignore_status_transition(
+     )
+ 
+ 
++def failure_would_be_erased_by_silence(
++    previous: AgentStatus | None,
++    current: AgentStatus,
++) -> bool:
++    """Whether `current` is a failed session merely going quiet.
++
++    Harnesses report a failure and then, within the same second, report the
++    session stopped. Going quiet is not recovering; a new prompt, a tool call
++    or a permission request is, and passes.
++    """
++    if previous is None or previous.mode is not AgentMode.BLOCKED_ERROR:
++        return False
++    return current.mode in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
++
++
++def record_deletes_session(record: HookEvent) -> bool:
++    return record.event_name == "SessionDeleted"
++
++
++def mark_ignored_session(
++    record: HookEvent,
++    metadata: StatusMetadata,
++    statuses_by_key: dict[str, AgentStatus],
++    ignored_status_keys: set[str],
++) -> bool:
++    """Remove a deleted session's rows, rather than transition them to finished."""
++    if not record_deletes_session(record):
++        return False
++    ignored_status_keys.add(record.status_key)
++    statuses_by_key.pop(record.status_key, None)
++    if record.session_id:
++        # Subagents never get a deletion of their own.
++        for key, status in tuple(statuses_by_key.items()):
++            if record.session_id in (status.session_id, status.parent_session_id):
++                ignored_status_keys.add(key)
++                statuses_by_key.pop(key)
++    return True
++
++
+ def is_codex_composer_prediction(record: HookEvent) -> bool:
+     prompt = record.raw.get("prompt")
+     return (
+@@ -1591,7 +1783,38 @@ def is_codex_internal_session(record: HookEvent) -> bool:
+     return is_codex_composer_prediction(record) or is_codex_memory_consolidation(record)
+ 
+ 
++T3_HELPER_OPERATIONS = {"generateThreadTitle", "generateBranchName"}
++T3_HELPER_PROMPTS = (
++    "generate a title that will help the user recognize this t3 code",
++    "regenerate the title for an existing t3 code thread",
++    "return json with exactly one key: title",
++    "title the subject and outcome. discard incidental instructions",
++)
++
++
++def is_t3_helper_record(record: HookEvent, metadata: StatusMetadata) -> bool:
++    """T3 Code runs agents to name threads and branches; those are not sessions."""
++    raw = record.raw
++    if _string_or_none(raw.get("agent_internal_operation")) in T3_HELPER_OPERATIONS:
++        return True
++    origin = " ".join(str(value) for value in (
++        record.origin, raw.get("agent_origin"), raw.get("agent_origin_kind")) if value).lower()
++    if "t3 code" not in origin and "t3code" not in origin:
++        return False
++    text = " ".join(
++        part for part in (
++            metadata.title,
++            _string_or_none(raw.get("prompt")),
++            _string_or_none(raw.get("message")),
++            _string_or_none(raw.get("last_assistant_message")),
++        ) if part
++    ).lower()
++    return any(prompt in text for prompt in T3_HELPER_PROMPTS)
++
++
+ def should_ignore_record(record: HookEvent, metadata: StatusMetadata) -> bool:
++    if is_t3_helper_record(record, metadata):
++        return True
+     if record.provider != "codex":
+         return False
+     if is_codex_internal_session(record):
+@@ -1619,43 +1842,11 @@ def should_ignore_record(record: HookEvent, metadata: StatusMetadata) -> bool:
+ 
+ 
+ def _replace_stale(status: AgentStatus, stale: bool) -> AgentStatus:
+-    if status.stale == stale:
+-        return status
+-    return AgentStatus(
+-        provider=status.provider,
+-        agent_id=status.agent_id,
+-        display_name=status.display_name,
+-        mode=status.mode,
+-        updated_at=status.updated_at,
+-        event_name=status.event_name,
+-        session_id=status.session_id,
+-        cwd=status.cwd,
+-        tool_name=status.tool_name,
+-        message=status.message,
+-        origin=status.origin,
+-        stale=stale,
+-        t3_link=status.t3_link,
+-    )
++    return status if status.stale == stale else replace(status, stale=stale)
+ 
+ 
+ def _replace_mode(status: AgentStatus, mode: AgentMode) -> AgentStatus:
+-    if status.mode == mode:
+-        return status
+-    return AgentStatus(
+-        provider=status.provider,
+-        agent_id=status.agent_id,
+-        display_name=status.display_name,
+-        mode=mode,
+-        updated_at=status.updated_at,
+-        event_name=status.event_name,
+-        session_id=status.session_id,
+-        cwd=status.cwd,
+-        tool_name=status.tool_name,
+-        message=status.message,
+-        origin=status.origin,
+-        stale=status.stale,
+-        t3_link=status.t3_link,
+-    )
++    return status if status.mode == mode else replace(status, mode=mode)
+ 
+ 
+ def title_from_event(record: HookEvent) -> str | None:
+@@ -1802,19 +1993,13 @@ def project_name(cwd: str | None) -> str | None:
+ 
+ 
+ def _tool_response_looks_failed(response: object) -> bool:
++    """Whether the harness stated that this tool call failed.
++
++    Only names the event for the menu and history; it colours nothing. A
++    nonzero exit, a traceback in the output and an interrupt are ordinary work.
++    """
+     if isinstance(response, dict):
+-        if response.get("interrupted") is True:
+-            return True
+-        if response.get("success") is False:
+-            return True
+-        if response.get("exit_code") not in (None, 0):
+-            return True
+-        return False
+-
+-    if isinstance(response, str):
+-        text = response.lower()
+-        return "exit code: 1" in text or "traceback" in text
+-
++        return response.get("success") is False or response.get("is_error") is True
+     return False
+ 
+ 
+diff --git a/src/sidepulse/error_latch.py b/src/sidepulse/error_latch.py
+new file mode 100644
+index 000000000000..c178394ab2e6
+--- /dev/null
++++ b/src/sidepulse/error_latch.py
+@@ -0,0 +1,190 @@
++"""Keep a failed session's error visible until it is dealt with.
++
++An agent that fails reports ``BLOCKED_ERROR`` once and then, usually within a
++second, reports itself idle again. ``aggregate_status`` only ever looks at the
++*current* mode of each session, so the error owned the LED for a single refresh
++and was then overwritten by cyan or off. In practice that is indistinguishable
++from never having failed: if you were not looking at the device in that exact
++second, the failure is gone.
++
++This module latches the error instead. Once a session has failed it stays
++latched until one of two things happens:
++
++* the session disappears from the monitor entirely - it was closed, or aged
++  out via ``idle_timeout_seconds`` / ``recent_session_retention_seconds``;
++* a human prompts the session again, which is the everyday "handled" case; or
++* the user acknowledges it from the menu.
++
++The prompt rule is what makes a failed *subagent* tractable. A subagent that
++dies never runs again and never receives input of its own, so on its own terms
++its error could never clear. But its parent will be prompted again, and that is
++the moment the human has demonstrably moved past the failure - so a prompt to a
++session also clears errors latched against everything descended from it.
++
++Acknowledgement records the timestamp of the error that was cleared rather than
++simply forgetting the session. A session that keeps reporting ``BLOCKED_ERROR``
++would otherwise re-latch on the very next refresh and the acknowledgement would
++appear to do nothing, while a genuinely *new* failure after an acknowledgement
++still has to light the device back up. Comparing against the acknowledged
++timestamp distinguishes those two cases.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable
++from dataclasses import dataclass
++from datetime import datetime
++
++from .collector import is_child_row
++from .models import AgentMode, AgentStatus
++
++
++@dataclass(frozen=True)
++class LatchedError:
++    agent_id: str
++    display_name: str
++    first_seen: datetime
++    last_seen: datetime
++    message: str | None = None
++    session_id: str | None = None
++
++
++class SessionErrorLatch:
++    """Remembers which sessions are in a failed state."""
++
++    def __init__(self) -> None:
++        self._latched: dict[str, LatchedError] = {}
++        self._acknowledged_through: dict[str, datetime] = {}
++
++    def update(self, statuses: Iterable[AgentStatus]) -> None:
++        """Fold the current snapshot into the latch.
++
++        Subagent rows are dropped first, for the same reason every other reader
++        of these rows drops them - `aggregate_status`, `menu_statuses`,
++        `CompletionWatcher` and `active_signals_for` all do. A subagent is an
++        implementation detail of the turn that spawned it: it cannot be
++        prompted, it is not addressable from the menu, and it routinely
++        orphans mid-run when its parent moves on. A failure inside one is the
++        parent's to handle, and the parent reports its own outcome.
++
++        The latch was the single reader that kept them, and it is the one with
++        absolute precedence over the display. So one dead subagent held the
++        device red over a session that had long since finished successfully,
++        with nothing the user could do about it - a prompt to the parent only
++        reaches the child while both rows are still present and lineage is
++        intact.
++        """
++
++        rows = [row for row in statuses if not is_child_row(row)]
++        present: dict[str, AgentStatus] = {status.agent_id: status for status in rows}
++        prompted = self._prompt_times(rows)
++
++        # A session that is no longer reported has been closed or aged out, so
++        # neither its error nor its acknowledgement is meaningful any more.
++        # Dropping the acknowledgement too keeps this dict from growing without
++        # bound across a long-running status bar.
++        for agent_id in tuple(self._latched):
++            if agent_id not in present:
++                del self._latched[agent_id]
++        for agent_id in tuple(self._acknowledged_through):
++            if agent_id not in present:
++                del self._acknowledged_through[agent_id]
++
++        for agent_id, status in present.items():
++            if status.mode is not AgentMode.BLOCKED_ERROR:
++                continue
++            acknowledged = self._acknowledged_through.get(agent_id)
++            if acknowledged is not None and status.updated_at <= acknowledged:
++                continue
++            existing = self._latched.get(agent_id)
++            self._latched[agent_id] = LatchedError(
++                agent_id=agent_id,
++                display_name=status.display_name,
++                first_seen=existing.first_seen if existing else status.updated_at,
++                last_seen=status.updated_at,
++                message=status.message or (existing.message if existing else None),
++                session_id=status.session_id,
++            )
++
++        # Finally, drop anything the human has already responded to. This runs
++        # after latching so that a failure arriving in the same snapshot as an
++        # older prompt is still shown.
++        for agent_id, entry in tuple(self._latched.items()):
++            responded_at = prompted.get(entry.session_id or "")
++            if responded_at is not None and responded_at > entry.last_seen:
++                del self._latched[agent_id]
++
++    def _prompt_times(self, rows: list[AgentStatus]) -> dict[str, datetime]:
++        """Latest human prompt per session, propagated down to descendants.
++
++        A prompt to a parent counts for its children, transitively, because a
++        subagent cannot be prompted directly. Depth is bounded by walking with
++        a seen-set, so a malformed cycle in the reported lineage cannot hang
++        the status bar.
++        """
++
++        direct: dict[str, datetime] = {}
++        parents: dict[str, str] = {}
++        for row in rows:
++            if not row.session_id:
++                continue
++            if row.last_user_prompt_at is not None:
++                current = direct.get(row.session_id)
++                if current is None or row.last_user_prompt_at > current:
++                    direct[row.session_id] = row.last_user_prompt_at
++            if row.parent_session_id:
++                parents[row.session_id] = row.parent_session_id
++
++        effective = dict(direct)
++        for session_id in parents:
++            best = effective.get(session_id)
++            seen = {session_id}
++            cursor = parents.get(session_id)
++            while cursor and cursor not in seen:
++                seen.add(cursor)
++                candidate = direct.get(cursor)
++                if candidate is not None and (best is None or candidate > best):
++                    best = candidate
++                cursor = parents.get(cursor)
++            if best is not None:
++                effective[session_id] = best
++        return effective
++
++    def acknowledge(self) -> int:
++        """Mark every latched error handled. Returns how many were cleared."""
++
++        cleared = len(self._latched)
++        for agent_id, entry in self._latched.items():
++            self._acknowledged_through[agent_id] = entry.last_seen
++        self._latched.clear()
++        return cleared
++
++    def is_acknowledged(self, status: AgentStatus) -> bool:
++        """Whether this row is showing a failure the person already handled."""
++        through = self._acknowledged_through.get(status.agent_id)
++        return (status.mode is AgentMode.BLOCKED_ERROR
++                and through is not None and status.updated_at <= through)
++
++    def clear(self) -> None:
++        self._latched.clear()
++        self._acknowledged_through.clear()
++
++    def forget(self, agent_id: str) -> None:
++        self._latched.pop(agent_id, None)
++        self._acknowledged_through.pop(agent_id, None)
++
++    @property
++    def active(self) -> bool:
++        return bool(self._latched)
++
++    @property
++    def count(self) -> int:
++        return len(self._latched)
++
++    def entries(self) -> tuple[LatchedError, ...]:
++        return tuple(
++            sorted(self._latched.values(), key=lambda entry: entry.first_seen)
++        )
++
++    def agent_ids(self) -> frozenset[str]:
++        return frozenset(self._latched)
+diff --git a/src/sidepulse/models.py b/src/sidepulse/models.py
+index 4adc7a5b3451..1790fa57a577 100644
+--- a/src/sidepulse/models.py
++++ b/src/sidepulse/models.py
+@@ -85,6 +85,13 @@ class AgentStatus:
+     seq: int | None = None
+     session_link: str | None = None
+     t3_link: str | None = None
++    # Local-policy fields. None means the producer did not report it.
++    subagent_id: str | None = None
++    parent_session_id: str | None = None
++    provider_session_id: str | None = None
++    last_user_prompt_at: datetime | None = None
++    agent_pid: int | None = None
++    context_percent: float | None = None
+ 
+     @property
+     def is_remote_herdr(self) -> bool:
+@@ -122,9 +129,44 @@ class AgentStatus:
+             **({"seq": self.seq} if self.seq is not None else {}),
+             **({"session_link": self.session_link} if self.session_link else {}),
+             **({"t3_link": self.t3_link} if self.t3_link else {}),
++            **{
++                name: value.isoformat() if isinstance(value, datetime) else value
++                for name in ROW_POLICY_FIELDS
++                if (value := getattr(self, name)) is not None
++            },
+         }
+ 
+ 
++ROW_POLICY_FIELDS = (
++    "subagent_id",
++    "parent_session_id",
++    "provider_session_id",
++    "last_user_prompt_at",
++    "agent_pid",
++    "context_percent",
++)
++
++
++def row_policy_fields(source: dict) -> dict[str, Any]:
++    """Decode ROW_POLICY_FIELDS from a status context or a serialized row."""
++
++    def number(value, kind):
++        try:
++            return None if value is None else kind(value)
++        except (ValueError, OverflowError, TypeError):
++            return None
++
++    prompted = source.get("last_user_prompt_at")
++    return {
++        "subagent_id": source.get("subagent_id"),
++        "parent_session_id": source.get("parent_session_id"),
++        "provider_session_id": source.get("provider_session_id"),
++        "last_user_prompt_at": parse_datetime(prompted) if prompted else None,
++        "agent_pid": number(source.get("agent_pid"), int),
++        "context_percent": number(source.get("context_percent"), float),
++    }
++
++
+ @dataclass(frozen=True)
+ class AggregateStatus:
+     mode: AgentMode
+diff --git a/src/sidepulse/program_adapter.py b/src/sidepulse/program_adapter.py
+index 594739829353..f6bb8de26cef 100644
+--- a/src/sidepulse/program_adapter.py
++++ b/src/sidepulse/program_adapter.py
+@@ -5,7 +5,7 @@ import json
+ import uuid
+ import socket
+ from urllib.parse import urlsplit
+-from .program_status import CONTEXT_LIMITS, MAX_OUTBOUND_MESSAGE_BYTES, hook_scope, validate_status
++from .program_status import CONTEXT_LIMITS, MAX_OUTBOUND_MESSAGE_BYTES, STICKY_CONTEXT, hook_scope, validate_status
+ 
+ 
+ CLAUDE_BROWSER_WAIT_SECONDS = 10
+@@ -18,8 +18,8 @@ def add_claude_browser_wait(report: dict, record) -> None:
+     invocation = record.raw.get('tool_use_id')
+     if not isinstance(invocation, str) or not invocation:
+         return
+-    if record.event_name == 'PostToolUse':
+-        # Only ordinary success can be ignored as a parallel completion.
++    if record.event_name in {'PostToolUse', 'PostToolUseFailure'}:
++        # Only an ordinary tool result can be ignored as a parallel completion.
+         if report['context']['mode'] == 'working' and explicit_mode_for_record(record) is None:
+             report['_finished_tool'] = hashlib.sha256(invocation.encode('utf-8', errors='replace')).hexdigest()
+         return
+@@ -86,6 +86,7 @@ def hook_report(provider: str, line: dict) -> dict | None:
+         project_dir_from_event,
+         prompt_title_from_event,
+         provider_session_title,
++        record_deletes_session,
+         should_ignore_record,
+         status_from_event,
+     )
+@@ -96,6 +97,12 @@ def hook_report(provider: str, line: dict) -> dict | None:
+     scope = hook_scope(provider, record.session_id or record.status_key)
+     base = {'v': 1, 'type': 'program_status', 'scope': scope,
+             'request_id': str(uuid.uuid4())}
++    if record_deletes_session(record):
++        # A deleted session is gone, not finished.
++        context = {'provider': provider, 'session_id': record.session_id,
++                   'agent_id': record.agent_id, 'event_name': record.event_name}
++        return {**base, 'status': {'state': 'clear'},
++                'context': {key: value for key, value in context.items() if value is not None}}
+     session_title = provider_session_title(record)
+     title = session_title or prompt_title_from_event(record)
+     metadata = StatusMetadata(cwd=project_dir_from_event(record), title=title)
+@@ -133,6 +140,7 @@ def hook_report(provider: str, line: dict) -> dict | None:
+         'display_name': interpreted.display_name, 'tool_name': record.tool_name,
+         'mode': interpreted.mode.value, 'event_name': record.event_name,
+         'title': title, 'title_source': 'session' if session_title else 'prompt',
++        **policy_context(record),
+     }
+     result = provider_report(provider, scope, status, context)
+     if record.event_name == 'SessionStart' and record.raw.get('source') == 'resume' and status['state'] == 'idle':
+@@ -166,6 +174,25 @@ def hook_report(provider: str, line: dict) -> dict | None:
+     return result
+ 
+ 
++def policy_context(record) -> dict:
++    """Forward local-policy values a hook or plugin put in its raw event."""
++    from .collector import _agent_pid_from_raw
++
++    result = {}
++    for key, limit in CONTEXT_LIMITS.items():
++        if key not in STICKY_CONTEXT:
++            continue
++        value = record.raw.get(key)
++        if isinstance(value, (str, int, float)) and not isinstance(value, bool) and value != '':
++            result[key] = clean_text(str(value), limit)
++    if pid := _agent_pid_from_raw(record.raw):
++        result['agent_pid'] = str(pid)
++    if record.raw.get('sidepulse_user_prompt'):
++        # A person typed something; a session merely going busy does not say that.
++        result['last_user_prompt_at'] = record.logged_at.isoformat()
++    return result
++
++
+ def wait_id(record, *, use_invocation: bool = True) -> str:
+     prefix = 'agents/' + hashlib.sha256(record.agent_id.encode()).hexdigest()[:32] + '/' if record.agent_id else ''
+     invocation = record.raw.get('tool_use_id') if use_invocation else None
+diff --git a/src/sidepulse/program_presentation.py b/src/sidepulse/program_presentation.py
+index 8b418efdccfc..4310b0529054 100644
+--- a/src/sidepulse/program_presentation.py
++++ b/src/sidepulse/program_presentation.py
+@@ -9,18 +9,23 @@ class ProgramMonitor:
+     def snapshot(self, include_stale=False):
+         from dataclasses import replace
+         from datetime import datetime, timezone
+-        from .collector import COMPLETED_VISIBLE_SECONDS, MonitorSnapshot, aggregate_status, status_counts_active
++        from .collector import (
++            COMPLETED_VISIBLE_SECONDS, MonitorSnapshot, aggregate_status, is_child_row, status_counts_active,
++        )
+         from .models import AgentMode
+         from .settings import load_settings
+ 
++        from .host_fold import fold_hosted_rows
++
+         now = datetime.now(timezone.utc)
+         timeout = load_settings().session_timeout_seconds
+         rows = self.store.statuses(
+             inactive_before_ms=(now.timestamp() - timeout) * 1000, include_closed=True,
+         )
++        rows = fold_hosted_rows(rows)
+         statuses = []
+         stale = []
+-        has_active = any(status_counts_active(row) for row in rows)
++        has_active = any(status_counts_active(row) and not is_child_row(row) for row in rows)
+         for row in rows:
+             if row.mode != AgentMode.COMPLETED:
+                 if row.stale:
+@@ -52,7 +57,7 @@ class DaemonMonitor:
+     def snapshot(self, include_stale=False):
+         from .program_transport import daemon_command
+         from .collector import MonitorSnapshot
+-        from .models import AgentStatus, AgentMode, AggregateStatus, parse_datetime
++        from .models import AgentStatus, AgentMode, AggregateStatus, parse_datetime, row_policy_fields
+         reply = daemon_command({'type': 'get_state'}, path=self.path)
+         value = reply['snapshot']
+         def status(row):
+@@ -61,7 +66,8 @@ class DaemonMonitor:
+             fields = {key: row.get(key) for key in ('provider', 'agent_id', 'display_name', 'event_name',
+                       'session_id', 'cwd', 'tool_name', 'message', 'origin', 'session_link', 't3_link')}
+             return AgentStatus(**fields, mode=AgentMode(row['mode']), updated_at=parse_datetime(row['updated_at']),
+-                               stale=row.get('stale', False), seq=row.get('seq'))
++                               stale=row.get('stale', False), seq=row.get('seq'),
++                               **row_policy_fields(row))
+         aggregate = value['aggregate']
+         self.output_errors = reply.get('output_errors', {})
+         self.runtime = reply.get('runtime', {})
+diff --git a/src/sidepulse/program_status.py b/src/sidepulse/program_status.py
+index 77e4cf2fd4b5..1587f0e5e3f3 100644
+--- a/src/sidepulse/program_status.py
++++ b/src/sidepulse/program_status.py
+@@ -13,7 +13,7 @@ import uuid
+ import urllib.parse
+ from datetime import datetime, timezone
+ 
+-from .models import AgentMode, AgentStatus
++from .models import AgentMode, AgentStatus, row_policy_fields
+ 
+ STATES = {'idle', 'working', 'blocked', 'done', 'error', 'clear'}
+ KINDS = {'permission', 'question', 'auth'}
+@@ -25,7 +25,13 @@ PROGRAM_ID_PREFIX = 'program:'
+ CONTEXT_LIMITS = {'provider': 128, 'session_id': 512, 'agent_id': 512,
+                   'cwd': 4096, 'origin': 512, 'display_name': 512, 'tool_name': 512,
+                   'mode': 64, 'event_name': 128, 'source_name': 256, 'title': 512, 'title_source': 16,
+-                  't3_link': 1024}
++                  't3_link': 1024,
++                  # Local policy; numbers and timestamps travel as strings.
++                  'parent_session_id': 512, 'provider_session_id': 512,
++                  'last_user_prompt_at': 40, 'agent_pid': 20, 'context_percent': 20}
++# Reported once and kept for later events of the same session.
++STICKY_CONTEXT = ('parent_session_id', 'provider_session_id', 'last_user_prompt_at',
++                  'agent_pid', 'context_percent')
+ # Leave room for push-provider framing, sender keys, and JSON string escaping.
+ MAX_PHONE_STATUS_BYTES = 1800
+ MAX_BRIDGE_MESSAGE_BYTES = 2048
+@@ -226,6 +232,59 @@ def _ignore_pane_update(previous: dict, update: dict) -> bool:
+     return source == TERMINAL_EVENT and old_source not in {HERDR_EVENT, TERMINAL_EVENT}
+ 
+ 
++def _nested_subagent(context: dict, previous_context: dict) -> bool:
++    """Whether a report is from a subagent that shares its session's row."""
++    agent = context.get('agent_id')
++    return bool(agent) and agent != context.get('session_id') and not (
++        context.get('parent_session_id') or previous_context.get('parent_session_id'))
++
++
++def _subagent_rules(previous: dict | None, update: dict) -> dict | None:
++    """Keep a subagent from speaking for the session whose row it shares.
++
++    Returns the update to apply, or None to leave the row alone. A subagent's
++    questions still reach the person; its activity only counts while the session
++    itself is neither finished nor failed; its ending or failing is not the
++    session's.
++    """
++    context = update.get('context', {})
++    old = previous.get('context', {}) if previous else {}
++    state = update['status']['state']
++    if state == 'clear':
++        return update
++    if not _nested_subagent(context, old):
++        return {**update, '_main_done': True} if state == 'done' else update
++    main_done = previous is not None and previous.get('_main_done', False)
++    if main_done:
++        update = {**update, '_main_done': True}
++    if state == 'blocked':
++        return update
++    if state == 'working' and not main_done and (previous is None or previous['status']['state'] != 'error'):
++        return update
++    if not (previous and previous['status']['state'] == 'blocked'
++            and old.get('agent_id') == context['agent_id']):
++        return None
++    # The subagent's own wait is over, so hand the row back to the session.
++    status = {key: value for key, value in update['status'].items() if key in {'app', 'title', 'id'}}
++    return {**update, 'status': {**status, 'state': 'done' if main_done else 'working'},
++            'context': {key: value for key, value in context.items() if key not in {'agent_id', 'mode'}}}
++
++
++DELETION_EVENTS = {'SessionDeleted', 'session.deleted'}
++
++
++def _failure_would_be_erased(previous: dict | None, update: dict) -> bool:
++    """Whether a failed session is merely going quiet; that is not recovering."""
++    return (previous is not None and previous['status']['state'] == 'error'
++            and update['status']['state'] in {'done', 'idle'})
++
++
++def _awaits_a_reachable_human(state: str, context: dict) -> bool:
++    """A prompt or failure does not expire while its owner could still be answered."""
++    from .collector import _agent_pid_from_raw, mode_awaits_a_human, process_is_alive
++    return mode_awaits_a_human(MODES[state]) and process_is_alive(_agent_pid_from_raw(context))
++
++
+ def installation_publisher(path=None) -> str:
+     """An installation identity survives hostname and network-interface changes."""
+     from .settings import default_config_dir
+@@ -270,6 +329,8 @@ class ProgramState:
+         self._event_serial = time.time_ns() // 1000
+         from .codex_approvals import CodexApprovals
+         self.codex_approvals = CodexApprovals()
++        # Set by the SessionPolicy that owns this state, so get_state shows latched failures.
++        self.session_policy = None
+ 
+     def submit(
+         self, report: dict, *, observed_at: int | None = None,
+@@ -315,7 +376,7 @@ class ProgramState:
+                 # Delayed log events may identify a live session but cannot rewind it.
+                 context = dict(previous.get('context', {}))
+                 incoming = update.get('context', {})
+-                fields = ('origin', 't3_link')
++                fields = ('origin', 't3_link', 'context_percent', 'provider_session_id')
+                 if incoming.get('title_source') == T3_TITLE_SOURCE and incoming.get('title'):
+                     fields += ('title', 'title_source')
+                 for field in fields:
+@@ -360,6 +421,14 @@ class ProgramState:
+                     ignored = True
+                 if previous and not (previous['status']['state'] == 'done' and now - previous['updated_at'] > 1200000):
+                     ignored = ignored or _ignore_pane_update(previous, update)
++            if not ignored:
++                accepted = _subagent_rules(previous, update)
++                ignored = accepted is None
++                update = accepted or update
++            if not ignored and _failure_would_be_erased(previous, update):
++                ignored = True
++                # The session still ended, even though its failure stays.
++                self._complete_child_sessions(update)
+             if not ignored:
+                 sequence = report.get('seq', update['seq'])
+                 if type(sequence) is not int or sequence != update['seq']:
+@@ -384,6 +453,7 @@ class ProgramState:
+                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
+                 self.codex_approvals.observe(report, update)
+                 self._apply_update('local', update)
++                self._complete_child_sessions(update)
+                 if suppressed:
+                     self._suppressed.add(scope)
+                 self._revision += 1
+@@ -419,6 +489,52 @@ class ProgramState:
+                     self.submit({'v': 1, 'type': 'program_status', 'scope': scope,
+                                  'status': {'state': 'clear'}})
+ 
++    def _complete_child_sessions(self, update: dict) -> None:
++        """An ended or deleted session takes the subagents reporting under it with it.
++
++        A deleted report may carry no context, so the deleted row's own is used.
++        """
++        context = update.get('context', {})
++        session_id = context.get('session_id')
++        event = context.get('event_name')
++        deleted = event in DELETION_EVENTS
++        if (not (deleted or event == 'SessionEnd') or not session_id
++                or context.get('agent_id') or context.get('parent_session_id')):
++            return
++        for key, row in list(self._sessions.items()):
++            child = row.get('context', {})
++            if (key[0] != 'local' or child.get('parent_session_id') != session_id
++                    or child.get('provider') != context.get('provider')
++                    or (not deleted and row['status']['state'] in {'done', 'idle'})):
++                continue
++            status = {name: value for name, value in row['status'].items() if name in {'app', 'title'}}
++            self._apply_update('local', {
++                **row, 'seq': self._sequences[key] + 1, 'updated_at': update['updated_at'],
++                'status': {**status, 'state': 'clear' if deleted else 'done'},
++                'context': {**{name: value for name, value in child.items() if name != 'mode'},
++                            'event_name': event},
++            })
++            self._revision += 1
++
++    def clear_sessions(self) -> int:
++        """Drop every session and tell forwarding destinations they are gone."""
++        with self.lock:
++            keys = set(self._sessions) | set(self._closed_sessions)
++            for key in keys:
++                sender, publisher, scope = key
++                if sender == 'local':
++                    self.submit({'v': 1, 'type': 'program_status', 'scope': scope,
++                                 'status': {'state': 'clear'}})
++                    self._sessions.pop(key, None)
++                    self._closed_sessions.pop(key, None)
++                else:
++                    # Keep the sender's sequence so a replayed update cannot bring the row back.
++                    self._apply_update(sender, {'v': 1, 'type': 'program_status', 'publisher': publisher,
++                        'scope': scope, 'seq': self._sequences[key], 'status': {'state': 'clear'},
++                        'updated_at': int(datetime.now(timezone.utc).timestamp() * 1000)})
++            self._revision += 1
++            return len(keys)
++
+     def _scope_for_thread(self, scope, context):
+         provider = context.get('provider')
+         link = context.get('t3_link')
+@@ -465,7 +581,7 @@ class ProgramState:
+                 context['title'] = previous_context['title']
+                 if previous_source == T3_TITLE_SOURCE:
+                     context['title_source'] = previous_source
+-            inherited = ('cwd', 'origin', 'title', 't3_link')
++            inherited = ('cwd', 'origin', 'title', 't3_link', *STICKY_CONTEXT)
+             if herdr_pane and context.get('event_name') == TERMINAL_EVENT:
+                 inherited += ('provider', 'session_id')
+             for field in inherited:
+@@ -588,7 +704,8 @@ class ProgramState:
+             context = update.get('context', {})
+             if (inactive_before_ms is not None and update['updated_at'] < inactive_before_ms
+                     and sender == 'local' and status['state'] != 'done'
+-                    and (update.get('_t3_scan') or is_integrated_session(scope, context))):
++                    and (update.get('_t3_scan') or is_integrated_session(scope, context))
++                    and not _awaits_a_reachable_human(status['state'], context)):
+                 continue
+             updated_at = datetime.fromtimestamp(update['updated_at'] / 1000, timezone.utc)
+             mode = MODES[status['state']]
+@@ -611,7 +728,8 @@ class ProgramState:
+                 seq=update['seq'], session_link='sidepulse://sessions?' + urllib.parse.urlencode(
+                     {'publisher': self.forward_publisher(sender, publisher), 'scope': scope}, quote_via=urllib.parse.quote),
+                 stale=update.get('_awaiting_activity', False) or context.get('event_name') == SESSION_CLOSED_EVENT,
+-                t3_link=t3_link))
++                t3_link=t3_link,
++                **row_policy_fields({**context, 'subagent_id': context.get('agent_id')})))
+         return tuple(result)
+ 
+     def close(self):
+diff --git a/src/sidepulse/program_transport.py b/src/sidepulse/program_transport.py
+index 57a9731429ac..81b469f25010 100644
+--- a/src/sidepulse/program_transport.py
++++ b/src/sidepulse/program_transport.py
+@@ -229,13 +229,16 @@ class ProgramServer:
+                         if type(report.get('v')) is not int or report['v'] != 1:
+                             raise StatusError('Unsupported protocol version')
+                         from .program_presentation import ProgramMonitor
++                        snapshot = ProgramMonitor(self.state).snapshot()
++                        if self.state.session_policy:
++                            snapshot = self.state.session_policy.view(snapshot).snapshot
+                         ack = {'ok': True, 'publisher': self.state.publisher,
+-                               'snapshot': ProgramMonitor(self.state).snapshot().to_dict()}
++                               'snapshot': snapshot.to_dict()}
+                         if self.on_command:
+                             ack.update(self.on_command({'v': 1, 'type': 'output_info'}))
+                     elif self.on_command and report.get('type') in {
+                         'output_control', 'write_led', 'play_lid_animation', 'service_stop',
+-                        't3_report', 't3_diagnostics',
++                        't3_report', 't3_diagnostics', 'acknowledge_errors', 'clear_agents',
+                     }:
+                         ack = self.on_command(report)
+                     else:
+diff --git a/src/sidepulse/session_state.py b/src/sidepulse/session_state.py
+new file mode 100644
+index 000000000000..8e31b88a64d6
+--- /dev/null
++++ b/src/sidepulse/session_state.py
+@@ -0,0 +1,87 @@
++"""Local rules about which sessions count and which failures persist.
++
++The daemon owns one SessionPolicy. It latches session failures until a person
++prompts that session, acknowledges them or clears the sessions, and every
++reader of daemon state (LEDs and get_state) goes through view().
++"""
++from __future__ import annotations
++
++import threading
++from dataclasses import dataclass, replace
++from typing import TYPE_CHECKING
++
++from .collector import aggregate_status
++from .error_latch import SessionErrorLatch
++from .models import AgentMode
++
++if TYPE_CHECKING:
++    from .collector import MonitorSnapshot
++    from .program_status import ProgramState
++
++
++@dataclass(frozen=True)
++class SessionView:
++    snapshot: MonitorSnapshot
++    # Session failures still waiting for a person, including ones whose row has moved on.
++    latched_errors: int = 0
++
++
++class SessionPolicy:
++    def __init__(self, state: ProgramState | None = None) -> None:
++        self.state = state
++        self.lock = threading.RLock()
++        self.errors = SessionErrorLatch()
++        if state is not None:
++            state.session_policy = self
++
++    def view(self, snapshot: MonitorSnapshot) -> SessionView:
++        with self.lock:
++            statuses = getattr(snapshot, "statuses", ())
++            # Stale rows include closed sessions, which are gone as far as failures go.
++            self.errors.update(statuses)
++            aggregate = snapshot.aggregate
++            unhandled = tuple(row for row in statuses if not self.errors.is_acknowledged(row))
++            if len(unhandled) != len(statuses):
++                shown = aggregate_status(unhandled, snapshot.stale_statuses)
++                aggregate = replace(aggregate, mode=shown.mode, representative=shown.representative)
++            if self.errors.active and aggregate.mode is not AgentMode.BLOCKED_ERROR:
++                entry = self.errors.entries()[-1]
++                row = next(row for row in statuses if row.agent_id == entry.agent_id)
++                aggregate = replace(aggregate, mode=AgentMode.BLOCKED_ERROR, representative=replace(
++                    row, mode=AgentMode.BLOCKED_ERROR, message=entry.message, stale=False))
++            if aggregate is not snapshot.aggregate:
++                snapshot = replace(snapshot, aggregate=aggregate)
++            return SessionView(snapshot, self.errors.count)
++
++    def refresh(self) -> None:
++        """Fold in the daemon's current rows, even while no output is being written."""
++        if self.state is not None:
++            from .program_presentation import ProgramMonitor
++            with self.lock:
++                self.view(ProgramMonitor(self.state).snapshot())
++
++    def acknowledge_errors(self) -> int:
++        with self.lock:
++            self.refresh()
++            return self.errors.acknowledge()
++
++    def clear_agents(self) -> int:
++        """Forget every session. Live agents register again with their next report."""
++        with self.lock:
++            cleared = self.state.clear_sessions() if self.state is not None else 0
++            self.errors.clear()
++            return cleared
++
++    def handle_command(self, command: dict) -> dict | None:
++        """Answer a daemon command, or None when it is not a session command."""
++        kind = command.get("type")
++        if kind == "acknowledge_errors":
++            return {"ok": True, "cleared": self.acknowledge_errors()}
++        if kind == "clear_agents":
++            return {"ok": True, "cleared": self.clear_agents()}
++        return None
++
++    def info(self) -> dict:
++        """JSON values added to the daemon's output_info runtime."""
++        with self.lock:
++            return {"latched_errors": self.errors.count}

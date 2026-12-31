@@ -161,7 +161,7 @@ rec {
       # matching nixpkgs/Bun and mcpx rather than floating mcpx separately.
     };
     sidepulse-src = {
-      url = "github:inteliwear/sidepulse/ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb";
+      url = "github:inteliwear/sidepulse/4fb9f1de2909903ab9526342af7d683c31d114b4";
       flake = false;
     };
     # Vertex's APIM proxy for Claude Code (internal repo). Source-only and pinned
@@ -2850,6 +2850,8 @@ rec {
         sidepulse-wrapper =
           let
             selfPkgs = mkPackages pkgs;
+            unwrapped = selfPkgs.sidepulse-unwrapped;
+            pythonPath = "${unwrapped}/${pkgs.python3.sitePackages}:${pkgs.python3Packages.makePythonPath unwrapped.dependencies}";
           in
           pkgs.runCommandLocal "sidepulse-wrapper-check"
             {
@@ -2868,12 +2870,31 @@ rec {
               ${selfPkgs.sidepulse}/bin/sidepulse setup opencode --dry-run --no-status-bar > opencode-command.log
               grep -F 'opencode: would update' opencode-command.log
 
-              ${selfPkgs.sidepulse-unwrapped}/bin/sidepulse agent-monitor install opencode
-              cp "$HOME/.config/opencode/plugins/sidepulse.js" first-opencode.js
-              ${selfPkgs.sidepulse-unwrapped}/bin/sidepulse agent-monitor install opencode
-              cmp first-opencode.js "$HOME/.config/opencode/plugins/sidepulse.js"
+              # Activation runs setup on every switch. It must not add to a shell
+              # profile (Home Manager owns them) or install ~/Applications/SidePulse.app.
+              ${selfPkgs.sidepulse}/bin/sidepulse setup opencode --dry-run > opencode-full.log
+              grep -F 'background service: would install' opencode-full.log
+              if grep -E 'to PATH in|^app: ' opencode-full.log; then
+                exit 1
+              fi
+
+              # A real setup needs launchd, so install only the plugin, over the
+              # one the previous SidePulse left behind.
+              plugins="$HOME/.config/opencode/plugins"
+              mkdir -p "$plugins"
+              echo '// sidepulse-opencode-plugin (OpenCode v2 plugin shape)' > "$plugins/sidepulse.js"
+              install_plugin() {
+                PYTHONPATH=${pythonPath} ${pkgs.python3}/bin/python3 -c \
+                  'from sidepulse.install import install_opencode_plugin; install_opencode_plugin()'
+              }
+              install_plugin
+              test ! -e "$plugins/sidepulse.js"
+              ls "$plugins"/sidepulse.js.bak.*
+              cp "$plugins/sidepulse.ts" first-opencode.ts
+              install_plugin
+              cmp first-opencode.ts "$plugins/sidepulse.ts"
               # The OpenCode v2 loader rejects v1's bare exported function.
-              grep -F 'export default {' first-opencode.js
+              grep -F 'export default {' first-opencode.ts
 
               touch "$out"
             '';

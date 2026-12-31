@@ -543,5 +543,5 @@ re-derive `led_gain` and `led_channel_gain` for a different device or surface:
 both LEDs get the identical value, so every difference you see is the hardware.
 White is the most revealing swatch — no hue to hide behind.
 
-The status-bar app is stopped for the duration and restarted afterwards,
-including on Ctrl-C.
+The status-bar app and the background service are stopped for the duration and
+restarted afterwards, including on Ctrl-C.

@@ -153,8 +153,10 @@ rec {
     # in that nixpkgs, and a different bun can lay node_modules out
     # differently and miss the fixed-output hash.
     openchamber = {
-      url = "github:developing-today-forks/openchamber/84a231dbd2da27efb8915fb60dbf1c1a15a43f22";
-      # Pinned at the session-index page-cap fix (openchamber#3435).
+      url = "github:developing-today-forks/openchamber/14272706a782c82b34775dcb20848232df358a5e";
+      # Pinned at the upstream merge (openchamber#3437, with the macOS
+      # packaging fix of openchamber#3438), which keeps the session-index
+      # page-cap fix (openchamber#3435).
       # Consume that whole chain without a consumer override; retain the
       # matching nixpkgs/Bun and mcpx rather than floating mcpx separately.
     };
@@ -213,11 +215,11 @@ rec {
     nixpkgs-hoisted-4.url = "github:NixOS/nixpkgs/nixos-unstable";
     nixpkgs-hoisted-5.follows = "nixpkgs-23-11";
     systems-hoisted.url = "github:nix-systems/default-darwin";
-    determinate-nixd-aarch64-darwin.url = "file+https://install.determinate.systems/determinate-nixd/tag/v3.24.3/macOS";
+    determinate-nixd-aarch64-darwin.url = "file+https://install.determinate.systems/determinate-nixd/tag/v3.26.0/macOS";
     determinate-nixd-aarch64-darwin.flake = false;
-    determinate-nixd-aarch64-linux.url = "file+https://install.determinate.systems/determinate-nixd/tag/v3.24.3/aarch64-linux";
+    determinate-nixd-aarch64-linux.url = "file+https://install.determinate.systems/determinate-nixd/tag/v3.26.0/aarch64-linux";
     determinate-nixd-aarch64-linux.flake = false;
-    determinate-nixd-x86_64-linux.url = "file+https://install.determinate.systems/determinate-nixd/tag/v3.24.3/x86_64-linux";
+    determinate-nixd-x86_64-linux.url = "file+https://install.determinate.systems/determinate-nixd/tag/v3.26.0/x86_64-linux";
     determinate-nixd-x86_64-linux.flake = false;
     nixpkgs-23-11-hoisted.follows = "nixpkgs-23-11";
     nixpkgs-regression-hoisted.follows = "nixpkgs-23-11";

@@ -2,9 +2,10 @@
 // Lazy per-repository CodeDB: disk snapshots survive, idle MCP workers do not.
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { realpath } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const exec = promisify(execFile);
 
@@ -134,7 +135,10 @@ export async function serve(binary = process.env.CODEDB_BIN ?? '/run/current-sys
   let metadata;
   const catalog = async () => {
     if (!metadata) metadata = (async () => {
-      const worker = new RpcWorker(binary, process.cwd());
+      // Not process.cwd(): the gateway starts in HOME, which codedb refuses as a root.
+      const root = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'codedb-mcp-auto', 'catalog');
+      await mkdir(root, { recursive: true });
+      const worker = new RpcWorker(binary, root);
       try {
         const init = await worker.ready;
         const tools = await worker.call('tools/list', {});

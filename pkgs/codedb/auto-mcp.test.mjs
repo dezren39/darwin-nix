@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { RepoPool, RpcWorker, argumentsForRepo } from './auto-mcp.mjs';
 import { createServer } from 'node:http';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, realpath } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -143,4 +144,31 @@ test('a JSON null line is refused -32600 and the gateway keeps serving (#2838)',
     assert.equal(lines[0].error.code, -32600);
     assert.deepEqual(lines[1], { jsonrpc: '2.0', id: 7, result: {} });
   } finally { child.kill('SIGTERM'); }
+});
+
+// codedb 0.2.5867 exits with "refusing to index temporary root" for HOME, and the mcpx
+// gateway starts this server with cwd=HOME. The stand-in refuses HOME the same way.
+test('catalog discovery works when the gateway starts in HOME, which codedb refuses', async () => {
+  const home = await realpath(await mkdtemp(join(process.env.OPENCODE_TEST_TMP ?? tmpdir(), 'codedb-auto-home-')));
+  const binary = join(home, 'codedb');
+  await writeFile(binary, `#!${process.execPath}
+if (require('node:fs').realpathSync(process.argv[2]) === ${JSON.stringify(home)}) process.exit(1);
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  const result = request.method === 'tools/list' ? { tools: [{ name: 'codedb_status', inputSchema: { properties: {} } }] } : { instructions: 'fake.' };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n');
+});
+`, { mode: 0o755 });
+  const env = { ...process.env, HOME: home, CODEDB_BIN: binary };
+  delete env.XDG_CACHE_HOME;
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./auto-mcp.mjs', import.meta.url))], { cwd: home, env, stdio: ['pipe', 'pipe', 'inherit'] });
+  try {
+    const answer = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no response')), 5000);
+      child.stdout.once('data', chunk => { clearTimeout(timer); resolve(JSON.parse(String(chunk).split('\n')[0])); });
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n');
+    assert.deepEqual((await answer).result?.tools.map(tool => tool.name), ['codedb_status']);
+  } finally { child.kill('SIGTERM'); await rm(home, { recursive: true, force: true }); }
 });

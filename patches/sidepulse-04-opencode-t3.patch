@@ -1,0 +1,1246 @@
+SidePulse patch 4/6 -- local, dezren39/darwin-nix.
+Source: the dezren39 patch stack on inteliwear/sidepulse ffb1d3c, ported by hand.
+Base: inteliwear/sidepulse 4fb9f1de2909903ab9526342af7d683c31d114b4
+Applies after sidepulse-03-display.patch at zero fuzz. Tracking: dezren39/darwin-nix#327.
+
+OpenCode plugin and legacy-plugin migration, OpenCode and T3 Code origins, context
+use and T3 thread handling. Carries the old sidepulse-pr-14 and
+sidepulse-dezren39-nix-378 patches and the T3 half of -333, on top of the OpenCode
+and T3 support upstream now ships.
+
+diff --git a/src/sidepulse/host_fold.py b/src/sidepulse/host_fold.py
+new file mode 100644
+index 000000000000..1eba24897274
+--- /dev/null
++++ b/src/sidepulse/host_fold.py
+@@ -0,0 +1,143 @@
++"""Fold rows that two producers report for one hosted session."""
++from __future__ import annotations
++
++from collections.abc import Iterable
++from dataclasses import replace
++from datetime import datetime, timezone
++
++from .models import AgentMode, AgentStatus, provider_label
++from .session_actions import is_t3_origin
++from .settings import load_settings
++
++# An agent's own hook can beat T3 Code's log, which is read once a second.
++T3_LOG_LAG_SECONDS = 3.0
++EDITOR_HOSTS = {" in cursor": "cursor", " in windsurf": "windsurf"}
++NEEDS_PERSON = {AgentMode.WAITING_FOR_INPUT, AgentMode.BLOCKED_ERROR}
++
++
++def fold_hosted_rows(rows: Iterable[AgentStatus]) -> tuple[AgentStatus, ...]:
++    order: list[str] = []
++    live: dict[str, AgentStatus] = {}
++    fixed: dict[str, AgentStatus] = {}
++    for row in rows:
++        order.append(row.agent_id)
++        if _foldable(row):
++            # A linked T3 row's session id is the hosted provider's own.
++            if row.t3_link and row.session_id and not row.provider_session_id:
++                row = replace(row, provider_session_id=row.session_id)
++            live[row.agent_id] = row
++        else:
++            fixed[row.agent_id] = row
++    _fold_thread_rows(live)
++    _fold_t3_hooks(live)
++    _fold_editor_guests(live)
++    survivors = {**fixed, **live}
++    return tuple(survivors[key] for key in order if key in survivors)
++
++
++def _foldable(row: AgentStatus) -> bool:
++    # Child sessions, closed rows and rows forwarded from another computer stay as they are.
++    return not (row.stale or row.parent_session_id or row.is_remote_herdr
++                or " · " in (row.origin or ""))
++
++
++def _is_t3_row(row: AgentStatus) -> bool:
++    return is_t3_origin(row.origin) and bool(row.t3_link or row.provider_session_id)
++
++
++def _fold_thread_rows(live: dict[str, AgentStatus]) -> None:
++    """One T3 thread is one row, even if its provider session id arrived late."""
++    threads: dict[tuple[str, str], list[AgentStatus]] = {}
++    for row in live.values():
++        if row.t3_link:
++            threads.setdefault((row.provider, row.t3_link), []).append(row)
++    for group in threads.values():
++        newest, *older = sorted(group, key=lambda row: row.updated_at, reverse=True)
++        for row in older:
++            newest = _merge(newest, row, newest)
++            del live[row.agent_id]
++        live[newest.agent_id] = newest
++
++
++def _fold_t3_hooks(live: dict[str, AgentStatus]) -> None:
++    """Give a hosted agent's own hooks to its T3 row instead of showing it twice."""
++    hosts = [key for key, row in live.items() if _is_t3_row(row)]
++    for key, guest in list(live.items()):
++        if _is_t3_row(guest):
++            continue
++        ids = {guest.session_id, guest.provider_session_id} - {None}
++        host_key = next((
++            candidate for candidate in hosts
++            if live[candidate].provider == guest.provider
++            and ids & {live[candidate].session_id, live[candidate].provider_session_id}
++        ), None)
++        if host_key is not None:
++            host = live[host_key]
++            newest = guest if guest.updated_at >= host.updated_at else host
++            live[host_key] = _merge(host, guest, newest, origin=host.origin)
++            del live[key]
++        elif (is_t3_origin(guest.origin) and guest.mode not in NEEDS_PERSON
++                and (hosts or _awaiting_t3_log(guest))):
++            # T3's rows are the record of its sessions; a question or failure still shows.
++            del live[key]
++
++
++def _awaiting_t3_log(row: AgentStatus) -> bool:
++    """Hold a brand new hook row off the menu rather than flash a duplicate."""
++    if row.t3_link and row.provider_session_id:
++        return False
++    return row.age_seconds(datetime.now(timezone.utc)) < T3_LOG_LAG_SECONDS and load_settings().t3code_enabled
++
++
++def _editor_host(row: AgentStatus) -> str | None:
++    origin = (row.origin or "").casefold()
++    return next((host for marker, host in EDITOR_HOSTS.items() if marker in origin), None)
++
++
++def _fold_editor_guests(live: dict[str, AgentStatus]) -> None:
++    """Fold Claude or Codex inside an editor into its one session for that folder."""
++    for key, guest in list(live.items()):
++        provider = _editor_host(guest)
++        cwd = (guest.cwd or "").rstrip("/")
++        if provider is None or provider == guest.provider or not cwd:
++            continue
++        hosts = [host_key for host_key, row in live.items()
++                 if row.provider == provider and (row.cwd or "").rstrip("/") == cwd]
++        if len(hosts) != 1:
++            continue
++        host = live[hosts[0]]
++        waiting = guest.mode == AgentMode.WAITING_FOR_INPUT and host.mode not in NEEDS_PERSON
++        newest = guest if waiting or guest.updated_at >= host.updated_at else host
++        live[hosts[0]] = _merge(host, guest, newest, origin=host.origin)
++        del live[key]
++
++
++def _generic_name(row: AgentStatus) -> bool:
++    name = " ".join(row.display_name.split()).casefold()
++    label = provider_label(row.provider).casefold()
++    return (name in {label, (row.origin or "").casefold()}
++            or name.startswith((f"{label} session ", f"{label} agent ")))
++
++
++def _merge(
++    host: AgentStatus, other: AgentStatus, newest: AgentStatus, *, origin: str | None = None,
++) -> AgentStatus:
++    """Keep the host's identity; take state from the newest of the two."""
++    older = other if newest.agent_id == host.agent_id else host
++    name = host.display_name
++    if _generic_name(host) and not _generic_name(other):
++        name = other.display_name
++    return replace(
++        newest,
++        provider=host.provider,
++        agent_id=host.agent_id,
++        display_name=name,
++        session_id=host.session_id,
++        provider_session_id=(host.provider_session_id or other.provider_session_id
++                             or other.session_id),
++        origin=origin or newest.origin,
++        cwd=newest.cwd or older.cwd,
++        t3_link=newest.t3_link or older.t3_link,
++        context_percent=(newest.context_percent if newest.context_percent is not None
++                         else older.context_percent),
++    )
+diff --git a/src/sidepulse/install.py b/src/sidepulse/install.py
+index 97f86e3d9cc1..5b1669214fa0 100644
+--- a/src/sidepulse/install.py
++++ b/src/sidepulse/install.py
+@@ -40,6 +40,7 @@ from .providers import (
+     default_junie_hook_config_path,
+     default_opencode_plugin_path,
+     detect_log_path,
++    opencode_plugin_is_legacy,
+     opencode_plugin_is_managed,
+ )
+ 
+@@ -459,31 +460,52 @@ def configure_chatgpt_cloud_monitoring(enabled: bool) -> bool:
+     return changed
+ 
+ 
+-def opencode_plugin_source() -> str:
++def opencode_plugin_source(log_path: Path | None = None) -> str:
++    """The bundled plugin, with its recovery log fixed to `log_path` if given."""
+     from importlib.resources import files
+ 
+-    return files("sidepulse.resources").joinpath("opencode", "sidepulse.ts").read_text(encoding="utf-8")
++    source = files("sidepulse.resources").joinpath("opencode", "sidepulse.ts").read_text(encoding="utf-8")
++    if log_path is None:
++        return source
++    default = "process.env.SIDEPULSE_OPENCODE_LOG || defaultLogPath()"
++    if default not in source:
++        raise ValueError("The bundled OpenCode plugin has no recovery log setting")
++    encoded = json.dumps(str(log_path.expanduser()))
++    return source.replace(default, f"process.env.SIDEPULSE_OPENCODE_LOG || {encoded}")
+ 
+ 
+ def install_opencode_plugin(
+     plugin_path: Path | None = None,
+     dry_run: bool = False,
++    log_path: Path | None = None,
+ ) -> InstallResult:
+     """OpenCode has no command hooks; a plugin reports through `sidepulse report`."""
+     target = plugin_path or default_opencode_plugin_path()
+-    source = opencode_plugin_source()
++    source = opencode_plugin_source(log_path)
++    log_path = log_path.expanduser() if log_path else None
+     legacy = target.with_suffix(".js")
+     if (target.exists() or target.is_symlink()) and not opencode_plugin_is_managed(target):
+-        return InstallResult("opencode", target, None, False, dry_run=dry_run,
++        return InstallResult("opencode", target, log_path, False, dry_run=dry_run,
+                              note="skipped because an unmanaged sidepulse.ts already exists")
+-    if legacy.exists() or legacy.is_symlink():
+-        return InstallResult("opencode", legacy, None, False, dry_run=dry_run,
++    # OpenCode loads every plugin file, so SidePulse's old sidepulse.js has to
++    # go; anyone else's stays, and then nothing is installed beside it.
++    replaces_legacy = opencode_plugin_is_legacy(legacy)
++    if (legacy.exists() or legacy.is_symlink()) and not replaces_legacy:
++        return InstallResult("opencode", legacy, log_path, False, dry_run=dry_run,
+                              note="skipped because sidepulse.js already exists")
+     try:
+         changed = target.read_text(encoding="utf-8") != source
+     except (OSError, UnicodeDecodeError):
+         changed = True
++    backup = None
++    if replaces_legacy and not dry_run:
++        # The backup's name ends in a timestamp, so OpenCode does not load it.
++        backup = backup_file(legacy)
++        legacy.unlink()
+     if changed and not dry_run:
++        if log_path:
++            log_path.parent.mkdir(parents=True, exist_ok=True)
++            log_path.touch(exist_ok=True)
+         target.parent.mkdir(parents=True, exist_ok=True)
+         with NamedTemporaryFile(
+             mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+@@ -496,7 +518,10 @@ def install_opencode_plugin(
+                 temporary.replace(target)
+             finally:
+                 temporary.unlink(missing_ok=True)
+-    return InstallResult("opencode", target, None, changed, None, dry_run)
++    note = None
++    if replaces_legacy:
++        note = "would replace the old sidepulse.js" if dry_run else "installed, replacing the old sidepulse.js"
++    return InstallResult("opencode", target, log_path, changed or replaces_legacy, backup, dry_run, note=note)
+ 
+ 
+ def uninstall_opencode_plugin(
+@@ -504,13 +529,16 @@ def uninstall_opencode_plugin(
+     dry_run: bool = False,
+ ) -> InstallResult:
+     target = plugin_path or default_opencode_plugin_path()
+-    changed = target.exists() and opencode_plugin_is_managed(target)
+-    if changed and not dry_run:
+-        target.unlink(missing_ok=True)
++    legacy = target.with_suffix(".js")
++    managed = [path for path, ours in ((target, opencode_plugin_is_managed(target)),
++                                       (legacy, opencode_plugin_is_legacy(legacy))) if ours]
++    if not dry_run:
++        for path in managed:
++            path.unlink(missing_ok=True)
+     note = None
+-    if not changed and (target.exists() or target.is_symlink()):
++    if not managed and (target.exists() or target.is_symlink()):
+         note = "skipped because sidepulse.ts is unmanaged"
+-    return InstallResult("opencode", target, None, changed, dry_run=dry_run, note=note)
++    return InstallResult("opencode", target, None, bool(managed), dry_run=dry_run, note=note)
+ 
+ 
+ def install_cursor_hooks(
+diff --git a/src/sidepulse/origin.py b/src/sidepulse/origin.py
+index 0df88a5f334f..9b1e0c734aa4 100644
+--- a/src/sidepulse/origin.py
++++ b/src/sidepulse/origin.py
+@@ -15,6 +15,20 @@ from .models import provider_label
+ T3_BUNDLE_ID = "com.t3tools.t3code"
+ T3_THREAD_ENV = "T3CODE_THREAD_ID"
+ T3_HOME_ENV = "T3CODE_HOME"
++T3_PROCESS_TOKENS = (
++    "t3 code.app",
++    "t3-code.app",
++    "t3 code (alpha).app",
++    "t3-code-desktop",
++    "t3code",
++    "node_modules/.bin/t3",
++)
++T3_ENV_VALUE_MARKERS = (
++    "t3 code.app",
++    "t3-code.app",
++    "t3 code (alpha).app",
++    "t3code.app",
++)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -56,6 +70,11 @@ def detect_agent_origin(
+ 
+     env_origin = origin_from_environment(normalized_provider, active_env)
+     if env_origin is not None:
++        # T3 Code is a VS Code fork and sets VSCODE_* variables, so confirm the
++        # host before calling this a standalone VS Code session.
++        if env_origin.kind.endswith("_vscode"):
++            if t3_code_host_in_processes(process_ancestry(parent_pid or os.getppid())):
++                return surface_origin(normalized_provider, "t3code", "process:T3 Code")
+         return env_origin
+ 
+     processes = process_ancestry(parent_pid or os.getppid())
+@@ -97,6 +116,8 @@ def origin_from_environment(provider: str, env: Mapping[str, str]) -> AgentOrigi
+         return surface_origin(provider, "t3code", f"env:{T3_THREAD_ENV}")
+     if str(env.get("__CFBundleIdentifier") or "").strip().lower() == T3_BUNDLE_ID:
+         return surface_origin(provider, "t3code", "env:__CFBundleIdentifier")
++    if t3_code_environment(env):
++        return surface_origin(provider, "t3code", "env:T3_CODE")
+ 
+     term_program = str(env.get("TERM_PROGRAM") or "").strip().lower()
+     if term_program == "vscode" or any(key.startswith("VSCODE_") for key in env):
+@@ -113,6 +134,8 @@ def origin_from_environment(provider: str, env: Mapping[str, str]) -> AgentOrigi
+             return surface_origin(provider, "app", "env:__CFBundleIdentifier")
+         if provider == "junie" and "jetbrains" in bundle_id and not jedi_term:
+             return surface_origin(provider, "ide", "env:__CFBundleIdentifier")
++        if provider == "opencode" and "opencode" in bundle_id:
++            return surface_origin(provider, "app", "env:__CFBundleIdentifier")
+ 
+     for ide in JETBRAINS_IDES:
+         if bundle_id == ide.bundle_id.lower():
+@@ -134,6 +157,9 @@ def origin_from_processes(
+ ) -> AgentOrigin | None:
+     haystack = "\n".join(f"{info.comm}\n{info.command}" for info in processes).lower()
+ 
++    # T3 Code hosts the provider CLIs, so the outer host wins over a nested one.
++    if t3_code_host_in_processes(processes):
++        return surface_origin(provider, "t3code", "process:T3 Code")
+     if any(token in haystack for token in ("visual studio code.app", "code helper", "vscode")):
+         return surface_origin(provider, "vscode", "process:Visual Studio Code")
+     if "cursor.app" in haystack or "cursor helper" in haystack:
+@@ -164,6 +190,8 @@ def origin_from_processes(
+         )
+     ):
+         return surface_origin(provider, "ide", "process:JetBrains IDE")
++    if provider == "opencode" and "opencode.app" in haystack:
++        return surface_origin(provider, "app", "process:OpenCode.app")
+ 
+     for info in processes:
+         basename = process_basename(info)
+@@ -175,6 +203,8 @@ def origin_from_processes(
+             return surface_origin(provider, "cli", "process:grok")
+         if provider == "junie" and basename == "junie":
+             return surface_origin(provider, "cli", "process:junie")
++        if provider == "opencode" and basename == "opencode":
++            return surface_origin(provider, "cli", "process:opencode")
+ 
+     return None
+ 
+@@ -202,6 +232,12 @@ def surface_origin(provider: str, surface: str, source: str) -> AgentOrigin:
+         ("junie", "cli"): "Junie CLI",
+         ("junie", "ide"): "Junie in JetBrains IDE",
+         ("junie", "transcript"): "Junie Transcript",
++        ("opencode", "app"): "OpenCode",
++        ("opencode", "cli"): "OpenCode CLI",
++        ("opencode", "vscode"): "OpenCode in VS Code",
++        ("opencode", "cursor"): "OpenCode in Cursor",
++        ("opencode", "windsurf"): "OpenCode in Windsurf",
++        ("opencode", "transcript"): "OpenCode Transcript",
+     }
+     if surface == "t3code":
+         label = f"{provider_label(provider)} in T3 Code"
+@@ -287,6 +323,29 @@ def terminal_environment(env: Mapping[str, str]) -> bool:
+     return bool(term_program and term_program.lower() != "vscode" or env.get('WT_SESSION'))
+ 
+ 
++def t3_code_host_in_processes(processes: tuple[ProcessInfo, ...]) -> bool:
++    haystack = "\n".join(f"{info.comm}\n{info.command}" for info in processes).lower()
++    return any(token in haystack for token in T3_PROCESS_TOKENS)
++
++
++def t3_code_environment(env: Mapping[str, str]) -> bool:
++    """Recognize explicit environment markers used by T3 Code launches."""
++    for key in ("T3_CODE", "T3CODE", "T3_CODE_HOME", T3_HOME_ENV, "T3_MCP_BEARER_TOKEN"):
++        if str(env.get(key) or "").strip():
++            return True
++
++    for key in ("__CFBundleIdentifier", "TERM_PROGRAM"):
++        value = str(env.get(key) or "").strip().lower().replace("_", " ")
++        if any(marker in value for marker in ("t3 code", "t3-code", "t3code")):
++            return True
++
++    return any(
++        str(key).startswith("VSCODE_")
++        and any(marker in str(value or "").lower() for marker in T3_ENV_VALUE_MARKERS)
++        for key, value in env.items()
++    )
++
++
+ def annotate_payload_with_origin(
+     provider: str,
+     payload: dict[str, Any],
+@@ -301,6 +360,9 @@ def annotate_payload_with_origin(
+         link = t3_thread_link(active_env)
+         if link:
+             result["t3_link"] = link
++    operation = clean_label(active_env.get("T3CODE_TEXT_GENERATION_OPERATION"))
++    if operation:
++        result["agent_internal_operation"] = operation
+     return result
+ 
+ 
+diff --git a/src/sidepulse/providers.py b/src/sidepulse/providers.py
+index fe27ed7ec309..4466062cdcf7 100644
+--- a/src/sidepulse/providers.py
++++ b/src/sidepulse/providers.py
+@@ -98,8 +98,16 @@ LOG_HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie", "antigravity
+ HOOK_PROVIDERS = (*LOG_HOOK_PROVIDERS, "opencode", "herdr")
+ AGENT_INTEGRATIONS = (*HOOK_PROVIDERS, "t3code")
+ OPENCODE_PLUGIN_MARKER = "// Managed by SidePulse: `sidepulse setup` replaces this file and"
++# First line of the sidepulse.js that earlier SidePulse builds generated.
++OPENCODE_LEGACY_PLUGIN_MARKER = "// sidepulse-opencode-plugin"
++OPENCODE_EVENTS = (
++    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest",
++    "PermissionDenied", "Stop", "StopFailure", "SessionEnd", "SessionDeleted",
++)
+ KNOWN_EVENTS = tuple(
+-    dict.fromkeys(CODEX_EVENTS + CLAUDE_EVENTS + GROK_EVENTS + JUNIE_EVENTS + ANTIGRAVITY_EVENTS)
++    dict.fromkeys(
++        CODEX_EVENTS + CLAUDE_EVENTS + GROK_EVENTS + JUNIE_EVENTS + ANTIGRAVITY_EVENTS + OPENCODE_EVENTS
++    )
+ )
+ 
+ 
+@@ -450,6 +458,9 @@ def detect_junie_config(home: Path | None = None) -> ProviderConfig:
+ 
+ 
+ def default_opencode_plugin_path(home: Path | None = None) -> Path:
++    # OPENCODE_CONFIG_DIR replaces OpenCode's whole config folder.
++    if home is None and os.environ.get("OPENCODE_CONFIG_DIR"):
++        return Path(os.environ["OPENCODE_CONFIG_DIR"]).expanduser() / "plugins" / "sidepulse.ts"
+     if home is None and os.environ.get("XDG_CONFIG_HOME"):
+         base = Path(os.environ["XDG_CONFIG_HOME"]).expanduser()
+     else:
+@@ -469,6 +480,36 @@ def opencode_plugin_is_managed(path: Path) -> bool:
+         return False
+ 
+ 
++def opencode_plugin_is_legacy(path: Path) -> bool:
++    if path.is_symlink() or not path.is_file():
++        return False
++    try:
++        with path.open(encoding="utf-8") as plugin:
++            return plugin.readline().startswith(OPENCODE_LEGACY_PLUGIN_MARKER)
++    except (OSError, UnicodeDecodeError):
++        return False
++
++
++def _opencode_plugin_log_paths(path: Path) -> tuple[Path, ...]:
++    """The recovery log written into a plugin, if one was; the default is not."""
++    try:
++        text = path.read_text(encoding="utf-8")
++    except (OSError, UnicodeDecodeError):
++        return ()
++    # SIDEPULSE_OPENCODE_LOG overrides the literal in newer plugins.
++    match = re.search(
++        r'const SIDEPULSE_LOG =\s*(?:process\.env\.SIDEPULSE_OPENCODE_LOG\s*\|\|\s*)?'
++        r'("(?:[^"\\]|\\.)*")',
++        text,
++    )
++    if not match:
++        return ()
++    try:
++        return (Path(json.loads(match.group(1))).expanduser(),)
++    except ValueError:
++        return ()
++
++
+ def detect_opencode_config(home: Path | None = None) -> ProviderConfig:
+     plugin_path = default_opencode_plugin_path(home)
+     legacy_path = plugin_path.with_suffix(".js")
+@@ -479,7 +520,9 @@ def detect_opencode_config(home: Path | None = None) -> ProviderConfig:
+         existing_path.exists() or existing_path.is_symlink(),
+         opencode_plugin_is_managed(plugin_path),
+         (),
+-        (),
++        _opencode_plugin_log_paths(existing_path)
++        if opencode_plugin_is_managed(existing_path) or opencode_plugin_is_legacy(existing_path)
++        else (),
+     )
+ 
+ 
+@@ -526,6 +569,8 @@ def detect_log_path(provider: str, home: Path | None = None) -> Path:
+         config = detect_antigravity_config(home)
+     elif provider == "junie":
+         config = detect_junie_config(home)
++    elif provider == "opencode":
++        config = detect_opencode_config(home)
+     else:
+         config = ProviderConfig(provider, default_log_path(provider, home), False, False, (), ())
+     if config.log_paths:
+@@ -635,6 +680,20 @@ def canonical_event_name(value: Any) -> str | None:
+             "pre_compact": "PreCompact",
+             "post_compact": "PostCompact",
+             "stop_failure": "StopFailure",
++            # OpenCode's event names.
++            "session_created": "SessionStart",
++            "session_status": "UserPromptSubmit",
++            "session_idle": "Stop",
++            "session_error": "StopFailure",
++            "session_next_step_failed": "StopFailure",
++            # A failed tool call is ordinary agent work, not a failed run.
++            "session_next_tool_failed": "PostToolUse",
++            # Deleted is not finished: nothing survives a deletion.
++            "session_deleted": "SessionDeleted",
++            "permission_asked": "PermissionRequest",
++            "permission_replied": "PostToolUse",
++            "tool_execute_before": "PreToolUse",
++            "tool_execute_after": "PostToolUse",
+         }
+     )
+     return aliases.get(normalized)
+diff --git a/src/sidepulse/resources/opencode/sidepulse.ts b/src/sidepulse/resources/opencode/sidepulse.ts
+index 5a78853e9c28..f7f8804bd4e5 100644
+--- a/src/sidepulse/resources/opencode/sidepulse.ts
++++ b/src/sidepulse/resources/opencode/sidepulse.ts
+@@ -1,12 +1,18 @@
+ // SidePulse status for OpenCode.
+ // Managed by SidePulse: `sidepulse setup` replaces this file and
+ // `sidepulse setup opencode --uninstall` removes it.
++// sidepulse-opencode-plugin
+ //
+ // Installed into OpenCode's global plugins folder. It
+-// maps OpenCode session events to SidePulse program-status reports and submits
+-// each one with `sidepulse report --json`. Reports carry the session state,
+-// title and directory, plus a short permission or question message. Prompts,
+-// tool input and tool output are never sent.
++// maps OpenCode session events and hooks to SidePulse program-status reports
++// and submits each one with `sidepulse report --json`. Reports carry the
++// session state, title, directory, origin and running tool name, plus a short
++// permission or question message. Prompts, tool input and tool output are
++// never sent.
++//
++// A local recovery log (SIDEPULSE_OPENCODE_LOG, by default opencode.jsonl in
++// SidePulse's state folder) gets one line per event or hook: event name,
++// session and parent ids, directory, tool name and error message.
+ //
+ // The file has no imports outside Node's standard library, so it loads from
+ // the plugins folder without installing packages. The default export is its
+@@ -14,11 +20,16 @@
+ 
+ import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+ import { existsSync } from "node:fs"
++import { appendFile, mkdir } from "node:fs/promises"
+ import { homedir } from "node:os"
+-import { join } from "node:path"
++import { dirname, join } from "node:path"
+ 
+ const EVENT_TYPES = [
++  "session.created",
++  "session.forked",
+   "session.execution.started",
++  "session.retry.scheduled",
++  "session.tool.failed",
+   "session.execution.succeeded",
+   "session.execution.failed",
+   "session.execution.interrupted",
+@@ -34,6 +45,72 @@ const EVENT_TYPES = [
+ const MAX_MESSAGE_CHARS = 240
+ const MAX_STATUS_TITLE_BYTES = 192
+ const REPORT_TIMEOUT_MS = 5000
++const RESUBSCRIBE_DELAY_MS = 1000
++
++const SIDEPULSE_LOG =
++  process.env.SIDEPULSE_OPENCODE_LOG || defaultLogPath()
++
++function defaultLogPath() {
++  const stateHome = process.env.XDG_STATE_HOME
++  const state = stateHome
++    ? join(stateHome, "sidepulse", "agent-monitor")
++    : join(process.env.HOME || homedir(), ".local", "state", "sidepulse", "agent-monitor")
++  return join(state, "opencode.jsonl")
++}
++
++const ORIGIN = process.env.T3CODE_HOME || process.env.T3_CODE || process.env.T3CODE ||
++  process.env.T3_MCP_BEARER_TOKEN
++  ? { agent_origin: "T3 Code", agent_origin_kind: "opencode_t3code" }
++  : { agent_origin: "OpenCode", agent_origin_kind: "opencode_app" }
++
++// SidePulse holds an unanswered prompt or failure only while the process that
++// raised it is alive: a closed terminal sends no further event.
++const AGENT_PID = typeof process?.pid === "number" ? process.pid : undefined
++
++// An abort is the user interrupting, not a failed run.
++const ERROR_IGNORED = new Set(["aborted"])
++
++function isReportableError(error) {
++  if (!error) return false
++  return typeof error.type !== "string" || !ERROR_IGNORED.has(error.type)
++}
++
++// v2 event type -> the event_name in SidePulse's log vocabulary. A failed step
++// is retried or ends the run, so only the run's end is reported as a failure.
++function eventName(event) {
++  switch (event?.type) {
++    case "session.created":
++    case "session.deleted":
++    case "permission.asked":
++    case "permission.replied":
++      return event.type
++    case "session.execution.started":
++    case "session.retry.scheduled":
++      return "session.status"
++    case "session.execution.succeeded":
++    case "session.execution.interrupted":
++      return "session.idle"
++    case "session.execution.failed":
++      return isReportableError(event.data?.error) ? "session.error" : "session.idle"
++    case "session.tool.failed":
++      return "session.next.tool.failed"
++    default:
++      return undefined
++  }
++}
++
++async function appendSidePulseLog(payload: object) {
++  try {
++    await mkdir(dirname(SIDEPULSE_LOG), { recursive: true })
++    await appendFile(SIDEPULSE_LOG, JSON.stringify(payload) + "\n", "utf8")
++  } catch {
++    // Monitoring must never interrupt an OpenCode session.
++  }
++}
++
++function firstString(...values: unknown[]): string | undefined {
++  return values.find((value): value is string => typeof value === "string" && value.length > 0)
++}
+ 
+ type State = "idle" | "working" | "blocked" | "done" | "error" | "clear"
+ 
+@@ -43,6 +120,8 @@ type Waiting = { kind: "permission" | "question"; sessionID: string; msg?: strin
+ type Tracked = {
+   state: State
+   waiting: Map<string, Waiting>
++  // Root-session tool calls in flight, by call id.
++  tools: Map<string, string>
+   title?: string
+   cwd?: string
+ }
+@@ -54,11 +133,24 @@ type SessionInfo = {
+   location?: { directory?: string }
+ }
+ 
+-type Event = { id: string; type: string; data: any }
++type Event = {
++  id: string
++  type: string
++  data: any
++  location?: { directory?: string }
++  // Set on the events this plugin makes from hooks.
++  logName?: string
++  logFields?: Record<string, unknown>
++}
++
++type Registration = { dispose(): unknown }
++type Hook = (name: string, callback: (input: any) => Promise<void>) => Promise<Registration>
+ 
+ type Context = {
+   options?: Record<string, unknown>
+-  session: { get(input: { sessionID: string }): Promise<SessionInfo> }
++  location?: { directory?: string }
++  session: { get(input: { sessionID: string }): Promise<SessionInfo>; hook: Hook }
++  tool: { hook: Hook }
+   event: {
+     subscribe(options: { types: string[]; signal: AbortSignal }): AsyncIterable<Event>
+   }
+@@ -94,17 +186,50 @@ type SessionTracking = {
+   tracked: Map<string, Tracked>
+   sessions: Map<string, Promise<SessionInfo | undefined>>
+   roots: Map<string, string>
++  // Each session's parent (null for a top-level one), for the log's subagent
++  // tags. Reports fold subagents into their root session instead.
++  parentBySession: Map<string, string | null>
+ }
+ 
+ function createSidePulse(
+-  ctx: Pick<Context, "session">,
++  ctx: { session: Pick<Context["session"], "get"> },
+   submit: (report: object) => void,
+-  { tracked, sessions, roots }: SessionTracking,
++  tracking: SessionTracking,
+ ) {
++  const { tracked, sessions, roots } = tracking
++  const parentBySession = (tracking.parentBySession ??= new Map())
++
++  // session.created and session.forked carry the parent themselves.
++  const rememberLineage = (event: Event) => {
++    if (event.type !== "session.created" && event.type !== "session.forked") return
++    const sessionID = event.data?.sessionID
++    const parentID = event.data?.parentID
++    if (sessionID) parentBySession.set(sessionID, firstString(parentID) ?? null)
++  }
++  // Unknown lineage counts as top-level, so a real session is never hidden.
++  const agentIdFor = (sessionID: string) => (parentBySession.get(sessionID) ? sessionID : undefined)
++  const parentOf = (sessionID: string) => parentBySession.get(sessionID) || undefined
++
++  const record = (name: string, sessionID: string, fields: Record<string, unknown>) =>
++    appendSidePulseLog({
++      event_name: name,
++      session_id: sessionID,
++      agent_id: agentIdFor(sessionID),
++      parent_session_id: parentOf(sessionID),
++      ...fields,
++      timestamp: new Date().toISOString(),
++      ...ORIGIN,
++      agent_pid: AGENT_PID,
++    })
++
+   const lookup = (sessionID: string) => {
+     let info = sessions.get(sessionID)
+     if (!info) {
+-      info = ctx.session.get({ sessionID }).catch(() => {
++      info = ctx.session.get({ sessionID }).then((found) => {
++        // A fork reports no parent here; the event that announced it wins.
++        if (!parentBySession.has(sessionID)) parentBySession.set(sessionID, found.parentID ?? null)
++        return found
++      }).catch(() => {
+         // Forget a failed lookup so a later event can retry it.
+         sessions.delete(sessionID)
+         return undefined
+@@ -136,9 +261,10 @@ function createSidePulse(
+   const session = (root: SessionInfo) => {
+     let entry = tracked.get(root.id)
+     if (!entry) {
+-      entry = { state: "idle", waiting: new Map() }
++      entry = { state: "idle", waiting: new Map(), tools: new Map() }
+       tracked.set(root.id, entry)
+     }
++    entry.tools ??= new Map()
+     entry.title = clip(root.title) ?? entry.title
+     entry.cwd = root.location?.directory ?? entry.cwd
+     return entry
+@@ -156,7 +282,17 @@ function createSidePulse(
+       ? "SessionClosed"
+       : event.type
+     const context: Record<string, string> = { provider: "opencode", session_id: rootID, event_name: eventName }
++    context.origin = ORIGIN.agent_origin
+     if (entry.cwd) context.cwd = entry.cwd
++    const tool = entry.state === "working" ? [...entry.tools.values()].at(-1) : undefined
++    if (tool) {
++      context.mode = "tool_running"
++      context.tool_name = statusTitle(tool)
++    }
++    if (AGENT_PID !== undefined && (entry.state === "blocked" || entry.state === "error")) {
++      context.agent_pid = String(AGENT_PID)
++    }
++    if (event.type === "session.prompt") context.last_user_prompt_at = event.data.at
+     if (entry.title) {
+       context.title = statusTitle(entry.title)
+       // OpenCode titles belong to the session, so SidePulse shows renames.
+@@ -189,23 +325,40 @@ function createSidePulse(
+ 
+   const finalState = (event: Event): State | undefined => {
+     if (event.type === "session.execution.succeeded") return "done"
+-    if (event.type === "session.execution.failed") return "error"
++    if (event.type === "session.execution.failed") return isReportableError(event.data.error) ? "error" : "idle"
+     // A superseded execution is replaced by one that reports its own state.
+     if (event.data.reason === "superseded") return undefined
+     return event.data.reason === "shutdown" ? "clear" : "idle"
+   }
+ 
+-  return async function handle(event: Event): Promise<void> {
++  return async function handle(event) {
++    rememberLineage(event)
+     const data = event.data ?? {}
+     const sessionID: string | undefined = data.sessionID ?? data.form?.sessionID
+     if (!sessionID) return
+ 
++    const name = event.logName ?? eventName(event)
++    const log = async () => {
++      if (!name) return
++      await record(name, sessionID, {
++        cwd: event.location?.directory,
++        tool_name: firstString(data.tool_name, data.tool, data.toolName, data.name, data.action),
++        message: firstString(data.message, data.error?.message),
++        ...event.logFields,
++      })
++    }
++    if (event.type === "session.forked") return
++    if (event.type === "session.created") return log()
++
+     if (event.type === "session.deleted") {
++      await log()
++      parentBySession.delete(sessionID)
+       const entry = tracked.get(sessionID)
+       if (entry) {
+         forget(sessionID)
+         entry.state = "clear"
+         entry.waiting.clear()
++        entry.tools?.clear()
+         return send(event, sessionID, entry)
+       }
+       // A deleted subagent can never answer the prompts it left open.
+@@ -218,6 +371,7 @@ function createSidePulse(
+     }
+ 
+     const root = await rootOf(sessionID)
++    await log()
+     if (!root) return
+     const isRoot = root.id === sessionID
+ 
+@@ -230,15 +384,41 @@ function createSidePulse(
+       return send(event, root.id, entry)
+     }
+ 
+-    const replies = ["permission.replied", "form.replied", "form.cancelled"]
++    // These only change a session that is already being tracked.
++    const replies = [
++      "permission.replied", "form.replied", "form.cancelled", "session.tool.failed", "tool.execute.after",
++    ]
+     if (replies.includes(event.type) && !tracked.has(root.id)) return
+     const entry = session(root)
+     switch (event.type) {
+       case "session.execution.started":
+         if (!isRoot) return
+         entry.waiting.clear()
++        entry.tools.clear()
+         entry.state = "working"
+         break
++      case "session.retry.scheduled":
++        if (!isRoot) return
++        entry.state = entry.waiting.size ? "blocked" : "working"
++        break
++      case "session.prompt":
++        // Subagent prompts come from the task tool, not from a person.
++        if (!isRoot) return
++        entry.state = entry.waiting.size ? "blocked" : "working"
++        break
++      case "tool.execute.before":
++        if (!isRoot) return
++        entry.tools.set(String(data.callID), data.tool_name ?? "tool")
++        if (entry.state === "blocked") return
++        entry.state = "working"
++        break
++      case "tool.execute.after":
++      case "session.tool.failed":
++        // A failed tool call is ordinary agent work: the run goes on.
++        if (!isRoot) return
++        if (!entry.tools.delete(String(data.callID ?? data.id)) && event.type === "tool.execute.after") return
++        if (entry.state !== "working") return
++        break
+       case "session.execution.succeeded":
+       case "session.execution.failed":
+       case "session.execution.interrupted": {
+@@ -249,6 +429,7 @@ function createSidePulse(
+         const state = finalState(event)
+         if (!state) return
+         entry.waiting.clear()
++        entry.tools.clear()
+         entry.state = state
+         break
+       }
+@@ -373,6 +554,7 @@ class Reporter {
+ // copies: the newest module takes over and older copies go quiet.
+ const MAX_SEEN_EVENTS = 1000
+ const MODULE = {}
++let hookEvents = 0
+ type Shared = {
+   module: object
+   contexts: Context[]
+@@ -396,6 +578,7 @@ function sharedState(ctx: Context): Shared {
+     tracked: new Map(),
+     sessions: new Map(),
+     roots: new Map(),
++    parentBySession: new Map(),
+   }
+   const lookup = { session: { get: (input: { sessionID: string }) => contexts.at(-1)!.session.get(input) } }
+   const handle = createSidePulse(lookup, (report) => reporter.push(report), tracking)
+@@ -417,23 +600,72 @@ function sharedState(ctx: Context): Shared {
+ 
+ export default {
+   id: "sidepulse",
+-  setup(ctx: Context) {
+-    const shared = sharedState(ctx)
++  async setup(ctx) {
++    const shared = sharedState(ctx as Context)
+     shared.contexts.push(ctx)
+     const controller = new AbortController()
++    // One queue for all copies keeps events in the order they arrived.
++    const enqueue = (event: Event) => {
++      shared.queue = shared.queue.then(() => shared.handle(event)).catch((error) => console.warn(`[sidepulse] ${error}`))
++    }
+     void (async () => {
+-      for await (const event of ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal })) {
+-        if (shared.module !== MODULE || shared.seen.has(event.id)) continue
+-        shared.seen.add(event.id)
+-        if (shared.seen.size > MAX_SEEN_EVENTS) shared.seen.delete(shared.seen.values().next().value!)
+-        // One queue for all copies keeps events in the order they arrived.
+-        shared.queue = shared.queue.then(() => shared.handle(event)).catch((error) => console.warn(`[sidepulse] ${error}`))
++      while (!controller.signal.aborted) {
++        try {
++          for await (const event of ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal })) {
++            if (shared.module !== MODULE || shared.seen.has(event.id)) continue
++            shared.seen.add(event.id)
++            if (shared.seen.size > MAX_SEEN_EVENTS) shared.seen.delete(shared.seen.values().next().value!)
++            enqueue(event)
++          }
++        } catch {
++          // The stream fails when a consumer falls behind; subscribe again.
++        }
++        if (controller.signal.aborted) return
++        await new Promise((resolve) => setTimeout(resolve, RESUBSCRIBE_DELAY_MS).unref())
+       }
+-    })().catch(() => {})
+-    return () => {
++    })()
++
++    // Hooks hold up the session until they return, so they only queue.
++    const hookEvent = (type: string, logName: string, data: object, logFields?: Record<string, unknown>) => {
++      if (shared.module !== MODULE) return
++      enqueue({
++        id: `hook-${process.pid}-${Date.now()}-${++hookEvents}`,
++        type,
++        data,
++        location: ctx.location,
++        logName,
++        logFields,
++      })
++    }
++    const registrations: Registration[] = []
++    const register = async (registration: () => Promise<Registration>) => {
++      try {
++        registrations.push(await registration())
++      } catch (error) {
++        console.warn(`[sidepulse] hook unavailable (${error})`)
++      }
++    }
++    // Runs once per submitted prompt, unlike the busy events: SidePulse takes a
++    // person's next prompt as having seen an earlier failure.
++    await register(() => ctx.session.hook("prompt", async (input) => {
++      hookEvent("session.prompt", "session.status",
++        { sessionID: input?.sessionID, at: new Date().toISOString() },
++        { sidepulse_user_prompt: true })
++    }))
++    for (const [hook, name] of [
++      ["execute.before", "tool.execute.before"],
++      ["execute.after", "tool.execute.after"],
++    ]) {
++      await register(() => ctx.tool.hook(hook, async (input) => {
++        hookEvent(name, name, { sessionID: input?.sessionID, callID: input?.id, tool_name: input?.tool })
++      }))
++    }
++
++    return async () => {
+       controller.abort()
+       const index = shared.contexts.indexOf(ctx)
+       if (index >= 0) shared.contexts.splice(index, 1)
++      await Promise.allSettled(registrations.map((registration) => registration.dispose()))
+     }
+   },
+ }
+diff --git a/src/sidepulse/session_actions.py b/src/sidepulse/session_actions.py
+index 3ff2c2da3b66..2b293b7a5bbb 100644
+--- a/src/sidepulse/session_actions.py
++++ b/src/sidepulse/session_actions.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import os
+ import shlex
+ import sys
+ from dataclasses import dataclass
+@@ -15,7 +16,7 @@ from .jetbrains import (
+ )
+ from .junie_index import junie_session_project_dir
+ from .models import AgentStatus, provider_label
+-from .origin import valid_t3_link
++from .origin import t3_environment_id, t3_link_for_thread, valid_t3_link
+ 
+ SESSION_OPEN_APP = "app"
+ SESSION_OPEN_TERMINAL = "terminal"
+@@ -56,11 +57,38 @@ def session_deep_link(status: AgentStatus) -> str | None:
+     return None
+ 
+ 
++def hosted_session_id(status: AgentStatus) -> str | None:
++    """The hosted provider's own session id when T3 Code runs it."""
++    if is_t3_origin(status.origin) and status.provider_session_id:
++        return status.provider_session_id
++    return status.session_id
++
++
++def is_bare_t3_origin(origin: str | None) -> bool:
++    """Whether only the host is known, as in the OpenCode plugin's T3 reports."""
++    return normalized_origin(origin) == "t3 code"
++
++
++def t3code_local_environment_id(home: Path | None = None) -> str | None:
++    return t3_environment_id(os.environ if home is None else {}, home=home)
++
++
++def t3code_thread_url(status: AgentStatus, *, home: Path | None = None) -> str | None:
++    link = valid_t3_link(status.t3_link)
++    if link:
++        return link
++    if not is_bare_t3_origin(status.origin) or not status.session_id:
++        return None
++    environment_id = t3code_local_environment_id(home)
++    return t3_link_for_thread(environment_id, status.session_id) if environment_id else None
++
++
+ def session_vscode_link(status: AgentStatus) -> str | None:
+-    if status.provider.lower() != "claude" or not status.session_id:
++    session_id = hosted_session_id(status)
++    if status.provider.lower() != "claude" or not session_id:
+         return None
+     return "vscode://anthropic.claude-code/open?" + urlencode(
+-        {"session": status.session_id},
++        {"session": session_id},
+         quote_via=quote,
+     )
+ 
+@@ -114,12 +142,13 @@ def session_jetbrains_project_dir(status: AgentStatus) -> str | None:
+ 
+ 
+ def session_resume_command(status: AgentStatus) -> str | None:
+-    if not status.session_id:
++    native_id = hosted_session_id(status)
++    if not native_id:
+         return None
+ 
+     provider = status.provider.lower()
+     cwd = shlex.quote(status.cwd or str(Path.home()))
+-    session_id = shlex.quote(status.session_id)
++    session_id = shlex.quote(native_id)
+ 
+     if provider == "codex":
+         return f"cd {cwd} && codex resume {session_id}"
+@@ -157,6 +186,8 @@ def default_session_open_target(
+ 
+ def preferred_session_open_actions(status: AgentStatus) -> tuple[str, ...]:
+     origin = normalized_origin(status.origin)
++    if is_bare_t3_origin(status.origin) and not status.t3_link:
++        return (SESSION_OPEN_APP, SESSION_OPEN_TERMINAL, SESSION_OPEN_VSCODE)
+     if status.t3_link or is_t3_origin(status.origin):
+         return (SESSION_OPEN_T3, SESSION_OPEN_TERMINAL, SESSION_OPEN_APP, SESSION_OPEN_VSCODE)
+     if origin:
+@@ -201,6 +232,9 @@ def session_open_target(
+         link = valid_t3_link(status.t3_link)
+         return ("url", link) if link else None
+     if action == SESSION_OPEN_APP:
++        if is_bare_t3_origin(status.origin):
++            url = t3code_thread_url(status)
++            return ("url", url) if url else ("application", "t3code")
+         if status.provider.lower() == "antigravity" and status.origin == "Antigravity App" and status.session_id:
+             return "antigravity", status.session_id
+         url = session_deep_link(status)
+@@ -237,6 +271,8 @@ def session_open_action_label(
+     if action == SESSION_OPEN_T3:
+         return "Open in T3 Code"
+     if action == SESSION_OPEN_APP:
++        if is_bare_t3_origin(status.origin):
++            return "Open T3 Code"
+         if provider == "codex":
+             return "Open in Codex"
+         if provider == "claude":
+diff --git a/src/sidepulse/t3code.py b/src/sidepulse/t3code.py
+index ce58f96d550b..8f9ace9e0b61 100644
+--- a/src/sidepulse/t3code.py
++++ b/src/sidepulse/t3code.py
+@@ -24,6 +24,11 @@ LOG_NAME = re.compile(r"events\.(.+)\.log(?:\.\d+)?")
+ PROVIDER_NAME = re.compile(r"[a-zA-Z0-9_.+-]{1,32}")
+ TOOL_TYPES = ("command", "tool", "file_change", "web_search", "image_view")
+ FAILED_STATES = {"failed", "error", "errored"}
++# Somebody stopped the work. That is neither a completion nor a failure.
++STOPPED_STATES = {"cancelled", "canceled", "aborted", "interrupted", "stopped"}
++CLOSED_STATES = {"closed", "exited"}
++RATE_LIMIT_EVENT = "account.rate-limits.updated"
++TOKEN_USAGE_EVENTS = {"thread.token-usage.updated", "session.token-usage.updated"}
+ REQUESTS = {"request.opened": "permission", "user-input.requested": "question"}
+ RESOLUTIONS = {"request.resolved": "permission", "user-input.resolved": "question"}
+ TERMINAL_STATES = {"done", "idle", "error", "clear"}
+@@ -61,6 +66,9 @@ class ProviderEvent:
+     title: str | None = None
+     message_question: bool = False
+     question: str | None = None
++    notice: str | None = None
++    task_title: str | None = None
++    context_percent: float | None = None
+ 
+     @property
+     def ends_wait(self) -> bool:
+@@ -93,7 +101,9 @@ def parse_event(line: bytes, thread_from_file: str | None = None) -> ProviderEve
+     provider = {"claudeAgent": "claude", "openCode": "opencode"}.get(provider, provider.lower())
+     payload = object_dict(event.get("payload"))
+     raw = object_dict(object_dict(event.get("raw")).get("payload"))
+-    native_id = next((value for data in (payload, raw, object_dict(payload.get("detail")))
++    envelope = object_dict(event.get("raw"))
++    native_id = next((value for data in (payload, raw, object_dict(payload.get("detail")),
++                                         envelope, object_dict(envelope.get("detail")))
+                       for key in ("providerThreadId", "session_id", "sessionId", "conversation_id",
+                                   "conversationId", "threadId")
+                       if (value := string(data.get(key))) and value != thread), None)
+@@ -109,16 +119,23 @@ def parse_event(line: bytes, thread_from_file: str | None = None) -> ProviderEve
+         tool = string(data.get("toolName")) or string(data.get("tool_name")) or string(payload.get("title"))
+         tool = tool or tool_type or "Tool"
+     state = event_state(name, payload)
++    reached = rate_limit_reached(payload) if name == RATE_LIMIT_EVENT else None
++    task_title = None
++    if name in {"task.started", "task.completed"}:
++        task_title = string(payload.get("title")) or string(payload.get("description"))
++    percent = context_percent(payload) if name in TOKEN_USAGE_EVENTS else None
+     kind = REQUESTS.get(name) or RESOLUTIONS.get(name)
+     if kind and payload.get("kind") == "user-input":
+         kind = "question"
+     request_id = request_key(event.get("requestId")) or request_key(payload.get("requestId"))
+-    if state or native_id or cwd or tool:
++    if state or native_id or cwd or tool or percent is not None:
+         return ProviderEvent(
+             provider, thread, date_ms, name, native_id, cwd, kind, state, tool, request_id,
+             message_question=bool(request_id and name == "user-input.requested"
+                                   and payload.get("responseMode") == "message"),
+             question=question_text(payload) if name == "user-input.requested" else None,
++            notice=f"Rate limit reached ({reached})" if reached else None,
++            task_title=task_title, context_percent=percent,
+         )
+     return None
+ 
+@@ -266,10 +283,35 @@ def claude_native_event(packet: dict, direction: object, thread: str, date: int)
+     return None
+ 
+ 
++def rate_limit_reached(payload: dict) -> str | None:
++    limits = object_dict(payload.get("rateLimits"))
++    # T3 forwards the provider notification verbatim, which may nest a second "rateLimits".
++    limits = object_dict(limits.get("rateLimits")) or limits
++    return string(limits.get("rateLimitReachedType"))
++
++
++def context_percent(payload: dict) -> float | None:
++    usage = object_dict(payload.get("usage"))
++    used, total = usage.get("usedTokens"), usage.get("maxTokens")
++    if not isinstance(used, (int, float)) or not isinstance(total, (int, float)) or not total > 0:
++        return None
++    try:
++        return max(0.0, min(100.0, round(used / total * 100, 1)))
++    except (OverflowError, ValueError):
++        return None
++
++
+ def event_state(name: str, payload: dict) -> str | None:
+     state = (string(payload.get("state")) or "").lower()
+     if name in {"turn.completed", "turn.aborted"}:
+-        return "error" if state in FAILED_STATES else "done"
++        if state in FAILED_STATES:
++            return "error"
++        if name == "turn.aborted" or state in STOPPED_STATES | CLOSED_STATES:
++            return "idle"
++        return "done"
++    # Being rate limited is a wait: nothing broke and the provider resumes by itself.
++    if name == RATE_LIMIT_EVENT:
++        return "blocked" if rate_limit_reached(payload) else None
+     if name == "session.exited":
+         return "clear"
+     if name in {"runtime.error", "thread.realtime.error"}:
+@@ -278,9 +320,9 @@ def event_state(name: str, payload: dict) -> str | None:
+         return "blocked"
+     if name in RESOLUTIONS or name in {"turn.started", "task.started", "item.started"}:
+         return "working"
++    # A failed tool or item is ordinary work; a dead run is reported by the turn or runtime.
+     if name in TOOL_COMPLETIONS:
+-        status = (string(payload.get("status")) or "").lower()
+-        return "error" if status in FAILED_STATES else "working"
++        return "working"
+     if name in {"thread.state.changed", "session.state.changed"}:
+         if state in {"idle", "ready"}:
+             return "done" if state == "idle" else "idle"
+@@ -288,7 +330,9 @@ def event_state(name: str, payload: dict) -> str | None:
+             return "error"
+         if state in {"busy", "running", "active"}:
+             return "working"
+-        if state in {"closed", "exited"}:
++        if state in STOPPED_STATES:
++            return "idle"
++        if state in CLOSED_STATES:
+             return "clear"
+     return None
+ 
+@@ -303,13 +347,26 @@ class ThreadStatus:
+     message_questions: dict[str, int] = field(default_factory=dict)
+     question_messages: dict[str, str] = field(default_factory=dict)
+     wait_cleared_at: int = 0
++    task_title: str | None = None
++    context_percent: float | None = None
++
++    def fill_from(self, other: ThreadStatus) -> None:
++        self.task_title = self.task_title or other.task_title
++        if self.context_percent is None:
++            self.context_percent = other.context_percent
+ 
+     def apply(self, event: ProviderEvent) -> None:
+         self.session_id = event.native_id or self.session_id
+         self.cwd = event.cwd or self.cwd
+         self.title = event.title or self.title
++        self.task_title = event.task_title or self.task_title
++        if event.context_percent is not None:
++            self.context_percent = event.context_percent
+         if event.state is None:
+             return
++        if self.event and self.event.notice:
++            # Any later activity means the rate limit has lifted.
++            self.wait_cleared_at = event.date
+         if event.ends_wait:
+             for request_id in self.pending:
+                 self.question_messages.pop(request_id, None)
+@@ -366,14 +423,17 @@ class ThreadStatus:
+                    "origin": origin, "display_name": origin,
+                    "event_name": event_name, "tool_name": tool,
+                    "mode": "tool_running" if tool else None, "t3_link": t3_link_for_thread(environment_id, event.thread),
+-                   "title": thread_title or self.title,
+-                   "title_source": T3_TITLE_SOURCE if thread_title else "session" if self.title else None}
++                   "title": thread_title or self.title or self.task_title,
++                   "title_source": T3_TITLE_SOURCE if thread_title
++                   else "session" if self.title or self.task_title else None,
++                   "provider_session_id": self.session_id,
++                   "context_percent": None if self.context_percent is None else str(self.context_percent)}
+         status = {"state": state}
+         if kind:
+             status["kind"] = kind
+         if state == "blocked":
+             request_id = next(iter(self.pending), next(iter(self.message_questions), None))
+-            if message := self.question_messages.get(request_id):
++            if message := self.question_messages.get(request_id) or (request_id is None and event.notice):
+                 status["msg"] = message
+         return provider_report(event.provider, scope, status, context)
+ 
+@@ -566,10 +626,12 @@ class T3CodeSource:
+             elif (status.event.date, not native) > (current.event.date, not current.event.native):
+                 status.message_questions.update(current.message_questions)
+                 status.question_messages = {**current.question_messages, **status.question_messages}
++                status.fill_from(current)
+                 threads[key] = status
+             else:
+                 current.message_questions.update(status.message_questions)
+                 current.question_messages = {**status.question_messages, **current.question_messages}
++                current.fill_from(status)
+ 
+         recent = sorted(threads.items(),
+                         key=lambda row: row[1].event.date)[-MAX_SESSIONS:]
+@@ -582,7 +644,7 @@ class T3CodeSource:
+                 status.session_id = previous_context.get("session_id")
+             if not status.cwd:
+                 status.cwd = previous_context.get("cwd")
+-            if not status.title:
++            if not status.title and not status.task_title:
+                 status.title = previous_context.get("title")
+             thread_title = titles.get(key[1])
+             if not thread_title and previous_context.get("title_source") == T3_TITLE_SOURCE:

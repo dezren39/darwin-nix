@@ -1,27 +1,84 @@
-SidePulse patch 6/12 -- local, dezren39/darwin-nix#328.
-Applies to inteliwear/sidepulse ffb1d3c after sidepulse-pr-30-stuck-status.patch, at zero fuzz.
-Tracking: dezren39/darwin-nix#327.
+SidePulse patch 1/6 -- local, dezren39/darwin-nix.
+Source: the dezren39 patch stack on inteliwear/sidepulse ffb1d3c, ported by hand.
+Base: inteliwear/sidepulse 4fb9f1de2909903ab9526342af7d683c31d114b4
+Applies at zero fuzz. Tracking: dezren39/darwin-nix#327.
+
+Status-bar launcher, bounded launchctl, audit log rotation and the fixed-path LED
+writer helper. Carries the old sidepulse-pr-17 and sidepulse-dezren39-nix-328 patches.
 
 diff --git a/pyproject.toml b/pyproject.toml
-index 8ac1322..a3e8c11 100644
+index cee46103832d..55a8caa273f8 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
-@@ -64,7 +64,7 @@ where = ["src"]
+@@ -65,7 +65,7 @@ where = ["src"]
  include = ["sidepulse*", "agent_monitor*", "sidepulse_cli*"]
  
  [tool.setuptools.package-data]
--"sidepulse.resources" = ["sd_eject_guard.c", "sdled.wasm", "animations/*.LED"]
-+"sidepulse.resources" = ["sd_eject_guard.c", "led_writer.c", "sdled.wasm", "animations/*.LED"]
+-"sidepulse.resources" = ["sd_eject_guard.c", "sdled.wasm", "open_antigravity.js", "SidePulse.icns", "animations/*.LED", "opencode/*.ts", "herdr/*.toml", "herdr/*.sh"]
++"sidepulse.resources" = ["sd_eject_guard.c", "led_writer.c", "sdled.wasm", "open_antigravity.js", "SidePulse.icns", "animations/*.LED", "opencode/*.ts", "herdr/*.toml", "herdr/*.sh"]
  
  [tool.setuptools_scm]
  fallback_version = "0"
+diff --git a/src/sidepulse/audit.py b/src/sidepulse/audit.py
+index 7de0c248b74a..be00f3193232 100644
+--- a/src/sidepulse/audit.py
++++ b/src/sidepulse/audit.py
+@@ -14,6 +14,8 @@ from .providers import default_state_dir
+ 
+ 
+ STATUS_AUDIT_LOG_NAME = "event-status.jsonl"
++STATUS_AUDIT_MAX_BYTES = 5 * 1024 * 1024
++STATUS_AUDIT_BACKUP_COUNT = 3
+ STATUS_HISTORY_LOG_NAME = "status-history.jsonl"
+ RAW_PREVIEW_LIMIT = 2000
+ MESSAGE_PREVIEW_LIMIT = 240
+@@ -52,6 +54,7 @@ def append_status_audit_record(
+     target = path or default_status_audit_log_path()
+     try:
+         target.parent.mkdir(parents=True, exist_ok=True)
++        rotate_status_audit_log(target)
+         with target.open("a", encoding="utf-8") as handle:
+             handle.write(
+                 json.dumps(
+@@ -65,6 +68,31 @@ def append_status_audit_record(
+         pass
+ 
+ 
++def rotate_status_audit_log(
++    path: Path,
++    *,
++    max_bytes: int = STATUS_AUDIT_MAX_BYTES,
++    backup_count: int = STATUS_AUDIT_BACKUP_COUNT,
++) -> bool:
++    """Bound audit-log growth while retaining a few recent generations."""
++    if max_bytes <= 0 or backup_count <= 0:
++        return False
++    try:
++        if path.stat().st_size < max_bytes:
++            return False
++    except OSError:
++        return False
++
++    oldest = path.with_name(f"{path.name}.{backup_count}")
++    oldest.unlink(missing_ok=True)
++    for index in range(backup_count - 1, 0, -1):
++        source = path.with_name(f"{path.name}.{index}")
++        if source.exists():
++            source.replace(path.with_name(f"{path.name}.{index + 1}"))
++    path.replace(path.with_name(f"{path.name}.1"))
++    return True
++
++
+ def append_status_history_record(
+     record: dict[str, object],
+     *,
 diff --git a/src/sidepulse/cli.py b/src/sidepulse/cli.py
-index 45eb420..48791e3 100644
+index 965ed76edb2d..c993de0f9dea 100644
 --- a/src/sidepulse/cli.py
 +++ b/src/sidepulse/cli.py
-@@ -1104,6 +1104,21 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
-         return 1
-     print_sd_eject_guard_result(guard_result)
+@@ -1079,6 +1079,21 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
+         except OSError as exc:
+             print(f"app: not installed ({exc})", file=sys.stderr)
  
 +    from .led_writer_launch import (
 +        LED_WRITER_DISPLAY_NAME,
@@ -39,9 +96,9 @@ index 45eb420..48791e3 100644
 +        print_led_writer_result(led_writer_result)
 +
      if args.no_status_bar:
-         return 0
+         return herdr_result
  
-@@ -1168,6 +1183,18 @@ def print_sd_eject_guard_result(result) -> None:
+@@ -1147,6 +1162,18 @@ def print_sd_eject_guard_result(result) -> None:
          print(f"  removed legacy helper: {path}")
  
  
@@ -57,17 +114,17 @@ index 45eb420..48791e3 100644
 +    print("  grant Removable Volumes to this binary if LED writes are denied")
 +
 +
- def build_parser(prog: str = "agent-monitor") -> argparse.ArgumentParser:
-     parser = argparse.ArgumentParser(
-         prog=prog,
+ def positive_interval(value: str) -> float:
+     try:
+         interval = float(value)
 diff --git a/src/sidepulse/device_writer.py b/src/sidepulse/device_writer.py
-index 13d7de8..f086288 100644
+index 1251824cc614..af40e5a963fb 100644
 --- a/src/sidepulse/device_writer.py
 +++ b/src/sidepulse/device_writer.py
-@@ -22,6 +22,14 @@ DEVICE_NAME_HINTS = (
-     "pulsedot",
- )
+@@ -25,6 +25,14 @@ DEVICE_NAME_HINTS = (
  _WRITE_LOCK = threading.Lock()
+ _uncertain_usb_programs: dict[Path, str] = {}
+ _usb_acknowledgements: dict[Path, tuple[str, dict]] = {}
 +# Denials the fixed-path helper can get past: TCC and file permissions.
 +DENIED_ERRNOS = frozenset({errno.EPERM, errno.EACCES})
 +# Denials that switch transport at all; EROFS goes straight to read-only.
@@ -79,7 +136,7 @@ index 13d7de8..f086288 100644
  
  
  class DeviceWriteError(RuntimeError):
-@@ -93,19 +101,35 @@ def write_text_synced(target: Path, text: str) -> None:
+@@ -125,19 +133,35 @@ def write_text_synced(target: Path, text: str) -> None:
      program until the data reaches the disk. Syncing is best effort: the
      bytes are already handed to the OS once the file is closed, so a
      filesystem that refuses to sync must not fail the write.
@@ -102,7 +159,7 @@ index 13d7de8..f086288 100644
  
      is_new = not path_exists(target)
      try:
-         handle = target.open("w", encoding="utf-8")
+         handle = target.open("w", encoding="utf-8", newline="\n")
      except OSError as exc:
 -        if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
 +        if exc.errno not in DENIED_OPEN_ERRNOS:
@@ -117,7 +174,7 @@ index 13d7de8..f086288 100644
      with handle:
          handle.write(text)
          handle.flush()
-@@ -115,6 +139,51 @@ def write_text_synced(target: Path, text: str) -> None:
+@@ -147,6 +171,51 @@ def write_text_synced(target: Path, text: str) -> None:
          sync_directory(target.parent)
  
  
@@ -169,9 +226,191 @@ index 13d7de8..f086288 100644
  def sync_fd(fd: int) -> None:
      try:
          os.fsync(fd)
+diff --git a/src/sidepulse/launchctl.py b/src/sidepulse/launchctl.py
+new file mode 100644
+index 000000000000..e91fea17fa83
+--- /dev/null
++++ b/src/sidepulse/launchctl.py
+@@ -0,0 +1,176 @@
++"""Bounded ``launchctl`` invocations.
++
++``launchctl bootout`` does not return until every process in the job has
++exited. A status-bar process that is slow to notice SIGTERM -- or that
++launchd never manages to signal -- therefore wedges the caller for as long
++as the job stays alive. ``sidepulse setup`` runs on every home-manager
++activation, so an unbounded ``bootout`` turns a routine ``switch`` into a
++multi-minute (observed: 22 minute) hang.
++
++Every helper here is bounded. When ``bootout`` overruns its timeout the
++job's own PID is looked up through ``launchctl print`` and signalled
++directly (SIGTERM, then SIGKILL), after which ``bootout`` is retried once.
++Teardown never raises and never blocks indefinitely: a stale job is
++recoverable, a hung activation is not.
++"""
++
++from __future__ import annotations
++
++import os
++import re
++import signal
++import subprocess
++import sys
++import time
++from pathlib import Path
++from typing import Any, Sequence
++
++# `launchctl bootout` normally completes in milliseconds. Anything beyond a
++# few seconds means the job is refusing to die, not that the machine is busy.
++LAUNCHCTL_TIMEOUT_SECONDS = 12.0
++# `launchctl print` is a pure query and should be near-instant.
++LAUNCHCTL_QUERY_TIMEOUT_SECONDS = 10.0
++SIGTERM_GRACE_SECONDS = 3.0
++SIGKILL_GRACE_SECONDS = 2.0
++_POLL_INTERVAL_SECONDS = 0.05
++
++_PID_PATTERN = re.compile(r"^\s*pid\s*=\s*(\d+)\s*$", re.MULTILINE)
++
++
++def warn(message: str) -> None:
++    """Report a teardown problem without failing the caller."""
++
++    print(f"sidepulse: {message}", file=sys.stderr)
++
++
++def _describe(args: Sequence[Any]) -> str:
++    return " ".join(str(part) for part in args)
++
++
++def run_launchctl(
++    args: Sequence[Any],
++    *,
++    timeout: float = LAUNCHCTL_TIMEOUT_SECONDS,
++    check: bool = False,
++    quiet: bool = True,
++    **kwargs: Any,
++) -> subprocess.CompletedProcess[Any] | None:
++    """Run ``launchctl`` with a hard timeout.
++
++    Returns the completed process, or ``None`` when the call timed out (the
++    child is killed by ``subprocess.run`` before the exception surfaces) or
++    when ``launchctl`` itself could not be executed.
++    """
++
++    if quiet:
++        kwargs.setdefault("stdout", subprocess.DEVNULL)
++        kwargs.setdefault("stderr", subprocess.DEVNULL)
++    command = [str(part) for part in args]
++    try:
++        return subprocess.run(command, check=check, timeout=timeout, **kwargs)
++    except subprocess.TimeoutExpired:
++        warn(f"`{_describe(command)}` did not finish within {timeout:g}s")
++        return None
++    except OSError as error:  # launchctl missing, or not permitted to exec
++        warn(f"`{_describe(command)}` could not be run: {error}")
++        return None
++
++
++def service_pid(target: str) -> int | None:
++    """Return the PID launchd reports for ``domain/label``, if any."""
++
++    result = run_launchctl(
++        ["launchctl", "print", target],
++        timeout=LAUNCHCTL_QUERY_TIMEOUT_SECONDS,
++        quiet=False,
++        capture_output=True,
++        text=True,
++    )
++    if result is None or result.returncode != 0:
++        return None
++    match = _PID_PATTERN.search(result.stdout or "")
++    if match is None:
++        return None
++    try:
++        pid = int(match.group(1))
++    except ValueError:  # pragma: no cover - guarded by the regex
++        return None
++    return pid if pid > 1 else None
++
++
++def process_alive(pid: int) -> bool:
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    except OSError:
++        return True
++    return True
++
++
++def _wait_for_exit(pid: int, grace: float) -> bool:
++    deadline = time.monotonic() + grace
++    while True:
++        if not process_alive(pid):
++            return True
++        if time.monotonic() >= deadline:
++            return False
++        time.sleep(_POLL_INTERVAL_SECONDS)
++
++
++def terminate_service_process(target: str) -> bool:
++    """Signal the job's process directly. Returns True when it is gone."""
++
++    pid = service_pid(target)
++    if pid is None:
++        warn(f"could not determine a pid for {target}")
++        return False
++    for sig, grace in (
++        (signal.SIGTERM, SIGTERM_GRACE_SECONDS),
++        (signal.SIGKILL, SIGKILL_GRACE_SECONDS),
++    ):
++        try:
++            os.kill(pid, sig)
++        except ProcessLookupError:
++            return True
++        except OSError as error:
++            warn(f"could not signal pid {pid} for {target}: {error}")
++            return not process_alive(pid)
++        if _wait_for_exit(pid, grace):
++            return True
++        warn(f"pid {pid} for {target} ignored {sig.name}")
++    return not process_alive(pid)
++
++
++def bootout_service(
++    domain: str,
++    plist_path: Path | str,
++    label: str | None = None,
++    *,
++    timeout: float = LAUNCHCTL_TIMEOUT_SECONDS,
++) -> bool:
++    """Boot a job out of ``domain`` without ever blocking indefinitely.
++
++    The fast path is a single ``launchctl bootout`` exactly as before. Only
++    when that call overruns ``timeout`` is the job's process signalled and
++    the bootout retried. Always returns; never raises.
++    """
++
++    args = ["launchctl", "bootout", domain, str(plist_path)]
++    result = run_launchctl(args, timeout=timeout)
++    if result is not None:
++        return result.returncode == 0
++
++    target = f"{domain}/{label}" if label else domain
++    warn(f"escalating teardown of {target} after a stuck `launchctl bootout`")
++    terminate_service_process(target)
++    retry = run_launchctl(args, timeout=timeout)
++    if retry is not None and retry.returncode == 0:
++        return True
++    warn(
++        f"could not boot out {target}; continuing with a possibly stale job "
++        "rather than blocking setup"
++    )
++    return False
 diff --git a/src/sidepulse/led_writer_launch.py b/src/sidepulse/led_writer_launch.py
 new file mode 100644
-index 0000000..1470d21
+index 000000000000..1470d2153397
 --- /dev/null
 +++ b/src/sidepulse/led_writer_launch.py
 @@ -0,0 +1,270 @@
@@ -447,7 +686,7 @@ index 0000000..1470d21
 +        return None
 diff --git a/src/sidepulse/resources/led_writer.c b/src/sidepulse/resources/led_writer.c
 new file mode 100644
-index 0000000..d46b0af
+index 000000000000..d46b0af76df5
 --- /dev/null
 +++ b/src/sidepulse/resources/led_writer.c
 @@ -0,0 +1,335 @@
@@ -786,504 +1025,387 @@ index 0000000..d46b0af
 +
 +    return EXIT_OK;
 +}
-diff --git a/tests/test_led_writer.py b/tests/test_led_writer.py
-new file mode 100644
-index 0000000..c6c9e95
---- /dev/null
-+++ b/tests/test_led_writer.py
-@@ -0,0 +1,412 @@
-+"""Tests for the fixed-path native LED writer helper.
-+
-+The helper exists so a Removable Volumes TCC grant can outlive interpreter
-+rebuilds. Two properties matter more than the write itself and are pinned
-+here: recompiling only when the source actually changes (a rebuild changes the
-+code directory hash and revokes the grant), and never regressing the
-+in-process write when the helper is absent or denied.
-+"""
-+
-+from __future__ import annotations
-+
-+import errno
-+import hashlib
-+import io
-+import os
-+import shutil
-+import subprocess
-+import tempfile
-+import unittest
-+from contextlib import redirect_stderr
-+from importlib.resources import as_file
-+from pathlib import Path
-+from unittest.mock import patch
-+
-+from sidepulse import device_writer
-+from sidepulse.led_writer_launch import (
-+    LED_WRITER_BINARY_NAME,
-+    LED_WRITER_EXIT_DENIED,
-+    LED_WRITER_EXIT_INPUT,
-+    LED_WRITER_EXIT_USAGE,
-+    LED_WRITER_PATH_ENV,
-+    LedWriterFailed,
-+    LedWriterUnavailable,
-+    default_led_writer_path,
-+    install_led_writer,
-+    led_writer_grant_hint,
-+    led_writer_path,
-+    led_writer_stamp_path,
-+    packaged_led_writer_source,
-+    run_led_writer,
-+)
-+
-+CLANG = shutil.which("clang")
-+
-+
-+def packaged_source_bytes() -> bytes:
-+    with as_file(packaged_led_writer_source()) as path:
-+        return Path(path).read_bytes()
-+
-+
-+class LedWriterPathTests(unittest.TestCase):
-+    def test_default_path_is_stable_and_outside_the_nix_store(self) -> None:
-+        path = default_led_writer_path(home=Path("/Users/alice"))
-+
-+        self.assertEqual(
-+            path,
-+            Path("/Users/alice/.local/share/sidepulse/led-writer") / LED_WRITER_BINARY_NAME,
-+        )
-+        self.assertNotIn("/nix/store/", str(path))
-+
-+    def test_environment_variable_overrides_the_helper_path(self) -> None:
-+        with patch.dict(os.environ, {LED_WRITER_PATH_ENV: "~/custom/led-writer"}):
-+            self.assertEqual(led_writer_path(), Path("~/custom/led-writer").expanduser())
-+
-+    def test_blank_environment_variable_falls_back_to_the_default(self) -> None:
-+        with patch.dict(os.environ, {LED_WRITER_PATH_ENV: "   "}):
-+            self.assertEqual(led_writer_path(), default_led_writer_path())
-+
-+    def test_grant_hint_names_the_exact_binary_to_authorise(self) -> None:
-+        hint = led_writer_grant_hint(Path("/tmp/holder/SidePulse LED Writer"))
-+
-+        self.assertIn("Removable Volumes", hint)
-+        self.assertIn("/tmp/holder/SidePulse LED Writer", hint)
-+
-+    def test_source_ships_as_a_package_resource(self) -> None:
-+        self.assertIn(b"kTCCServiceSystemPolicyRemovableVolumes", packaged_source_bytes())
-+
-+
-+@unittest.skipIf(CLANG is None, "clang is unavailable")
-+class LedWriterCompileTests(unittest.TestCase):
-+    def setUp(self) -> None:
-+        self._tmp = tempfile.TemporaryDirectory()
-+        self.addCleanup(self._tmp.cleanup)
-+        self.root = Path(self._tmp.name)
-+        self.binary = self.root / "bin" / LED_WRITER_BINARY_NAME
-+
-+    def build(self) -> Path:
-+        return install_led_writer(binary_path=self.binary).binary_path
-+
-+    def local_source(self, suffix: str = "") -> Path:
-+        source = self.root / "led_writer.c"
-+        source.write_bytes(packaged_source_bytes() + suffix.encode("utf-8"))
-+        return source
-+
-+    def test_source_compiles_to_an_executable(self) -> None:
-+        result = install_led_writer(binary_path=self.binary)
-+
-+        self.assertTrue(result.compiled)
-+        self.assertTrue(result.changed)
-+        self.assertTrue(self.binary.exists())
-+        self.assertTrue(os.access(self.binary, os.X_OK))
-+
-+    def test_second_install_leaves_the_binary_untouched(self) -> None:
-+        self.build()
-+        before = self.binary.stat()
-+        before_bytes = self.binary.read_bytes()
-+
-+        result = install_led_writer(binary_path=self.binary)
-+
-+        after = self.binary.stat()
-+        self.assertFalse(result.compiled)
-+        self.assertFalse(result.changed)
-+        # Rebuilding would change the code directory hash and revoke the TCC
-+        # grant that the fixed path exists to preserve.
-+        self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
-+        self.assertEqual(before.st_ino, after.st_ino)
-+        self.assertEqual(before_bytes, self.binary.read_bytes())
-+
-+    def test_a_fresh_source_mtime_alone_does_not_force_a_rebuild(self) -> None:
-+        self.build()
-+        before = self.binary.stat().st_mtime_ns
-+        source = self.local_source()
-+        os.utime(source, None)
-+
-+        result = install_led_writer(binary_path=self.binary, source_path=source)
-+
-+        self.assertFalse(result.compiled)
-+        self.assertEqual(before, self.binary.stat().st_mtime_ns)
-+
-+    def test_changed_source_triggers_a_rebuild(self) -> None:
-+        self.build()
-+        source = self.local_source("\n// cache buster\n")
-+
-+        result = install_led_writer(binary_path=self.binary, source_path=source)
-+
-+        self.assertTrue(result.compiled)
-+        self.assertEqual(
-+            led_writer_stamp_path(self.binary).read_text().strip(),
-+            hashlib.sha256(source.read_bytes()).hexdigest(),
-+        )
-+
-+    def test_dry_run_reports_without_building(self) -> None:
-+        result = install_led_writer(binary_path=self.binary, dry_run=True)
-+
-+        self.assertTrue(result.dry_run)
-+        self.assertTrue(result.changed)
-+        self.assertFalse(self.binary.exists())
-+
-+    def test_helper_writes_a_new_program_file(self) -> None:
-+        helper = self.build()
-+        device = self.root / "device"
-+        device.mkdir()
-+        target = device / "LEDS.LED"
-+
-+        self.assertEqual(run_led_writer(target, "off\n#FF00FF pulse", binary_path=helper), target)
-+        self.assertEqual(target.read_bytes(), b"off\n#FF00FF pulse")
-+
-+    def test_a_new_file_still_writes_when_the_directory_cannot_be_synced(self) -> None:
-+        # A new file also gets its directory entry flushed, but that sync is
-+        # best effort: an unreadable parent must not fail the write.
-+        helper = self.build()
-+        device = self.root / "write-only"
-+        device.mkdir()
-+        device.chmod(0o300)
-+        self.addCleanup(device.chmod, 0o700)
-+
-+        run_led_writer(device / "LEDS.LED", "off", binary_path=helper)
-+
-+        device.chmod(0o700)
-+        self.assertEqual((device / "LEDS.LED").read_text(), "off")
-+
-+    def test_helper_truncates_an_existing_program(self) -> None:
-+        helper = self.build()
-+        target = self.root / "LEDS.LED"
-+        target.write_text("a much longer previous program")
-+
-+        run_led_writer(target, "off", binary_path=helper)
-+
-+        self.assertEqual(target.read_text(), "off")
-+
-+    def test_helper_reads_the_payload_from_stdin_not_argv(self) -> None:
-+        helper = self.build()
-+        target = self.root / "LEDS.LED"
-+
-+        completed = subprocess.run(
-+            [str(helper), str(target)],
-+            input=b"#00FF00 solid",
-+            capture_output=True,
-+        )
-+
-+        self.assertEqual(completed.returncode, 0)
-+        self.assertEqual(target.read_bytes(), b"#00FF00 solid")
-+
-+    def test_helper_reports_a_denied_target(self) -> None:
-+        helper = self.build()
-+        locked = self.root / "locked"
-+        locked.mkdir()
-+        locked.chmod(0o500)
-+        self.addCleanup(locked.chmod, 0o700)
-+
-+        with self.assertRaises(LedWriterFailed) as caught:
-+            run_led_writer(locked / "LEDS.LED", "off", binary_path=helper)
-+
-+        failure = caught.exception
-+        self.assertTrue(failure.denied)
-+        self.assertEqual(failure.returncode, LED_WRITER_EXIT_DENIED)
-+        self.assertIn("LEDS.LED", failure.stderr)
-+        self.assertIn(f"errno={errno.EACCES}", failure.stderr)
-+
-+    def test_helper_reports_a_missing_directory_without_claiming_denial(self) -> None:
-+        helper = self.build()
-+
-+        with self.assertRaises(LedWriterFailed) as caught:
-+            run_led_writer(self.root / "absent" / "LEDS.LED", "off", binary_path=helper)
-+
-+        self.assertFalse(caught.exception.denied)
-+        self.assertIn(f"errno={errno.ENOENT}", caught.exception.stderr)
-+
-+    def test_helper_rejects_a_missing_target_argument(self) -> None:
-+        helper = self.build()
-+
-+        completed = subprocess.run([str(helper)], input=b"off", capture_output=True)
-+
-+        self.assertEqual(completed.returncode, LED_WRITER_EXIT_USAGE)
-+        self.assertIn(b"usage:", completed.stderr)
-+
-+    def test_helper_refuses_an_absurd_payload(self) -> None:
-+        helper = self.build()
-+        target = self.root / "LEDS.LED"
-+
-+        completed = subprocess.run(
-+            [str(helper), str(target)],
-+            input=b"a" * (1024 * 1024),
-+            capture_output=True,
-+        )
-+
-+        self.assertEqual(completed.returncode, LED_WRITER_EXIT_INPUT)
-+        self.assertIn(b"errno=", completed.stderr)
-+
-+
-+class LedWriterRunnerTests(unittest.TestCase):
-+    def test_missing_helper_raises_unavailable(self) -> None:
-+        with tempfile.TemporaryDirectory() as tmp:
-+            with self.assertRaises(LedWriterUnavailable) as caught:
-+                run_led_writer(
-+                    Path(tmp) / "LEDS.LED",
-+                    "off",
-+                    binary_path=Path(tmp) / "absent-helper",
-+                )
-+
-+        self.assertIn("absent-helper", str(caught.exception))
-+
-+
-+class DeviceWriterFallbackTests(unittest.TestCase):
-+    def setUp(self) -> None:
-+        device_writer._grant_hint_shown = False
-+        self.addCleanup(setattr, device_writer, "_grant_hint_shown", False)
-+
-+    @staticmethod
-+    def deny_open(error: int):
-+        """Fail only the write-open of LEDS.LED, the way TCC or a read-only
-+        mount does, and leave every other open (the temp dir, the helper's own
-+        files) alone."""
-+
-+        original = Path.open
-+
-+        def fake_open(self, mode="r", *args, **kwargs):
-+            if self.name == "LEDS.LED" and "w" in mode:
-+                raise OSError(error, os.strerror(error))
-+            return original(self, mode, *args, **kwargs)
-+
-+        return patch.object(Path, "open", fake_open)
-+
-+    def test_in_process_write_stays_the_fast_path(self) -> None:
-+        with tempfile.TemporaryDirectory() as tmp:
-+            target = Path(tmp) / "LEDS.LED"
-+
-+            with (
-+                patch.object(device_writer, "write_text_via_helper") as helper,
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+            ):
-+                device_writer.write_text_synced(target, "off")
-+
-+            helper.assert_not_called()
-+            readonly.assert_not_called()
-+            self.assertEqual(target.read_text(), "off")
-+
-+    def test_denied_write_uses_the_helper_before_the_readonly_transport(self) -> None:
-+        with tempfile.TemporaryDirectory() as tmp:
-+            target = Path(tmp) / "LEDS.LED"
-+            written: list[tuple[Path, str]] = []
-+
-+            def fake_helper(path: Path, text: str) -> bool:
-+                written.append((path, text))
-+                return True
-+
-+            with (
-+                self.deny_open(errno.EPERM),
-+                patch.object(device_writer, "write_text_via_helper", fake_helper),
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+            ):
-+                device_writer.write_text_synced(target, "#FF00FF pulse")
-+
-+            self.assertEqual(written, [(target, "#FF00FF pulse")])
-+            readonly.assert_not_called()
-+
-+    def test_eacces_also_uses_the_helper(self) -> None:
-+        calls: list[int] = []
-+        with tempfile.TemporaryDirectory() as tmp:
-+            with (
-+                self.deny_open(errno.EACCES),
-+                patch.object(
-+                    device_writer,
-+                    "write_text_via_helper",
-+                    lambda *_args: bool(calls.append(1)) or True,
-+                ),
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+            ):
-+                device_writer.write_text_synced(Path(tmp) / "LEDS.LED", "off")
-+
-+        self.assertEqual(len(calls), 1)
-+        readonly.assert_not_called()
-+
-+    def test_read_only_mount_skips_the_helper(self) -> None:
-+        # The helper writes through the same filesystem; it cannot get past
-+        # EROFS, so a read-only mount goes straight to the read-only transport.
-+        with tempfile.TemporaryDirectory() as tmp:
-+            target = Path(tmp) / "LEDS.LED"
-+            with (
-+                self.deny_open(errno.EROFS),
-+                patch.object(device_writer, "write_text_via_helper") as helper,
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+            ):
-+                device_writer.write_text_synced(target, "off")
-+
-+            helper.assert_not_called()
-+            readonly.assert_called_once_with(target, "off")
-+
-+    def test_other_errors_reach_neither_fallback(self) -> None:
-+        with tempfile.TemporaryDirectory() as tmp:
-+            with (
-+                self.deny_open(errno.ENOSPC),
-+                patch.object(device_writer, "write_text_via_helper") as helper,
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+                self.assertRaises(OSError) as caught,
-+            ):
-+                device_writer.write_text_synced(Path(tmp) / "LEDS.LED", "off")
-+
-+            helper.assert_not_called()
-+            readonly.assert_not_called()
-+            self.assertEqual(caught.exception.errno, errno.ENOSPC)
-+
-+    def test_absent_helper_falls_through_to_the_readonly_transport(self) -> None:
-+        with tempfile.TemporaryDirectory() as tmp:
-+            target = Path(tmp) / "LEDS.LED"
-+            with (
-+                patch.dict(os.environ, {LED_WRITER_PATH_ENV: str(Path(tmp) / "absent")}),
-+                self.deny_open(errno.EPERM),
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+            ):
-+                device_writer.write_text_synced(target, "off")
-+
-+            readonly.assert_called_once_with(target, "off")
-+
-+    def test_denied_helper_reports_once_then_falls_through(self) -> None:
-+        def deny(*_args, **_kwargs):
-+            raise LedWriterFailed(LED_WRITER_EXIT_DENIED, "open: Operation not permitted")
-+
-+        with tempfile.TemporaryDirectory() as tmp:
-+            target = Path(tmp) / "LEDS.LED"
-+            with (
-+                self.deny_open(errno.EPERM),
-+                patch("sidepulse.led_writer_launch.run_led_writer", deny),
-+                patch.object(device_writer, "report_led_writer_denied") as report,
-+                patch("sidepulse.readonly_control.write_readonly_program") as readonly,
-+            ):
-+                device_writer.write_text_synced(target, "off")
-+
-+            report.assert_called_once_with()
-+            readonly.assert_called_once_with(target, "off")
-+
-+    def test_readonly_failure_after_helper_failure_propagates(self) -> None:
-+        # Firmware before 1.1 (this machine's Dot reports 1.0.4) is refused by
-+        # the read-only transport.
-+        # With the helper also unavailable that refusal is the error raised.
-+        with tempfile.TemporaryDirectory() as tmp:
-+            with (
-+                patch.dict(os.environ, {LED_WRITER_PATH_ENV: str(Path(tmp) / "absent")}),
-+                self.deny_open(errno.EPERM),
-+                patch(
-+                    "sidepulse.readonly_control.write_readonly_program",
-+                    side_effect=device_writer.DeviceWriteError("requires firmware 1.1"),
-+                ),
-+                self.assertRaises(device_writer.DeviceWriteError),
-+            ):
-+                device_writer.write_text_synced(Path(tmp) / "LEDS.LED", "off")
-+
-+    def test_grant_hint_is_printed_once_per_process(self) -> None:
-+        stream = io.StringIO()
-+
-+        with redirect_stderr(stream):
-+            device_writer.report_led_writer_denied()
-+            device_writer.report_led_writer_denied()
-+            device_writer.report_led_writer_denied()
-+
-+        rendered = stream.getvalue()
-+        self.assertEqual(rendered.count("Removable Volumes"), 1)
-+        self.assertIn(LED_WRITER_BINARY_NAME, rendered)
-+
-+
-+if __name__ == "__main__":
-+    unittest.main()
-diff --git a/tests/test_sidepulse.py b/tests/test_sidepulse.py
-index 66d3053..5eaff49 100644
---- a/tests/test_sidepulse.py
-+++ b/tests/test_sidepulse.py
-@@ -4691,6 +4691,12 @@ class AgentMonitorTests(unittest.TestCase):
-             cleanup_removed=None,
-             cleanup_skipped=None,
+diff --git a/src/sidepulse/sd_eject_guard_launch.py b/src/sidepulse/sd_eject_guard_launch.py
+index 947ffd117568..a6ed12588c62 100644
+--- a/src/sidepulse/sd_eject_guard_launch.py
++++ b/src/sidepulse/sd_eject_guard_launch.py
+@@ -10,6 +10,7 @@ from importlib.resources import as_file, files
+ from pathlib import Path
+ from typing import Any, Literal
+ 
++from .launchctl import bootout_service, run_launchctl
+ from .providers import default_state_dir
+ 
+ SD_EJECT_GUARD_LABEL = "io.sidepulse.sdejectguard"
+@@ -561,10 +562,24 @@ def restart_sd_eject_guard(
+ ) -> None:
+     domain = launch_domain(scope)
+     bootout_sd_eject_guard(plist_path, scope)
+-    subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], check=True)
+-    subprocess.run(
++    bootstrap = run_launchctl(
++        ["launchctl", "bootstrap", domain, str(plist_path)],
++        quiet=False,
++        capture_output=True,
++        text=True,
++    )
++    kickstart = run_launchctl(
+         ["launchctl", "kickstart", "-k", f"{domain}/{SD_EJECT_GUARD_LABEL}"],
+-        check=False,
++    )
++    if bootstrap is not None and bootstrap.returncode == 0:
++        return
++    if kickstart is not None and kickstart.returncode == 0:
++        return
++    detail = (bootstrap.stderr or "").strip() if bootstrap is not None else "timed out"
++    raise subprocess.CalledProcessError(
++        bootstrap.returncode if bootstrap is not None else 1,
++        ["launchctl", "bootstrap", domain, str(plist_path)],
++        stderr=detail,
+     )
+ 
+ 
+@@ -572,12 +587,7 @@ def bootout_sd_eject_guard(
+     plist_path: Path,
+     scope: ResolvedSdEjectGuardScope,
+ ) -> None:
+-    subprocess.run(
+-        ["launchctl", "bootout", launch_domain(scope), str(plist_path)],
+-        stdout=subprocess.DEVNULL,
+-        stderr=subprocess.DEVNULL,
+-        check=False,
+-    )
++    bootout_service(launch_domain(scope), plist_path, SD_EJECT_GUARD_LABEL)
+ 
+ 
+ def launch_domain(scope: ResolvedSdEjectGuardScope) -> str:
+diff --git a/src/sidepulse/service_launch.py b/src/sidepulse/service_launch.py
+index 7fd1222b9758..5179b5cc6b57 100644
+--- a/src/sidepulse/service_launch.py
++++ b/src/sidepulse/service_launch.py
+@@ -10,7 +10,9 @@ import time
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
++from .launchctl import bootout_service, run_launchctl
+ from .providers import default_state_dir
++from .status_bar_launch import out_of_prefix_path_entries
+ 
+ 
+ SERVICE_LABEL = "io.sidepulse.service"
+@@ -42,6 +44,26 @@ def build_service_launcher_script() -> str:
+     return f"#!/bin/sh\nexport PYTHONUNBUFFERED=1\nexec {command}\n"
+ 
+ 
++def service_environment() -> dict[str, str]:
++    """Environment the supervisor must set for `service_command()` to import.
++
++    `service_command()` re-invokes `sys.executable -m sidepulse`, which bypasses
++    the console-script wrapper that spliced the install directories into
++    `sys.path`. Without restoring them the service dies instantly with
++    "No module named sidepulse" and, under `KeepAlive`, crash-loops forever.
++    """
++    environment = {
++        "PATH": os.environ.get(
++            "PATH",
++            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
++        ),
++    }
++    runtime_path = out_of_prefix_path_entries()
++    if runtime_path:
++        environment["PYTHONPATH"] = os.pathsep.join(runtime_path)
++    return environment
++
++
+ def install_service(*, start: bool = True, dry_run: bool = False) -> ServiceInstallResult:
+     if sys.platform == 'win32':
+         from .windows_service import install
+@@ -68,12 +90,7 @@ def install_launch_agent(*, start: bool, dry_run: bool) -> ServiceInstallResult:
+         "StandardOutPath": str(state / "service.out.log"),
+         "StandardErrorPath": str(state / "service.err.log"),
+         "WorkingDirectory": str(Path.home()),
+-        "EnvironmentVariables": {
+-            "PATH": os.environ.get(
+-                "PATH",
+-                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+-            ),
+-        },
++        "EnvironmentVariables": service_environment(),
+     }
+     data = plistlib.dumps(payload, sort_keys=False)
+     existing = path.read_bytes() if path.exists() else None
+@@ -93,20 +110,19 @@ def install_launch_agent(*, start: bool, dry_run: bool) -> ServiceInstallResult:
+     started = False
+     if start:
+         domain = f"gui/{subprocess.check_output(['id', '-u'], text=True).strip()}"
+-        subprocess.run(
+-            ["launchctl", "bootout", domain, str(path)],
+-            check=False,
+-            stdout=subprocess.DEVNULL,
+-            stderr=subprocess.DEVNULL,
+-        )
+-        result = subprocess.run(
++        bootout_service(domain, path, SERVICE_LABEL)
++        result = run_launchctl(
+             ["launchctl", "bootstrap", domain, str(path)],
+-            check=False,
++            quiet=False,
+             capture_output=True,
+             text=True,
          )
-+        led_writer_result = SimpleNamespace(
-+            binary_path=Path("/tmp/SidePulse LED Writer"),
-+            compiled=True,
-+            changed=True,
-+            dry_run=False,
-+        )
-         service_result = SimpleNamespace(
-             path=Path("/tmp/io.sidepulse.service.plist"),
-             changed=True,
-@@ -4724,6 +4730,10 @@ class AgentMonitorTests(unittest.TestCase):
-                 "sidepulse.sd_eject_guard_launch.install_sd_eject_guard",
-                 return_value=guard_result,
-             ) as guard,
-+            patch(
-+                "sidepulse.led_writer_launch.install_led_writer",
-+                return_value=led_writer_result,
-+            ) as led_writer,
-             patch(
-                 "sidepulse.status_bar_launch.install_launch_agent",
-                 return_value=launch_result,
-@@ -4739,6 +4749,7 @@ class AgentMonitorTests(unittest.TestCase):
-         junie.assert_called_once()
-         opencode.assert_called_once()
-         guard.assert_called_once_with(scope="auto", dry_run=False)
-+        led_writer.assert_called_once_with(dry_run=False)
-         launch.assert_called_once_with(start=True)
-         service.assert_called_once_with(start=True, dry_run=False)
- 
-@@ -4762,6 +4773,12 @@ class AgentMonitorTests(unittest.TestCase):
-             cleanup_removed=None,
-             cleanup_skipped=None,
+-        started = result.returncode == 0
+-        detail = result.stderr.strip() if not started else ""
++        if result is None:
++            started = False
++            detail = "`launchctl bootstrap` timed out"
++        else:
++            started = result.returncode == 0
++            detail = (result.stderr or "").strip() if not started else ""
+     else:
+         detail = ""
+     return ServiceInstallResult(path, changed, started, detail)
+@@ -115,11 +131,18 @@ def install_launch_agent(*, start: bool, dry_run: bool) -> ServiceInstallResult:
+ def install_systemd_user_service(*, start: bool, dry_run: bool) -> ServiceInstallResult:
+     path = Path.home() / ".config" / "systemd" / "user" / "sidepulse.service"
+     command = " ".join(systemd_quote(part) for part in service_command())
++    runtime_path = out_of_prefix_path_entries()
++    environment = (
++        f"Environment={systemd_quote('PYTHONPATH=' + os.pathsep.join(runtime_path))}\n"
++        if runtime_path
++        else ""
++    )
+     text = (
+         "[Unit]\n"
+         "Description=SidePulse background agent\n"
+         "After=network-online.target\n\n"
+         "[Service]\n"
++        f"{environment}"
+         f"ExecStart={command}\n"
+         "Restart=on-failure\n"
+         "RestartSec=2\n\n"
+@@ -230,13 +253,7 @@ def stop_service() -> bool:
+     if sys.platform == "darwin":
+         path = Path.home() / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
+         domain = f"gui/{subprocess.check_output(['id', '-u'], text=True).strip()}"
+-        result = subprocess.run(
+-            ["launchctl", "bootout", domain, str(path)],
+-            check=False,
+-            stdout=subprocess.DEVNULL,
+-            stderr=subprocess.DEVNULL,
+-        )
+-        return result.returncode == 0
++        return bootout_service(domain, path, SERVICE_LABEL)
+     systemctl = shutil.which("systemctl")
+     if systemctl is None:
+         return False
+@@ -255,13 +272,10 @@ def service_is_running() -> bool:
+         return alive()
+     if sys.platform == "darwin":
+         domain = f"gui/{subprocess.check_output(['id', '-u'], text=True).strip()}"
+-        result = subprocess.run(
++        result = run_launchctl(
+             ["launchctl", "print", f"{domain}/{SERVICE_LABEL}"],
+-            check=False,
+-            stdout=subprocess.DEVNULL,
+-            stderr=subprocess.DEVNULL,
          )
-+        led_writer_result = SimpleNamespace(
-+            binary_path=Path("/tmp/SidePulse LED Writer"),
-+            compiled=True,
-+            changed=True,
-+            dry_run=False,
+-        return result.returncode == 0
++        return result is not None and result.returncode == 0
+     systemctl = shutil.which("systemctl")
+     if systemctl is None:
+         return False
+diff --git a/src/sidepulse/status_bar_launch.py b/src/sidepulse/status_bar_launch.py
+index 1369fdb68cd3..9bc5b336e72e 100644
+--- a/src/sidepulse/status_bar_launch.py
++++ b/src/sidepulse/status_bar_launch.py
+@@ -9,6 +9,7 @@ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+ 
++from .launchctl import bootout_service, run_launchctl
+ from .providers import default_state_dir
+ 
+ LAUNCH_AGENT_LABEL = "io.sidepulse.agentstatus"
+@@ -17,7 +18,8 @@ LEGACY_LAUNCH_AGENT_LABEL = "com.sidepulse.agentstatus"
+ LEGACY_LAUNCH_AGENT_FILENAME = f"{LEGACY_LAUNCH_AGENT_LABEL}.plist"
+ PIXIEPULSE_LEGACY_LAUNCH_AGENT_LABEL = "com.pixiepulse.agentstatus"
+ PIXIEPULSE_LEGACY_LAUNCH_AGENT_FILENAME = f"{PIXIEPULSE_LEGACY_LAUNCH_AGENT_LABEL}.plist"
+-STATUS_BAR_DISPLAY_NAME = "SidePulse Status Bar"
++STATUS_BAR_DISPLAY_NAME = "SidePulse"
++STATUS_BAR_BUNDLE_ID = "io.sidepulse.statusbar"
+ LAUNCHER_APP_ID = "io.sidepulse.launcher"
+ 
+ 
+@@ -46,7 +48,15 @@ def pixiepulse_legacy_launch_agent_path(home: Path | None = None) -> Path:
+ 
+ 
+ def status_bar_launcher_path(home: Path | None = None) -> Path:
+-    return default_user_data_dir(home) / "sidepulse" / "status-bar" / STATUS_BAR_DISPLAY_NAME
++    return (
++        default_user_data_dir(home)
++        / "sidepulse"
++        / "status-bar"
++        / f"{STATUS_BAR_DISPLAY_NAME}.app"
++        / "Contents"
++        / "MacOS"
++        / STATUS_BAR_DISPLAY_NAME
++    )
+ 
+ 
+ def launcher_app_path(home: Path | None = None) -> Path:
+@@ -246,9 +256,79 @@ def install_status_bar_launcher(
+     if changed:
+         target.write_bytes(data)
+     target.chmod(0o755)
++    info_path = target.parent.parent / "Info.plist"
++    info_data = plistlib.dumps(build_status_bar_bundle_info(), sort_keys=False)
++    info_existing = info_path.read_bytes() if info_path.exists() else None
++    if info_existing != info_data:
++        info_path.write_bytes(info_data)
++        changed = True
+     return changed
+ 
+ 
++def build_status_bar_bundle_info() -> dict[str, Any]:
++    return {
++        "CFBundleDevelopmentRegion": "en",
++        "CFBundleDisplayName": STATUS_BAR_DISPLAY_NAME,
++        "CFBundleExecutable": STATUS_BAR_DISPLAY_NAME,
++        "CFBundleIdentifier": STATUS_BAR_BUNDLE_ID,
++        "CFBundleInfoDictionaryVersion": "6.0",
++        "CFBundleName": STATUS_BAR_DISPLAY_NAME,
++        "CFBundlePackageType": "APPL",
++        "CFBundleShortVersionString": "0.1.0",
++        "CFBundleVersion": "1",
++        "LSMinimumSystemVersion": "13.0",
++        "LSUIElement": True,
++        "NSHighResolutionCapable": True,
++    }
++
++
++def out_of_prefix_path_entries() -> list[str]:
++    """Return `sys.path` directories a bare `sys.executable` cannot find itself.
++
++    Console-script wrappers (nixpkgs, pipx, `pip install --target`) keep the
++    installed distributions outside the interpreter's own prefix and splice them
++    into `sys.path` at run time. The generated launcher re-invokes
++    `sys.executable -m sidepulse` directly, which skips that splicing and dies
++    with "No module named sidepulse". Capturing the out-of-prefix entries lets
++    the launcher restore them through `PYTHONPATH`.
++
++    For ordinary in-prefix installs (system Python, venv, Homebrew) nothing is
++    out of prefix, so this returns an empty list and the launcher is unchanged.
++    """
++    prefixes = tuple(
++        os.path.realpath(prefix)
++        for prefix in (
++            sys.prefix,
++            sys.base_prefix,
++            sys.exec_prefix,
++            sys.base_exec_prefix,
 +        )
-         service_result = SimpleNamespace(
-             path=Path("/tmp/io.sidepulse.service.plist"),
-             changed=False,
-@@ -4782,12 +4799,17 @@ class AgentMonitorTests(unittest.TestCase):
-                 "sidepulse.sd_eject_guard_launch.install_sd_eject_guard",
-                 return_value=guard_result,
-             ) as guard,
-+            patch(
-+                "sidepulse.led_writer_launch.install_led_writer",
-+                return_value=led_writer_result,
-+            ) as led_writer,
-             patch("sidepulse.status_bar_launch.install_launch_agent") as launch,
-         ):
-             result = cli_module.cmd_sidepulse_setup(args)
++        if prefix
++    )
++    # sys.path[0] is the running script's directory (or the cwd). It is an
++    # artifact of how setup was invoked, never part of the install layout.
++    script_dir = os.path.realpath(sys.path[0]) if sys.path and sys.path[0] else None
++
++    entries: list[str] = []
++    seen: set[str] = set()
++    for raw in sys.path:
++        if not raw:
++            continue
++        resolved = os.path.realpath(raw)
++        if resolved in seen or resolved == script_dir:
++            continue
++        if not os.path.isdir(resolved):
++            continue
++        if any(
++            resolved == prefix or resolved.startswith(prefix + os.sep)
++            for prefix in prefixes
++        ):
++            continue
++        seen.add(resolved)
++        entries.append(resolved)
++    return entries
++
++
+ def build_status_bar_launcher_script(
+     python_executable: Path | str | None = None,
+ ) -> str:
+@@ -258,38 +338,52 @@ def build_status_bar_launcher_script(
+     else:
+         command = [executable, "-m", "sidepulse", "status-bar", "--foreground"]
+     quoted = " ".join(shlex.quote(part) for part in command)
+-    return "\n".join(
+-        [
+-            "#!/bin/sh",
+-            "export PYTHONUNBUFFERED=1",
+-            f"exec {quoted}",
+-            "",
+-        ]
+-    )
++    lines = ["#!/bin/sh", "export PYTHONUNBUFFERED=1"]
++    if python_executable is None:
++        # An explicit interpreter owns its own sys.path; only repair the
++        # implicit `sys.executable` case.
++        runtime_path = out_of_prefix_path_entries()
++        if runtime_path:
++            lines.append(
++                f"export PYTHONPATH={shlex.quote(os.pathsep.join(runtime_path))}"
++            )
++    lines.extend([f"exec {quoted}", ""])
++    return "\n".join(lines)
  
-         self.assertEqual(result, 0)
-         guard.assert_called_once_with(scope="user", dry_run=False)
-+        led_writer.assert_called_once_with(dry_run=False)
-         launch.assert_not_called()
  
-     def test_sidepulse_setup_is_cli_only_on_linux(self) -> None:
-@@ -4812,6 +4834,7 @@ class AgentMonitorTests(unittest.TestCase):
-             patch.object(cli_module, "install_hook_results", return_value=[hook_result]),
-             patch("sidepulse.service_launch.install_service", return_value=service_result) as service,
-             patch("sidepulse.sd_eject_guard_launch.install_sd_eject_guard") as guard,
-+            patch("sidepulse.led_writer_launch.install_led_writer") as led_writer,
-             patch("sidepulse.status_bar_launch.install_launch_agent") as launch,
-             patch("builtins.print") as output,
-         ):
-@@ -4819,6 +4842,7 @@ class AgentMonitorTests(unittest.TestCase):
+ def restart_launch_agent(plist_path: Path) -> None:
++    domain = launch_domain()
+     bootout_launch_agent(plist_path)
+-    subprocess.run(
+-        ["launchctl", "bootstrap", launch_domain(), str(plist_path)],
+-        check=True,
++    bootstrap = run_launchctl(
++        ["launchctl", "bootstrap", domain, str(plist_path)],
++        quiet=False,
++        capture_output=True,
++        text=True,
+     )
+-    # Loading the agent starts it. Start it only if that did not: killing the
+-    # process launchd has just started makes launchd wait ten seconds before
+-    # it starts the agent again.
+-    subprocess.run(
+-        ["launchctl", "kickstart", f"{launch_domain()}/{LAUNCH_AGENT_LABEL}"],
+-        check=False,
++    if bootstrap is not None and bootstrap.returncode == 0:
++        # Loading the agent starts it. Start it only if that did not: killing the
++        # process launchd has just started makes launchd wait ten seconds before
++        # it starts the agent again.
++        run_launchctl(["launchctl", "kickstart", f"{domain}/{LAUNCH_AGENT_LABEL}"])
++        return
++    # A job that could not be booted out is still loaded, so `bootstrap` fails
++    # with "service already bootstrapped" while `kickstart -k` restarts it
++    # correctly. Only a failure of *both* means the agent is not running.
++    kickstart = run_launchctl(
++        ["launchctl", "kickstart", "-k", f"{domain}/{LAUNCH_AGENT_LABEL}"],
++    )
++    if kickstart is not None and kickstart.returncode == 0:
++        return
++    detail = (bootstrap.stderr or "").strip() if bootstrap is not None else "timed out"
++    raise subprocess.CalledProcessError(
++        bootstrap.returncode if bootstrap is not None else 1,
++        ["launchctl", "bootstrap", domain, str(plist_path)],
++        stderr=detail,
+     )
  
-         self.assertEqual(result, 0)
-         guard.assert_not_called()
-+        led_writer.assert_not_called()
-         launch.assert_not_called()
-         service.assert_called_once_with(start=True, dry_run=False)
-         rendered = "\n".join(" ".join(map(str, call.args)) for call in output.call_args_list)
+ 
+ def bootout_launch_agent(plist_path: Path) -> None:
+-    subprocess.run(
+-        ["launchctl", "bootout", launch_domain(), str(plist_path)],
+-        stdout=subprocess.DEVNULL,
+-        stderr=subprocess.DEVNULL,
+-        check=False,
+-    )
++    bootout_service(launch_domain(), plist_path, LAUNCH_AGENT_LABEL)
+ 
+ 
+ def remove_legacy_launch_agent(plist_path: Path | None = None) -> bool:

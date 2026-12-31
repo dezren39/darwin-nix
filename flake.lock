@@ -976,17 +976,17 @@
     "sidepulse-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1791928514,
-        "narHash": "sha256-BfFlbsL9Ti7yIeXW+gJ4z0ICp16e2L5ivrtUxtYw1cM=",
+        "lastModified": 1798417510,
+        "narHash": "sha256-TG+SPju7pCYC+TgmREqNC5/+BqbvEkepUb5rBZltv6I=",
         "owner": "inteliwear",
         "repo": "sidepulse",
-        "rev": "ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb",
+        "rev": "4fb9f1de2909903ab9526342af7d683c31d114b4",
         "type": "github"
       },
       "original": {
         "owner": "inteliwear",
         "repo": "sidepulse",
-        "rev": "ffb1d3c2f3eed3b7e80e32d7876a7e1d67bd5dfb",
+        "rev": "4fb9f1de2909903ab9526342af7d683c31d114b4",
         "type": "github"
       }
     },

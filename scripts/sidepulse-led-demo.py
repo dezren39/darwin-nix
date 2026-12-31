@@ -10,9 +10,9 @@ is a heartbeat: dark for two minutes, then one slow breathe. Waiting two
 minutes per beat would make it invisible here, so `--purple-period` shortens
 the cycle without changing anything else about how it looks.
 
-The status-bar app owns the device and rewrites LEDS.LED whenever the agent
-state changes, so it is stopped for the duration and restarted afterwards -
-including on Ctrl-C.
+The background service owns the device and rewrites LEDS.LED whenever the agent
+state changes, and the status-bar app sends it programs too, so both are stopped
+for the duration and restarted afterwards - including on Ctrl-C.
 """
 
 from __future__ import annotations
@@ -46,6 +46,8 @@ from sidepulse.compose import (
 )
 
 STATUS_BAR_JOB = "io.sidepulse.agentstatus"
+SERVICE_JOB = "io.sidepulse.service"
+JOB_NAMES = {STATUS_BAR_JOB: "the status bar", SERVICE_JOB: "the background service"}
 # launchctl normally answers in well under a second. The bound exists so a
 # hung status-bar handoff cannot stall the demo forever (#2185): generous
 # enough never to fire on a healthy call, finite enough to hand control back.
@@ -160,20 +162,20 @@ def write_program(target: Path, program: str) -> None:
     (target / "LEDS.LED").write_text(program + "\n", encoding="utf-8")
 
 
-def launchctl(action: str) -> bool:
-    """Run launchctl for the status bar; surface a nonzero exit (#2026).
+def launchctl(action: str, job: str = STATUS_BAR_JOB) -> bool:
+    """Run launchctl for one SidePulse job; surface a nonzero exit (#2026).
 
     Returns True on success. On failure, prints the exit status and any
     captured stderr to stderr and returns False, so callers can stop
-    instead of racing the status-bar app for the device. The call is
+    instead of racing SidePulse for the device. The call is
     bounded by LAUNCHCTL_TIMEOUT_SECONDS (#2185): a timeout is reported
     distinctly and also returns False, so a hung launchctl can neither
     stall the demo nor be mistaken for a successful handoff.
     """
     uid = os.getuid()
-    plist = Path.home() / "Library/LaunchAgents" / f"{STATUS_BAR_JOB}.plist"
+    plist = Path.home() / "Library/LaunchAgents" / f"{job}.plist"
     if action == "stop":
-        command = ["launchctl", "bootout", f"gui/{uid}/{STATUS_BAR_JOB}"]
+        command = ["launchctl", "bootout", f"gui/{uid}/{job}"]
     else:
         command = ["launchctl", "bootstrap", f"gui/{uid}", str(plist)]
     try:
@@ -186,7 +188,7 @@ def launchctl(action: str) -> bool:
     except subprocess.TimeoutExpired:
         print(
             f"launchctl timed out after {LAUNCHCTL_TIMEOUT_SECONDS:g}s "
-            f"trying to {action} the status bar; treating the handoff as "
+            f"trying to {action} {JOB_NAMES[job]}; treating the handoff as "
             "failed",
             file=sys.stderr,
         )
@@ -194,7 +196,7 @@ def launchctl(action: str) -> bool:
     if result.returncode != 0:
         detail = (result.stderr or "").strip()
         print(
-            f"launchctl failed to {action} the status bar "
+            f"launchctl failed to {action} {JOB_NAMES[job]} "
             f"(exit {result.returncode})" + (f": {detail}" if detail else ""),
             file=sys.stderr,
         )
@@ -202,15 +204,22 @@ def launchctl(action: str) -> bool:
     return True
 
 
-def restart_status_bar(target: Path) -> bool:
-    """Hand the device back and restart the status bar, reporting honestly."""
+def restart_status_bar(target: Path, stopped: list[str] | None = None) -> bool:
+    """Hand the device back and restart SidePulse, reporting honestly.
+
+    Jobs that start are removed from `stopped`, so a retry does not bootstrap
+    them a second time.
+    """
+    if stopped is None:
+        stopped = [SERVICE_JOB, STATUS_BAR_JOB]
     write_program(target, "off")
-    if launchctl("start"):
+    stopped[:] = [job for job in stopped if not launchctl("start", job)]
+    if not stopped:
         print("\nstatus bar restarted; device handed back.")
         return True
     print(
-        "\nstatus bar restart FAILED; device handed back without its "
-        "status-bar owner.",
+        "\nstatus bar restart FAILED; device handed back without "
+        f"{' and '.join(JOB_NAMES[job] for job in stopped)}.",
         file=sys.stderr,
     )
     return False
@@ -526,14 +535,21 @@ def main() -> int:
 
     target = device_path(args.device)
     print(f"device: {target}")
-    print("stopping the status bar so it does not fight for the device...")
+    print("stopping SidePulse so it does not fight for the device...")
     if not launchctl("stop"):
         raise SystemExit(
             "status bar did not stop; LED demo not started "
             "(nothing written to the device)."
         )
+    if not launchctl("stop", SERVICE_JOB):
+        launchctl("start")
+        raise SystemExit(
+            "background service did not stop; LED demo not started "
+            "(nothing written to the device)."
+        )
 
     restored = False
+    stopped = [SERVICE_JOB, STATUS_BAR_JOB]
 
     def restore(*_args):
         # Idempotent once it succeeds (#2141): signal handlers and playback
@@ -546,7 +562,7 @@ def main() -> int:
         nonlocal restored
         if restored:
             return
-        if restart_status_bar(target):
+        if restart_status_bar(target, stopped):
             restored = True
 
     def restore_on_signal(signum, _frame):

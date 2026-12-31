@@ -1,20 +1,27 @@
 # SidePulse: what this repo adds on top of upstream
 
-The `sidepulse` package here is built from `github:inteliwear/sidepulse` with an
-ordered patch stack, listed in `pkgs/sidepulse/default.nix`. The file name says
-where each patch comes from:
+The `sidepulse` package here is built from `github:inteliwear/sidepulse` at
+`4fb9f1d` (2026-12-27) with an ordered patch stack, listed in
+`pkgs/sidepulse/default.nix`. Upstream replaced most of what the earlier stack
+patched (the daemon now owns the sessions and the device), so the features were
+ported by hand and the patches are grouped by subsystem. No file is touched by
+two of them.
 
-| File name | Source |
+| Patch | What it carries |
 | --- | --- |
-| `sidepulse-pr-N-*.patch` | upstream pull request inteliwear/sidepulse#N (14, 17, 26 open; 28, 30 closed unmerged). #29 (idle LEDs off) was dropped 2026-10-02: the same result is the `immediate-off` idle style in settings |
-| `sidepulse-dezren39-nix-N-*.patch` | local, no upstream counterpart; documented in dezren39/darwin-nix#N |
+| `sidepulse-01-runtime` | status-bar launcher, bounded launchctl, audit log rotation, the fixed-path LED writer (PR #17, #328) |
+| `sidepulse-02-state` | daemon session state: what persists, what is red (PR #30, #329, #331, #333) |
+| `sidepulse-03-display` | what the daemon writes to the LEDs: lid closed, Do Not Disturb, completion hold, composition (PR #26, #28, #329, #330, #332) |
+| `sidepulse-04-opencode-t3` | OpenCode plugin and legacy-plugin migration, OpenCode and T3 Code sessions (PR #14, #333, #378) |
+| `sidepulse-05-menu` | the menu and settings window for all of the above |
+| `sidepulse-06-tests` | their tests |
 
-The local patches are #328 (fixed-path LED writer helper), #329 (red error
-signal, error latch, completion pulse, concurrency tempo), #330–#333, and #378
-(the generated OpenCode plugin in the v2 shape), which this page covers along
-with the live configuration they work with. Until
-2026-10-01 the local patches were also named `sidepulse-pr-31` … `-36`, numbers
-that belong to unrelated upstream PRs. Porting history: dezren39/darwin-nix#327.
+`PR #N` is an upstream pull request, inteliwear/sidepulse#N; a bare `#N` is
+dezren39/darwin-nix#N, a change with no upstream counterpart. PR #29 (idle LEDs
+off) was dropped 2026-10-02: the same result is the `immediate-off` idle style
+in settings. Porting history: dezren39/darwin-nix#327. The `#330`–`#378`
+sections below record why each behaviour exists; "The port to 4fb9f1d" lists
+where it now differs.
 
 For the hardware constraints every LED change works within, see
 [`sidepulse-leds.md`](./sidepulse-leds.md).
@@ -33,9 +40,52 @@ things follow from that which these patches address:
 3. Only one signal could be shown. With errors and prompts no longer expiring,
    several are routinely true at once, and priority alone discards the rest.
 
-## dezren39/darwin-nix#330 — hold the completion until it is seen
+## The port to 4fb9f1d
 
-`patches/sidepulse-dezren39-nix-330-completion-hold-until-seen.patch`
+**At the first switch.** The activation's `sidepulse setup opencode` replaces
+`~/.config/opencode/plugins/sidepulse.js` with `sidepulse.ts`, keeping the old
+file as `sidepulse.js.bak.*`. Restart the OpenCode server afterwards. The plugin
+reports through `sidepulse report` rather than writing to the socket. Do not run
+`sidepulse update`: it installs upstream's own copy into `~/.local`, beside the
+Nix one. The menu may say an update is available from GitHub main; that item only
+opens a URL.
+
+**State.**
+
+- A daemon restart forgets sessions and latched errors.
+- A Claude failure stays red after a new prompt, until *Acknowledge Errors* or
+  *Clear Agents*: only OpenCode reports that a person prompted.
+- Only OpenCode sends a process id, so only its dead sessions are noticed.
+- The daemon keeps at most 64 sessions and may drop a waiting or failed one.
+- A failed tool or task shows as working, an aborted or cancelled turn as idle,
+  and a rate limit as waiting on you.
+
+**Display.**
+
+- Closed-lid idle wins over composed signals and arrivals.
+- A preview sent during Do Not Disturb is overwritten with `off` on the next
+  daemon tick.
+- Every queued arrival plays.
+- Colour correction applies to agent programs and previews only, not to battery,
+  lid animations or the custom editor. A program that would exceed 512 bytes
+  once corrected is written uncorrected (KITT, KITT Red and Neon Complete on
+  eight LEDs).
+- Upstream's Neon profile is unchanged: its error looks like its prompt, and its
+  completion does not repeat.
+- The virtual device copies the daemon's frame every 2 s.
+
+**Menu and sessions.**
+
+- The menu is rebuilt as it opens and lists sessions only, not subagents.
+  Context use is shown from 70%.
+- Forked OpenCode sessions get their own rows. T3 rows keep upstream's labels.
+- A T3 hook that arrives before its session is known is held for 3 s.
+- Where a blocked Claude or Codex run is inside an editor, it wins over the
+  editor's own row.
+- T3 scans read at most 16 files and 1 MiB of each.
+- `opencode.jsonl` is a diagnostic log and is not rotated.
+
+## dezren39/darwin-nix#330 — hold the completion until it is seen
 
 Upstream treats completion as a 4-second pulse (`COMPLETION_PULSE_SECONDS`).
 If you looked away for those four seconds, the run may as well not have
@@ -51,7 +101,7 @@ required:
 | API | Question answered |
 | --- | --- |
 | `CGEventSourceSecondsSinceLastEventType` | seconds since the last keystroke or mouse movement |
-| `NSWorkspace.frontmostApplication` | which application owns the screen |
+| `lsappinfo`, then `NSWorkspace.frontmostApplication` | which application owns the screen |
 
 **Acknowledgement requires sustained presence**: 2.5 s of continuous input with
 no gap over 1.5 s, while a terminal or editor is frontmost. The gap tolerance
@@ -80,7 +130,7 @@ revert to the original 4-second pulse.
 | Setting | Default |
 | --- | --- |
 | `completion_hold.enabled` | `true` |
-| `completion_hold.max_seconds` | `300` |
+| `completion_hold.max_seconds` | `0` (no ceiling, see #333) |
 | `completion_hold.sustained_input_seconds` | `2.5` |
 | `completion_hold.extra_bundle_ids` | `[]` |
 
@@ -88,8 +138,6 @@ revert to the original 4-second pulse.
 `com.jetbrains.*` and `com.todesktop.*` (Cursor's generated id).
 
 ## dezren39/darwin-nix#331 — failures and prompts stop expiring
-
-`patches/sidepulse-dezren39-nix-331-errors-and-prompts-persist.patch`
 
 Three separate defects, all in the same area.
 
@@ -166,8 +214,6 @@ and sidepulse keys everything by session, so a skill-load or plugin-load
 failure will not light red. Fixing it means inventing a synthetic session id.
 
 ## dezren39/darwin-nix#332 — several signals at once
-
-`patches/sidepulse-dezren39-nix-332-multi-signal-composition.patch`
 
 New module `src/sidepulse/compose.py`. Composes one program carrying every live
 signal instead of only the winner. Ten modes over a **ranked signal registry
@@ -285,21 +331,18 @@ on the next refresh. Green now tracks the completion signal and nothing else.
 
 ## dezren39/darwin-nix#378 — the OpenCode plugin in the v2 shape
 
-`patches/sidepulse-dezren39-nix-378-opencode-v2-plugin.patch`
-
-`opencode_plugin_source()` (from PR #14, `src/sidepulse/install.py`) wrote an
+PR #14's generator wrote an
 OpenCode v1 plugin: a bare exported function returning `event` and
 `tool.execute.*` handlers. OpenCode here is v2 (developing-today/opencode),
 whose loader rejects that shape, and v2 no longer publishes `message.updated`,
-`session.updated`, `session.status` or `session.idle`. This patch makes the
-generator emit `export default { id: "sidepulse", setup(ctx) }`: events come
-from `ctx.event.subscribe` (resubscribing when the stream drops), the prompt
-from `ctx.session.hook("prompt")` and tool signals from
-`ctx.tool.hook("execute.before" / "execute.after")`. The socket and JSONL code,
-the payload shape and the `sidepulse-opencode-plugin` marker are unchanged.
+`session.updated`, `session.status` or `session.idle`. Upstream now ships its own
+v2 plugin, `src/sidepulse/resources/opencode/sidepulse.ts`, and the patch stack
+extends that one. It listens with `ctx.event.subscribe` and the prompt and tool
+hooks, and sends each session's state to the daemon with `sidepulse report`.
+Subagent sessions report through their top-level session, and a permission or
+question shows as waiting on you.
 
-Every v2 event is reported under the v1 name SidePulse already maps, so the
-receiving side is untouched:
+Its diagnostic log still uses the names SidePulse already knew:
 
 | v2 source | Reported as |
 | --- | --- |
@@ -314,16 +357,12 @@ receiving side is untouched:
 This replaces the v1 mechanics described under #331's "Error capture widened":
 `session.execution.failed` only fires when a run actually failed, so the
 `ContextOverflowError` / `StructuredOutputError` split and the `message.updated`
-watch are no longer needed. `session.step.failed` is not forwarded, because a
+watch are no longer needed. `session.step.failed` is not reported, because a
 failed step is retried or ends the run, which already arrives as
-`execution.failed`. Subagent lineage comes from `parentID` on
-`session.created` / `session.forked`, with one `ctx.session.get` per session
-first seen mid-run.
+`execution.failed`.
 
-`SIDEPULSE_OPENCODE_LOG` overrides the generated log path, for scratch runs and
-tests; provider detection reads the path from either plugin form. The tests
-that asserted on v1 source now assert on the v2 shape, and the node-driven
-plugin tests run the generated file through a fake v2 `ctx` (the package adds
+`SIDEPULSE_OPENCODE_LOG` overrides the log path, for scratch runs and tests. The
+node-driven plugin tests run the plugin through a fake v2 `ctx` (the package adds
 `nodejs` to its check inputs so they run in the build).
 
 ## Current configuration
@@ -392,7 +431,7 @@ Two things borrow the LEDs regardless: the lid open/close animations, and a
 | --- | --- |
 | Green | a click, scroll or keystroke sustained 2.5 s with a terminal frontmost; being outranked |
 | Amber | the session reporting anything else; session deleted; process dies |
-| Red | prompting that session; "Acknowledge errors"; "Clear agents"; session deleted; process dies |
+| Red | prompting that session (OpenCode); "Acknowledge errors"; "Clear agents"; session deleted; process dies (OpenCode) |
 
 **Nothing clears on time passing.** The five-minute ceiling on green is gone,
 and so is the twenty-minute window during which a finished row kept repainting
@@ -406,18 +445,15 @@ completions nobody had looked at.
 
 ## Verification
 
-Every patch is checked by `nix build .#sidepulse` running the upstream suite
-plus the tests each patch adds. Current totals: **870 passed, 3 skipped, 34
-deselected**, with no additions to `disabledTests` — the new tests run in the
-sandbox unmodified because their decision logic never touches AppKit.
+`nix build .#sidepulse` runs upstream's suite plus the tests in
+`sidepulse-06-tests`. On 2026-12-31: **1936 passed, 22 skipped, 10 deselected**,
+and upstream's installer tests run with BSD `stty`. Each deselected test also
+fails on unpatched upstream in the same build; `pkgs/sidepulse/default.nix` says
+why.
 
-| Patch | Tests added |
-| --- | --- |
-| 33 | `tests/test_completion_hold.py` |
-| 34 | `tests/test_awaiting_human.py` |
-| 35 | `tests/test_multi_signal.py` |
-| 36 | additions to `tests/test_led_signals.py`, plus rewrites of the four assertions that encoded the old rules |
-| 378 | v2 runtime tests in `tests/test_sidepulse.py` (event and hook mapping, log override, detection of both plugin forms), plus rewrites of the v1-source assertions in `tests/test_led_signals.py` and `tests/test_awaiting_human.py` |
+`checks.aarch64-darwin.sidepulse-wrapper` additionally verifies the CLI wrapper,
+that setup would not edit a shell profile or install an app bundle, and that
+installing the plugin replaces the old `sidepulse.js` and is idempotent.
 
-`checks.aarch64-darwin.sidepulse-wrapper` additionally verifies the CLI wrapper
-and hook-install idempotency.
+Not verified: the plugin and the menu have not been exercised against a running
+OpenCode and status bar, and no LED program has been written to the device.

@@ -1459,6 +1459,26 @@ run_manager $(base_env)
   && ok "adopted Core: new Chamber listening before adoption, record naming it succeeds" \
   || fail "adopted new-chamber rc=$rc: $out"
 
+# 8R-g. OpenChamber 2.12 names each launch <pid>-<launch>.json, and the newest
+# registration wins over an older record left for the same pid.
+setup_adopted_v2
+write_registry 2002 9999 "$CORE_LSTART" "$CORE_LSTART"
+cat >"$SIM/store/web/2002-6f9619ff-8b86-4011-b42d-00c04fc964ff.json" <<EOF
+{
+  "pid": 2002,
+  "ownerPid": 1001,
+  "startedAt": "2026-12-31T12:00:00.000Z",
+  "startTime": "$CORE_LSTART",
+  "ownerStartTime": "$CORE_LSTART"
+}
+EOF
+MGR_ARGS=(resume --wait-seconds 5)
+run_manager $(base_env)
+[ "$rc" -eq 0 ] && [ ! -e "$SIM/barrier-state/PAUSED" ] \
+  && ok "adopted Core: the newest launch-named registry record is read" \
+  || fail "adopted launch-record rc=$rc: $out"
+rm -f "$SIM/store/web/2002-6f9619ff-8b86-4011-b42d-00c04fc964ff.json"
+
 HARNESS_FAILURES="$failures"
 [ "$failures" -eq 0 ] && echo "ALL PASS"
 harness_summary

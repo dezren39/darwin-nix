@@ -478,7 +478,7 @@ completions nobody had looked at.
 ## Verification
 
 `nix build .#sidepulse` runs upstream's suite plus the tests in
-`sidepulse-06-tests`. On 2026-12-31: **1952 passed, 22 skipped, 10 deselected**,
+`sidepulse-06-tests`. On 2026-12-31: **1953 passed, 22 skipped, 10 deselected**,
 and upstream's installer tests run with BSD `stty`. Each deselected test also
 fails on unpatched upstream in the same build; `pkgs/sidepulse/default.nix` says
 why.

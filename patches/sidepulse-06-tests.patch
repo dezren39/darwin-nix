@@ -4234,10 +4234,10 @@ index 000000000000..d41d4120dcc1
 +    assert row.to_dict()["agent_pid"] == 42
 diff --git a/tests/test_port_opencode_t3.py b/tests/test_port_opencode_t3.py
 new file mode 100644
-index 000000000000..6dba633b5817
+index 000000000000..f6a5dae8f8d3
 --- /dev/null
 +++ b/tests/test_port_opencode_t3.py
-@@ -0,0 +1,1294 @@
+@@ -0,0 +1,1307 @@
 +"""The local OpenCode and T3 Code tests (PR 14 and nix #378), on upstream's design.
 +
 +The old plugin appended to a recovery log and pushed each event to the hook
@@ -5324,6 +5324,19 @@ index 000000000000..6dba633b5817
 +    native("turn/started")
 +    native("item/completed", item={"type": "commandExecution", field: value})
 +    assert [row.mode for row in t3.rows()] == [AgentMode.WORKING, AgentMode.WORKING]
++
++
++def test_t3code_a_failed_claude_tool_result_is_not_red(t3):
++    def native(payload: dict) -> None:
++        date = datetime.now(timezone.utc).isoformat()
++        packet = {"provider": "claudeAgent", "protocol": "claude-agent-sdk.query", "kind": "protocol", "event": {
++            "stage": "decoded", "direction": "incoming", "payload": {**payload, "session_id": "claude-native"}}}
++        t3.add(f"[{date}] NTIVE: {json.dumps(packet)}\n")
++
++    native({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "call", "name": "Bash"}]}})
++    native({"type": "user", "tool_use_result": "Error: no", "message": {"content": [
++        {"type": "tool_result", "tool_use_id": "call", "is_error": True}]}})
++    assert t3.row().mode == AgentMode.WORKING
 +
 +
 +def test_t3code_failed_turns_report_errors(t3):

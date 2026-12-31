@@ -124,7 +124,7 @@ fi
 
 # --- Harness: stubbed OS boundary + real loopback HTTP /api/info server ------
 SIM="$WORK/sim"
-mkdir -p "$SIM/bin" "$SIM/state" "$SIM/la" "$SIM/bundle/plists" "$SIM/ctl" "$SIM/store" "$SIM/dbdir" "$SIM/core-v1/bin" "$SIM/core-v2/bin"
+mkdir -p "$SIM/bin" "$SIM/state" "$SIM/la" "$SIM/bundle/plists" "$SIM/ctl" "$SIM/store/web" "$SIM/dbdir" "$SIM/core-v1/bin" "$SIM/core-v2/bin"
 chmod 700 "$SIM/ctl"
 SIM_DB="$SIM/dbdir/opencode.db"
 
@@ -422,7 +422,9 @@ EOF
 }
 
 write_registry() { # core_pid owner_pid core_lstart owner_lstart
-  cat >"$SIM/store/$1.json" <<EOF
+  # OpenChamber scopes its registry by runtime (managed-process-registry.ts:
+  # path.join(dataDir, 'managed-opencode', scope)); the launchd server is "web".
+  cat >"$SIM/store/web/$1.json" <<EOF
 {
   "pid": $1,
   "ownerPid": $2,
@@ -475,7 +477,7 @@ base_env() {
 }
 
 init_ordinary_state() {
-  rm -rf "$SIM/barrier-state" "$SIM/la"/* "$SIM/ctl"/* "$SIM_DB.owner.json" "$SIM/store"/[0-9]*.json
+  rm -rf "$SIM/barrier-state" "$SIM/la"/* "$SIM/ctl"/* "$SIM_DB.owner.json" "$SIM/store/web"/[0-9]*.json
   : >"$EVENTS"
   cp "$SIM/bundle/plists/org.nixos.opencode-db-guard-watch.plist" "$SIM/la/"
   cp "$SIM/bundle/plists/org.nixos.opencode-db-backup-hourly.plist" "$SIM/la/"

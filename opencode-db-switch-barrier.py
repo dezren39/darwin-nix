@@ -902,7 +902,7 @@ def verify_adopted_core_registry(
     """Bind an orphaned (ppid=1) Core to OpenChamber's managed-process registry.
 
     `ppid=1` alone proves nothing: launchd re-parents any orphan. Acceptance
-    requires the registry record `managed-opencode/web/<pid>.json` (OpenChamber
+    requires the registry record `managed-opencode/web/<pid>[-<launch>].json` (OpenChamber
     scopes its registry by runtime; OPENCODE_BARRIER_MANAGED_REGISTRY_DIR
     overrides the directory) to name the
     ACTUAL live launchd Chamber (`ownerPid` == oc_pid) and, where the record
@@ -912,19 +912,27 @@ def verify_adopted_core_registry(
     sidecar check (verify_owner_sidecar) stays separate.
     """
     registry_dir = cfg["registry_dir"] or os.path.join(os.path.dirname(cfg["store_path"]), "web")
-    record_path = os.path.join(registry_dir, f"{core_pid}.json")
-    if not os.path.lexists(record_path):
+    # A launch's record is <pid>-<launch>.json; legacy and recovery ones are <pid>.json.
+    named = re.compile(rf"{core_pid}(?:-[0-9a-f-]+)?\.json")
+    names = sorted(filter(named.fullmatch, os.listdir(registry_dir))) if os.path.isdir(registry_dir) else []
+    if not names:
         raise RuntimeError(
             f"{role} pid={core_pid} is adopted (ppid=1) but has no managed-process "
-            f"registry record at {record_path}; ppid=1 alone does not prove Chamber ownership"
+            f"registry record in {registry_dir}; ppid=1 alone does not prove Chamber ownership"
         )
-    raw = read_regular_bounded(record_path, MAX_JSON_BYTES)
-    try:
-        record = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"managed-process registry record {record_path} is invalid JSON: {exc}") from exc
-    if not isinstance(record, dict):
-        raise RuntimeError(f"managed-process registry record {record_path} is not a JSON object")
+    records = []
+    for name in names:
+        path = os.path.join(registry_dir, name)
+        raw = read_regular_bounded(path, MAX_JSON_BYTES)
+        try:
+            found = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"managed-process registry record {path} is invalid JSON: {exc}") from exc
+        if not isinstance(found, dict):
+            raise RuntimeError(f"managed-process registry record {path} is not a JSON object")
+        records.append((str(found.get("startedAt") or ""), path, found))
+    # The latest registration wins, as in OpenChamber's readManagedProcessOwner.
+    _, record_path, record = max(records, key=lambda entry: entry[0])
     rec_pid = record.get("pid")
     if rec_pid is not None and rec_pid != core_pid:
         raise RuntimeError(

@@ -44,11 +44,40 @@ things follow from that which these patches address:
 
 **At the first switch.** The activation's `sidepulse setup opencode` replaces
 `~/.config/opencode/plugins/sidepulse.js` with `sidepulse.ts`, keeping the old
-file as `sidepulse.js.bak.*`. Restart the OpenCode server afterwards. The plugin
-reports through `sidepulse report` rather than writing to the socket. Do not run
+file as `sidepulse.js.bak.*`. Restart the OpenCode server afterwards. Do not run
 `sidepulse update`: it installs upstream's own copy into `~/.local`, beside the
 Nix one. The menu may say an update is available from GitHub main; that item only
 opens a URL.
+
+**OpenCode reports.** Upstream's plugin starts one `sidepulse report` for each
+report, about 0.18 s, in a single queue, so a busy server showed prompts late.
+Here the plugin:
+
+- writes to the daemon's socket (`docs/protocol/program-status.md` upstream). It
+  uses `sidepulse report` instead when `SIDEPULSE_BIN` or the `command` option is
+  set, and when the socket does not accept a report;
+- replaces a session's last queued `working` report with a newer one. A person's
+  prompt and the blocked, done and error reports are never replaced, and a
+  session's reports keep their order.
+
+The socket depends on the JavaScript runtime half-closing a connection. It works
+with Node and with Bun 1.4.4 (what OpenCode here is built with) and 1.4.5; with
+Bun 1.3.11 no reply arrives and every report also goes through the CLI. The
+socket test runs under Node and under the build's Bun.
+
+Simulated, not measured live: the 529,344 reports implied by the old plugin's
+events in this Mac's `opencode.jsonl` (2026-12-08 to 31; subagents count only for
+permission prompts), one queue per OpenCode process, 0.18 s for each CLI report
+and 5 ms for each socket write (0.14 ms measured against an idle server). Delay
+is from the event to the delivery of its report; a replaced report is not counted.
+
+| Transport | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- |
+| CLI, as upstream | 0.42 s | 13 s | 63 s | 119 s |
+| CLI, coalescing | 0.18 s | 2.9 s | 4.9 s | 18 s |
+| socket, coalescing | 0.005 s | 0.06 s | 0.12 s | 0.17 s |
+
+Counting only blocked, done and error reports, p95 goes from 17.9 s to 0.12 s.
 
 **State.**
 
@@ -79,6 +108,8 @@ opens a URL.
 - The menu is rebuilt as it opens and lists sessions only, not subagents.
   Context use is shown from 70%.
 - Forked OpenCode sessions get their own rows. T3 rows keep upstream's labels.
+- T3 Code is monitored unless turned off (`sidepulse setup t3code --uninstall`);
+  upstream's default is off. The daemon runs the scanner as a child process.
 - A T3 hook that arrives before its session is known is held for 3 s.
 - Where a blocked Claude or Codex run is inside an editor, it wins over the
   editor's own row.
@@ -338,7 +369,8 @@ whose loader rejects that shape, and v2 no longer publishes `message.updated`,
 `session.updated`, `session.status` or `session.idle`. Upstream now ships its own
 v2 plugin, `src/sidepulse/resources/opencode/sidepulse.ts`, and the patch stack
 extends that one. It listens with `ctx.event.subscribe` and the prompt and tool
-hooks, and sends each session's state to the daemon with `sidepulse report`.
+hooks, and sends each session's state to the daemon (see "OpenCode reports"
+above).
 Subagent sessions report through their top-level session, and a permission or
 question shows as waiting on you.
 
@@ -446,7 +478,7 @@ completions nobody had looked at.
 ## Verification
 
 `nix build .#sidepulse` runs upstream's suite plus the tests in
-`sidepulse-06-tests`. On 2026-12-31: **1936 passed, 22 skipped, 10 deselected**,
+`sidepulse-06-tests`. On 2026-12-31: **1952 passed, 22 skipped, 10 deselected**,
 and upstream's installer tests run with BSD `stty`. Each deselected test also
 fails on unpatched upstream in the same build; `pkgs/sidepulse/default.nix` says
 why.

@@ -3200,7 +3200,7 @@ index f3f9ee012708..609b062df798 100644
                  # Automatic mode must restore even if it matches an older write.
                  self.last_program_by_target.pop(f'file:{target}', None)
 diff --git a/src/sidepulse/settings.py b/src/sidepulse/settings.py
-index 19460d2ae72d..431221931552 100644
+index 19460d2ae72d..b826b2982a97 100644
 --- a/src/sidepulse/settings.py
 +++ b/src/sidepulse/settings.py
 @@ -9,6 +9,12 @@ from pathlib import Path
@@ -3295,7 +3295,12 @@ index 19460d2ae72d..431221931552 100644
      lid_closed_animation: LedAnimationSetting = field(
          default_factory=lambda: default_lid_animation(LID_ANIMATION_CLOSED)
      )
-@@ -404,6 +442,21 @@ class AgentMonitorSettings:
+@@ -400,10 +438,25 @@ class AgentMonitorSettings:
+     custom_terminal_path: str = ""
+     session_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS
+     hide_sessions_on_exit: bool = False
+-    t3code_enabled: bool = False
++    t3code_enabled: bool = True
      chatgpt_cloud_enabled: bool = True
      sleep_prevention_min_battery_percent: float = DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
      history_timeframe_seconds: float = DEFAULT_HISTORY_TIMEFRAME_SECONDS
@@ -3433,6 +3438,15 @@ index 19460d2ae72d..431221931552 100644
          lid_closed_animation=_lid_animation_setting(
              data.get("lid_closed_animation"),
              default_lid_animation(LID_ANIMATION_CLOSED),
+@@ -1093,7 +1220,7 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
+         custom_terminal_path=_string_setting(terminal.get("custom_path")),
+         session_timeout_seconds=session_timeout,
+         hide_sessions_on_exit=_bool_setting(agent_list.get("hide_sessions_on_exit"), False),
+-        t3code_enabled=_bool_setting(data.get("t3code_enabled"), False),
++        t3code_enabled=_bool_setting(data.get("t3code_enabled"), True),
+         chatgpt_cloud_enabled=_bool_setting(data.get("chatgpt_cloud_enabled"), True),
+         sleep_prevention_min_battery_percent=normalize_percent_setting(
+             sleep_prevention.get(
 @@ -1110,7 +1237,39 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
                  data.get("history_timeframe_seconds", DEFAULT_HISTORY_TIMEFRAME_SECONDS),
              )

@@ -24,17 +24,19 @@ index fc43cf99a061..58318e0eca71 100644
  def program_client():
      from contextlib import contextmanager
 diff --git a/tests/opencode_plugin_harness.mjs b/tests/opencode_plugin_harness.mjs
-index 3be6b9c1f4ac..e8acf31d3de2 100644
+index 3be6b9c1f4ac..1c0717310ef5 100644
 --- a/tests/opencode_plugin_harness.mjs
 +++ b/tests/opencode_plugin_harness.mjs
-@@ -5,18 +5,42 @@
+@@ -5,18 +5,58 @@
  // second instance of the module loads too, and copies of both receive events,
  // as during a hot reload. Reports reach the `sidepulse` command given as the
  // second argument. With `exitEarly`, the process exits as soon as events are
 -// delivered. Used by tests/test_opencode_provider.py.
 +// delivered. `hooks` are calls ({ domain, name, input }) made on the registered
 +// session and tool hooks once the events are handled. `env` is set before the
-+// plugin loads. `brokenStreams` makes that many subscriptions fail first.
++// plugin loads. `brokenStreams` makes that many subscriptions fail first. With
++// `paced`, each event and hook call waits until its report has been sent, so
++// none is replaced in the queue.
 +// Used by tests/test_opencode_provider.py and tests/test_port_opencode_t3.py.
  import { existsSync, readFileSync } from "node:fs"
  import { pathToFileURL } from "node:url"
@@ -43,17 +45,31 @@ index 3be6b9c1f4ac..e8acf31d3de2 100644
 -const { sessions, events, copies = 1, exitEarly = false, reload = false, reloadAfter, firstStarted } = JSON.parse(readFileSync(0, "utf8"))
 +const {
 +  sessions, events, copies = 1, exitEarly = false, reload = false, reloadAfter, firstStarted,
-+  hooks = [], env = {}, brokenStreams = 0, directory = "/work",
++  hooks = [], env = {}, brokenStreams = 0, directory = "/work", paced = false,
 +} = JSON.parse(readFileSync(0, "utf8"))
  const url = pathToFileURL(pluginPath).href
  
 +// The plugin reads these as it loads; a test must not depend on the shell it
 +// runs in, or write to the developer's own recovery log.
-+for (const key of ["T3CODE_HOME", "T3_CODE", "T3CODE", "T3_MCP_BEARER_TOKEN", "SIDEPULSE_OPENCODE_LOG"]) {
++for (const key of [
++  "T3CODE_HOME", "T3_CODE", "T3CODE", "T3_MCP_BEARER_TOKEN", "SIDEPULSE_OPENCODE_LOG", "SIDEPULSE_BIN",
++  "XDG_STATE_HOME",
++]) {
 +  delete process.env[key]
 +}
++// Without a command the plugin writes to the daemon's socket under HOME.
++if (!command && !("HOME" in env)) throw new Error("set HOME to reach the socket")
 +if (!("HOME" in env)) process.env.SIDEPULSE_OPENCODE_LOG = "/dev/null"
 +Object.assign(process.env, env)
++
++const drain = async () => {
++  if (!paced) return
++  const state = globalThis[Symbol.for("sidepulse.opencode.state")]
++  // Let the event just delivered reach the queue first.
++  await new Promise((resolve) => setImmediate(resolve))
++  await state.queue
++  await state.reporter.idle()
++}
 +
  let delivered = 0
 +let failures = brokenStreams
@@ -64,7 +80,8 @@ index 3be6b9c1f4ac..e8acf31d3de2 100644
 +  return { dispose: async () => callbacks.splice(callbacks.indexOf(callback), 1) }
 +}
  const context = (input) => ({
-   options: { command },
+-  options: { command },
++  options: command ? { command } : {},
 +  location: { directory },
 +  tool: { hook: hook("tool") },
    session: {
@@ -72,7 +89,7 @@ index 3be6b9c1f4ac..e8acf31d3de2 100644
      async get({ sessionID }) {
        const session = sessions[sessionID]
        if (!session) throw new Error(`unknown session ${sessionID}`)
-@@ -31,6 +55,10 @@ const context = (input) => ({
+@@ -31,8 +71,16 @@ const context = (input) => ({
    event: {
      async *subscribe({ types }) {
        await new Promise((resolve) => setTimeout(resolve, 10))
@@ -81,9 +98,16 @@ index 3be6b9c1f4ac..e8acf31d3de2 100644
 +        throw new Error("subscriber overflow")
 +      }
        try {
-         for (const event of input) if (types.includes(event.type)) yield event
+-        for (const event of input) if (types.includes(event.type)) yield event
++        for (const event of input) {
++          if (!types.includes(event.type)) continue
++          yield event
++          await drain()
++        }
        } finally {
-@@ -40,8 +68,9 @@ const context = (input) => ({
+         delivered++
+       }
+@@ -40,8 +88,9 @@ const context = (input) => ({
    },
  })
  
@@ -95,7 +119,7 @@ index 3be6b9c1f4ac..e8acf31d3de2 100644
  const shared = globalThis[Symbol.for("sidepulse.opencode.state")]
  const waitForDelivery = async () => {
    while (delivered < cleanups.length) await new Promise((resolve) => setTimeout(resolve, 5))
-@@ -52,11 +81,15 @@ if (reloadAfter != null) {
+@@ -52,11 +101,16 @@ if (reloadAfter != null) {
    await shared.queue
  }
  if (reload || reloadAfter != null) {
@@ -107,12 +131,13 @@ index 3be6b9c1f4ac..e8acf31d3de2 100644
  await shared.queue
 +for (const { domain, name, input } of hooks) {
 +  for (const callback of [...(registered[domain][name] ?? [])]) await callback(input)
++  await drain()
 +}
 +await shared.queue
  // With exitEarly, exit while reports are still queued, like `opencode run`.
  if (exitEarly) {
    // Let the initial child start while leaving its report undelivered.
-@@ -66,4 +99,4 @@ if (exitEarly) {
+@@ -66,4 +120,4 @@ if (exitEarly) {
    process.exit(0)
  }
  await shared.reporter.idle()
@@ -2972,10 +2997,10 @@ index 21c3539400a6..e8f42b8eccf4 100644
      def test_lifecycle_maps_to_states(self) -> None:
 diff --git a/tests/test_port_display.py b/tests/test_port_display.py
 new file mode 100644
-index 000000000000..8250d882f727
+index 000000000000..31654797ae58
 --- /dev/null
 +++ b/tests/test_port_display.py
-@@ -0,0 +1,1127 @@
+@@ -0,0 +1,1204 @@
 +"""Display features carried from the old fork: what the LEDs show, and when.
 +
 +Lid-closed idle, Clear Agents, Do Not Disturb, the held completion, mixed-signal
@@ -2988,8 +3013,12 @@ index 000000000000..8250d882f727
 +from __future__ import annotations
 +
 +import json
++import os
 +import re
++import subprocess
++import sys
 +import tempfile
++import threading
 +import time
 +import unittest
 +from contextlib import contextmanager
@@ -3000,10 +3029,12 @@ index 000000000000..8250d882f727
 +
 +import pytest
 +
-+from sidepulse import display_policy
++import sidepulse
++from sidepulse import display_policy, presence as presence_module
 +from sidepulse.battery import BatterySnapshot
 +from sidepulse.collector import MonitorSnapshot
-+from sidepulse.device_writer import DeviceCandidate
++from sidepulse.compose import MultiSignalTiming
++from sidepulse.device_writer import DeviceCandidate, write_led_program
 +from sidepulse.led_status import (
 +    CONCURRENCY_TEMPO_SCALE,
 +    MIN_SCALED_DURATION_MS,
@@ -3817,6 +3848,77 @@ index 000000000000..8250d882f727
 +    assert painted(display, settings, announcing) != painted(display, settings, settled)
 +
 +
++def test_a_composition_is_colour_corrected_on_its_way_to_the_device():
++    def composed(*led_gain):
++        settings = AgentMonitorSettings(
++            multi_signal_mode="beacon", multi_signal_arrivals=False,
++            multi_signal_timing=MultiSignalTiming(
++                led_gain=led_gain, led_channel_gain=((1.0, 1.0, 1.0), (1.0, 1.0, 1.0))))
++        display = policy()
++        both = frame(display, settings, 0.0, ask(), working())
++        return display.program(both, settings=settings, device_id="dot", led_count=2, now=0.0)
++
++    with presence(600.0):
++        authored, corrected = composed(1.0, 1.0), composed(0.5, 0.25)
++
++    # Worked out here, not by the code under test: LED 0 halved, LED 1 quartered.
++    def scaled(match):
++        factor = (0.5, 0.25)[int(match[1])]
++        return f"{match[1]}:#" + "".join(f"{round(int(match[i], 16) * factor):02X}" for i in (2, 3, 4))
++
++    expected_program = re.sub(r"(\d):#(..)(..)(..)", scaled, authored)
++    assert "0:#" in authored and "1:#" in authored and expected_program != authored
++    assert corrected == expected_program
++
++
++# `lsappinfo info` as macOS prints it, and the older key it also used.
++@pytest.mark.parametrize("info", [
++    '[ NULL ]  ASN:0x0-0x2002: (in front) \n    bundleID="com.apple.Terminal"\n    bundle path=[ NULL ] \n',
++    '"CFBundleIdentifier"="com.apple.Terminal"\n',
++])
++def test_the_frontmost_app_is_read_from_launch_services(info):
++    def lsappinfo(argv, **_kwargs):
++        output = {"front": "ASN:0x0-0x2002:\n", "info": info}[argv[1]]
++        return SimpleNamespace(stdout=output)
++
++    # Without a run loop NSWorkspace keeps naming whatever was in front at startup.
++    stale = SimpleNamespace(bundleIdentifier=lambda: "com.example.Stale")
++    workspace = SimpleNamespace(frontmostApplication=lambda: stale)
++    appkit = SimpleNamespace(NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace))
++    with patch.dict(sys.modules, {"AppKit": appkit}):
++        with patch.object(presence_module.subprocess, "run", lsappinfo):
++            assert presence_module.frontmost_bundle_id() == "com.apple.Terminal"
++        with patch.object(presence_module.subprocess, "run", side_effect=OSError):
++            assert presence_module.frontmost_bundle_id() == "com.example.Stale"
++
++
++def test_a_led_write_waits_for_another_process_holding_the_device(tmp_path):
++    source = os.pathsep.join(filter(None, (
++        str(Path(sidepulse.__file__).resolve().parents[1]), os.environ.get("PYTHONPATH"))))
++    holder = subprocess.Popen(
++        [sys.executable, "-c",
++         "import sys\nfrom pathlib import Path\nfrom sidepulse.device_writer import device_write_lock\n"
++         "with device_write_lock(Path(sys.argv[1])):\n    print('held', flush=True)\n    sys.stdin.readline()",
++         str(tmp_path)],
++        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
++        env={**os.environ, "PYTHONPATH": source},
++    )
++    target = tmp_path / "LEDS.LED"
++    writer = threading.Thread(
++        target=write_led_program, args=("off",), kwargs={"device_path": target}, daemon=True)
++    try:
++        assert holder.stdout.readline() == "held\n"
++        writer.start()
++        writer.join(0.5)
++        waited = writer.is_alive() and not target.exists()
++    finally:
++        holder.communicate("\n", timeout=10)
++    writer.join(10)
++
++    assert waited
++    assert target.read_text().strip() == "off"
++
++
 +def test_a_host_driven_layout_advances_and_asks_to_be_woken():
 +    settings = AgentMonitorSettings(multi_signal_mode="drift", multi_signal_arrivals=False)
 +    display = policy()
@@ -4132,10 +4234,10 @@ index 000000000000..d41d4120dcc1
 +    assert row.to_dict()["agent_pid"] == 42
 diff --git a/tests/test_port_opencode_t3.py b/tests/test_port_opencode_t3.py
 new file mode 100644
-index 000000000000..081fd1dbfc32
+index 000000000000..6dba633b5817
 --- /dev/null
 +++ b/tests/test_port_opencode_t3.py
-@@ -0,0 +1,1149 @@
+@@ -0,0 +1,1294 @@
 +"""The local OpenCode and T3 Code tests (PR 14 and nix #378), on upstream's design.
 +
 +The old plugin appended to a recovery log and pushed each event to the hook
@@ -4231,6 +4333,7 @@ index 000000000000..081fd1dbfc32
 +            self.plugin.parent.mkdir(parents=True)
 +            self.plugin.write_text(opencode_plugin_source(self.log), encoding="utf-8")
 +        self.command = base / "sidepulse"
++        self.runtime: list[str] | None = None  # node unless set
 +        self.fake(f'[ "$1 $2" = "report --json" ] || exit 64\nbody=$(cat)\nprintf "%s\\n" "$body" >> "{self.output}"\n')
 +
 +    def fake(self, script: str) -> None:
@@ -4249,7 +4352,7 @@ index 000000000000..081fd1dbfc32
 +        if sessions is None:
 +            sessions = {item["data"]["sessionID"]: {} for item in events}
 +        completed = subprocess.run(
-+            [*node_command(), str(HARNESS), str(self.plugin), str(self.command)],
++            [*(self.runtime or node_command()), str(HARNESS), str(self.plugin), str(self.command)],
 +            input=json.dumps({
 +                "events": events, "sessions": sessions, "hooks": list(hooks),
 +                "env": self.env, "directory": "/tmp/project", **extra,
@@ -4257,6 +4360,8 @@ index 000000000000..081fd1dbfc32
 +            capture_output=True,
 +            text=True,
 +            timeout=60,
++            # From the start: Bun's homedir() ignores a later change of HOME.
++            env={**os.environ, **self.env},
 +        )
 +        if completed.returncode:
 +            raise AssertionError(completed.stderr)
@@ -4618,6 +4723,7 @@ index 000000000000..081fd1dbfc32
 +                hook("tool", "execute.after", "a", tool="bash", id="call_1"),
 +                hook("tool", "execute.after", "a", tool="bash", id="call_unknown"),
 +            ],
++            paced=True,
 +        )
 +
 +        reports = run.reports()
@@ -4651,7 +4757,7 @@ index 000000000000..081fd1dbfc32
 +            event("session.tool.failed", "a", id="call_1"),
 +            event("session.execution.failed", "a", error={"type": "aborted"}),
 +            {**event("session.tool.failed", "a", id="call_2"), "id": "late"},
-+        ])
++        ], paced=True)
 +
 +        self.assertEqual(
 +            [report["status"]["state"] for report in run.reports()],
@@ -4678,6 +4784,124 @@ index 000000000000..081fd1dbfc32
 +        run.run([event("session.execution.succeeded", "a")], brokenStreams=1)
 +
 +        self.assertEqual([report["status"]["state"] for report in run.reports()], ["done"])
++
++# --- report delay --------------------------------------------------------------
++
++class OpenCodeReportDeliveryTests(PluginTestCase):
++    def test_a_newer_working_report_replaces_the_queued_one(self) -> None:
++        run = PluginRun(self.base)
++        run.fake(f'body=$(cat)\nsleep 0.2\nprintf "%s\\n" "$body" >> "{run.output}"\n')
++
++        def step(number: int, event_type: str, session_id: str, **data: object) -> dict:
++            return {**event(event_type, session_id, **data), "id": str(number)}
++
++        run.run(
++            [
++                step(1, "session.execution.started", "a"),  # in flight from here on
++                step(2, "session.retry.scheduled", "a"),
++                step(3, "session.retry.scheduled", "a"),
++                step(4, "session.execution.started", "b"),
++                step(5, "permission.asked", "a", id="per_1", action="shell"),
++                step(6, "permission.replied", "a", requestID="per_1"),
++                step(7, "session.retry.scheduled", "a"),
++                step(8, "session.execution.failed", "a", error={"type": "provider"}),
++                step(9, "session.execution.started", "a"),
++                step(10, "permission.asked", "a", id="per_2", action="shell"),
++                step(11, "session.execution.succeeded", "a"),
++                step(12, "session.execution.started", "a"),
++            ],
++            hooks=[
++                hook("session", "prompt", "a"),
++                hook("tool", "execute.before", "a", tool="bash", id="call_1"),
++                hook("tool", "execute.after", "a", tool="bash", id="call_1"),
++            ],
++        )
++
++        sent = [(report["scope"], report["status"]["state"], report["context"]["event_name"])
++                for report in run.reports()]
++        self.assertEqual(sent, [
++            ("opencode-a", "working", "session.execution.started"),
++            ("opencode-a", "working", "session.retry.scheduled"),  # 3 in place of 2
++            ("opencode-b", "working", "session.execution.started"),
++            ("opencode-a", "blocked", "permission.asked"),
++            ("opencode-a", "working", "session.retry.scheduled"),  # 7 in place of 6
++            ("opencode-a", "error", "session.execution.failed"),
++            ("opencode-a", "working", "session.execution.started"),
++            ("opencode-a", "blocked", "permission.asked"),
++            ("opencode-a", "done", "session.execution.succeeded"),
++            ("opencode-a", "working", "session.execution.started"),
++            ("opencode-a", "working", "session.prompt"),
++            ("opencode-a", "working", "tool.execute.after"),  # in place of execute.before
++        ])
++        ids = [report["request_id"] for report in run.reports()]
++        self.assertEqual(ids[1], "opencode-3")
++        self.assertEqual(ids[4], "opencode-7")
++
++    def socket_run(self, state_dir: Path | None = None) -> tuple[PluginRun, Path, Path]:
++        """A run with no configured command, so the plugin may use the socket."""
++        run = PluginRun(self.base)
++        if state_dir is not None:
++            run.env["XDG_STATE_HOME"] = str(state_dir)
++        run.command = ""
++        used = self.base / "cli.jsonl"
++        installed = self.base / "home" / ".local" / "bin" / "sidepulse"
++        installed.parent.mkdir(parents=True)
++        installed.write_text(f'#!/bin/sh\nbody=$(cat)\nprintf "%s\\n" "$body" >> "{used}"\n')
++        installed.chmod(0o755)
++        socket_path = status_socket_path(Path(run.env["XDG_STATE_HOME"]) / "sidepulse" / "agent-monitor")
++        return run, socket_path, used
++
++    def test_reports_go_straight_to_the_daemon_socket(self) -> None:
++        short = tempfile.TemporaryDirectory(dir="/tmp")
++        self.addCleanup(short.cleanup)
++        deep = self.base / ("deep-" + "d" * 96)
++        # OpenCode runs plugins on Bun, whose sockets do not half-close like Node's.
++        bun = shutil.which("bun")
++        for runtime in ("node", "bun"):
++            for label, state_dir in (("short", Path(short.name)), ("hashed", deep)):
++                with self.subTest(runtime=runtime, path=label):
++                    if runtime == "bun" and not bun:
++                        self.skipTest("bun is not installed")
++                    self.base = Path(short.name) / f"{runtime}-{label}"
++                    self.base.mkdir()
++                    run, socket_path, used = self.socket_run(state_dir)
++                    run.runtime = [bun] if runtime == "bun" else None
++                    self.assertEqual(
++                        socket_path.parent == state_dir / "sidepulse" / "agent-monitor", label == "short")
++                    state = ProgramState(publisher="port-test")
++                    server = ProgramServer(state, socket_path)
++                    server.start()
++                    try:
++                        run.run([
++                            event("session.execution.started", "direct"),
++                            event("session.execution.succeeded", "direct"),
++                        ])
++                        row, = state.statuses()
++                    finally:
++                        server.stop()
++
++                    self.assertEqual((row.session_id, row.mode), ("direct", AgentMode.COMPLETED))
++                    self.assertFalse(used.exists(), "the daemon took the reports, so no CLI ran")
++
++    def test_the_cli_sends_what_the_socket_does_not_take(self) -> None:
++        for label in ("missing", "refused"):
++            with self.subTest(socket=label), tempfile.TemporaryDirectory() as tmp:
++                self.base = Path(tmp)
++                run, socket_path, used = self.socket_run()
++                server = None
++                if label == "refused":
++                    server = ProgramServer(ProgramState(publisher="port-test"), socket_path,
++                                           on_command=None)
++                    server.state.submit = lambda report: {"ok": False, "error": "busy"}
++                    server.start()
++                try:
++                    run.run([event("session.execution.succeeded", "a")])
++                finally:
++                    if server:
++                        server.stop()
++
++                sent = [json.loads(line) for line in used.read_text().splitlines()]
++                self.assertEqual([report["status"]["state"] for report in sent], ["done"])
 +
 +# --- the generated plugin's text (old tests/test_led_signals.py) ---------------
 +
@@ -4857,7 +5081,9 @@ index 000000000000..081fd1dbfc32
 +    monkeypatch.setattr("sidepulse.host_fold.load_settings", lambda: settings)
 +
 +
-+def test_t3code_hook_rows_show_at_once_when_t3_is_not_monitored(t3):
++def test_t3code_hook_rows_show_at_once_when_t3_is_not_monitored(t3, monkeypatch):
++    settings = AgentMonitorSettings().with_t3code_monitoring(False)
++    monkeypatch.setattr("sidepulse.host_fold.load_settings", lambda: settings)
 +    t3.hook("claude", "UserPromptSubmit", "claude-native-id", agent_origin="T3 Code")
 +    assert t3.row().session_id == "claude-native-id"
 +
@@ -5077,6 +5303,27 @@ index 000000000000..081fd1dbfc32
 +    assert t3.row().mode == AgentMode.WORKING
 +    t3.add(canon("task.completed", {"status": status}))
 +    assert t3.row().mode == AgentMode.WORKING
++
++
++@pytest.mark.parametrize("field", ["status", "state"])
++@pytest.mark.parametrize("value", ["failed", "error", "errored"])
++def test_t3code_a_failed_tool_call_is_not_red(t3, field, value):
++    """However the provider words it, and in Codex's own protocol too."""
++    for kind in ("item", "task"):
++        t3.add(canon(f"{kind}.started", {"itemType": "command_execution"}))
++        t3.add(canon(f"{kind}.completed", {"itemType": "command_execution", field: value}))
++        assert t3.row().mode == AgentMode.WORKING, kind
++
++    def native(method: str, **params: object) -> None:
++        date = datetime.now(timezone.utc).isoformat()
++        packet = {"provider": "codex", "protocol": "codex.app-server", "kind": "protocol", "event": {
++            "stage": "decoded", "direction": "incoming", "payload": {
++                "method": method, "params": {"threadId": "codex-native", **params}}}}
++        t3.add(f"[{date}] NTIVE: {json.dumps(packet)}\n", thread="codex-thread")
++
++    native("turn/started")
++    native("item/completed", item={"type": "commandExecution", field: value})
++    assert [row.mode for row in t3.rows()] == [AgentMode.WORKING, AgentMode.WORKING]
 +
 +
 +def test_t3code_failed_turns_report_errors(t3):
@@ -6418,3 +6665,58 @@ index 9fff97855ef0..4614e9c1f11b 100644
  
      def test_settings_window_is_not_visible(self):
          window = sb.build_settings_window(self.controller)
+diff --git a/tests/test_t3code_source.py b/tests/test_t3code_source.py
+index 75f72ed5b645..b1f8e45d3074 100644
+--- a/tests/test_t3code_source.py
++++ b/tests/test_t3code_source.py
+@@ -400,7 +400,7 @@ def test_doctor_shows_t3_service_readiness_and_uses_local_fallback(source, monke
+     monkeypatch.setenv("XDG_CONFIG_HOME", str(t3.home))
+     cmd_doctor(Namespace(json=True))
+     offline = json.loads(capsys.readouterr().out)["t3code"]
+-    assert offline == {"enabled": False, "log_directory": str(t3.root), "files_read": None,
++    assert offline == {"enabled": True, "log_directory": str(t3.root), "files_read": None,
+                        "log_directory_exists": False, "thread_links_available": False}
+ 
+ 
+@@ -418,15 +418,37 @@ def test_setup_and_uninstall_toggle_t3_monitoring(tmp_path, monkeypatch, capsys)
+         assert args.func(args) == 0
+         return capsys.readouterr().out
+ 
+-    assert not load_settings().t3code_enabled
+-    assert "t3code: would enable" in setup("--dry-run")
+-    assert not load_settings().t3code_enabled
+-    assert "t3code: enabled" in setup()
+     assert load_settings().t3code_enabled
+     assert "t3code: would disable" in setup("--uninstall", "--dry-run")
+     assert load_settings().t3code_enabled
+     assert "t3code: disabled" in setup("--uninstall")
+     assert not load_settings().t3code_enabled
++    assert "t3code: would enable" in setup("--dry-run")
++    assert not load_settings().t3code_enabled
++    assert "t3code: enabled" in setup()
++    assert load_settings().t3code_enabled
++
++
++@pytest.mark.parametrize(("stored", "monitors"), [
++    (None, True),  # no settings file yet
++    ({}, True),  # a file that predates the key
++    ({"t3code_enabled": False}, False),
++])
++def test_t3_is_monitored_unless_the_settings_file_turns_it_off(tmp_path, monkeypatch, stored, monitors):
++    from sidepulse.settings import default_settings_path, load_settings
++    from sidepulse.t3_scanner import T3Scanner
++
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    if stored is not None:
++        default_settings_path().parent.mkdir(parents=True)
++        default_settings_path().write_text(json.dumps(stored))
++    started = []
++    monkeypatch.setattr("sidepulse.t3_scanner.subprocess.Popen", lambda command, **_: started.append(command))
++    scanner = T3Scanner(SimpleNamespace(clear_t3_scan_sessions=lambda: None), tmp_path / "status.sock")
++
++    scanner.sync(load_settings().t3code_enabled)  # as the service's loop does
++
++    assert [command[-4:-2] for command in started] == ([["service", "scan-t3"]] if monitors else [])
+ 
+ 
+ def test_separate_scanner_reports_to_daemon_and_stops_when_disabled(tmp_path, monkeypatch):

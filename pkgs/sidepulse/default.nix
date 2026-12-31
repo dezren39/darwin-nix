@@ -1,5 +1,6 @@
 {
   lib,
+  bun,
   darwin,
   gitMinimal,
   nodejs,
@@ -57,6 +58,9 @@ python3Packages.buildPythonApplication rec {
     # Drives the OpenCode v2 plugin through a fake plugin context;
     # those tests skip themselves without node.
     nodejs
+    # OpenCode runs plugins on Bun, whose sockets differ from Node's: the
+    # plugin's socket test runs under both.
+    bun
     # Upstream's update-check tests build a scratch repository.
     gitMinimal
     # Upstream's device_write_lock (05bc5ed) keeps its lock files under

@@ -8,6 +8,22 @@ use and T3 thread handling. Carries the old sidepulse-pr-14 and
 sidepulse-dezren39-nix-378 patches and the T3 half of -333, on top of the OpenCode
 and T3 support upstream now ships.
 
+diff --git a/README.md b/README.md
+index 6361270a6797..0c66dd4dc9de 100644
+--- a/README.md
++++ b/README.md
+@@ -1033,8 +1033,9 @@ row to open that agent using the remembered choice for that provider. Use the
+ session's Open Options row to choose and remember another opener, such as the
+ provider app, Terminal resume, or Claude Code in VS Code.
+ 
+-Enable T3 Code in Settings → Agents or run `sidepulse setup t3code`. To stop
+-monitoring its provider logs, click Disable or run `sidepulse setup t3code --uninstall`.
++SidePulse monitors T3 Code by default. To stop monitoring its provider logs,
++click Disable in Settings → Agents or run `sidepulse setup t3code --uninstall`;
++`sidepulse setup t3code` turns it back on.
+ A separate process reads recent provider logs and reports status to the
+ SidePulse background service, even without native SidePulse hooks. Provider hooks and T3 events
+ share a session when SidePulse can match the provider's native session ID or
 diff --git a/src/sidepulse/host_fold.py b/src/sidepulse/host_fold.py
 new file mode 100644
 index 000000000000..1eba24897274
@@ -509,10 +525,10 @@ index fe27ed7ec309..4466062cdcf7 100644
      )
      return aliases.get(normalized)
 diff --git a/src/sidepulse/resources/opencode/sidepulse.ts b/src/sidepulse/resources/opencode/sidepulse.ts
-index 5a78853e9c28..f7f8804bd4e5 100644
+index 5a78853e9c28..20fa69c0a329 100644
 --- a/src/sidepulse/resources/opencode/sidepulse.ts
 +++ b/src/sidepulse/resources/opencode/sidepulse.ts
-@@ -1,12 +1,18 @@
+@@ -1,24 +1,38 @@
  // SidePulse status for OpenCode.
  // Managed by SidePulse: `sidepulse setup` replaces this file and
  // `sidepulse setup opencode --uninstall` removes it.
@@ -524,7 +540,8 @@ index 5a78853e9c28..f7f8804bd4e5 100644
 -// title and directory, plus a short permission or question message. Prompts,
 -// tool input and tool output are never sent.
 +// maps OpenCode session events and hooks to SidePulse program-status reports
-+// and submits each one with `sidepulse report --json`. Reports carry the
++// and submits each one to the daemon's socket, or with `sidepulse report
++// --json` when the socket does not take it or a command is configured. Reports carry the
 +// session state, title, directory, origin and running tool name, plus a short
 +// permission or question message. Prompts, tool input and tool output are
 +// never sent.
@@ -535,11 +552,14 @@ index 5a78853e9c28..f7f8804bd4e5 100644
  //
  // The file has no imports outside Node's standard library, so it loads from
  // the plugins folder without installing packages. The default export is its
-@@ -14,11 +20,16 @@
+ // only export: OpenCode 1 would call any other exported function as a plugin.
  
- import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+-import { spawn, spawnSync, type ChildProcess } from "node:child_process"
++import { spawn, spawnSync } from "node:child_process"
++import { createHash } from "node:crypto"
  import { existsSync } from "node:fs"
 +import { appendFile, mkdir } from "node:fs/promises"
++import { connect } from "node:net"
  import { homedir } from "node:os"
 -import { join } from "node:path"
 +import { dirname, join } from "node:path"
@@ -553,10 +573,12 @@ index 5a78853e9c28..f7f8804bd4e5 100644
    "session.execution.succeeded",
    "session.execution.failed",
    "session.execution.interrupted",
-@@ -34,6 +45,72 @@ const EVENT_TYPES = [
+@@ -34,6 +48,74 @@ const EVENT_TYPES = [
  const MAX_MESSAGE_CHARS = 240
  const MAX_STATUS_TITLE_BYTES = 192
  const REPORT_TIMEOUT_MS = 5000
++// The daemon's own deadline for one request.
++const SOCKET_TIMEOUT_MS = 1000
 +const RESUBSCRIBE_DELAY_MS = 1000
 +
 +const SIDEPULSE_LOG =
@@ -626,7 +648,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
  
  type State = "idle" | "working" | "blocked" | "done" | "error" | "clear"
  
-@@ -43,6 +120,8 @@ type Waiting = { kind: "permission" | "question"; sessionID: string; msg?: strin
+@@ -43,6 +125,8 @@ type Waiting = { kind: "permission" | "question"; sessionID: string; msg?: strin
  type Tracked = {
    state: State
    waiting: Map<string, Waiting>
@@ -635,7 +657,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
    title?: string
    cwd?: string
  }
-@@ -54,11 +133,24 @@ type SessionInfo = {
+@@ -54,24 +138,83 @@ type SessionInfo = {
    location?: { directory?: string }
  }
  
@@ -652,6 +674,13 @@ index 5a78853e9c28..f7f8804bd4e5 100644
 +
 +type Registration = { dispose(): unknown }
 +type Hook = (name: string, callback: (input: any) => Promise<void>) => Promise<Registration>
++
++type Report = {
++  scope: string
++  status: Record<string, unknown>
++  context: Record<string, string>
++  [key: string]: unknown
++}
  
  type Context = {
    options?: Record<string, unknown>
@@ -662,7 +691,61 @@ index 5a78853e9c28..f7f8804bd4e5 100644
    event: {
      subscribe(options: { types: string[]; signal: AbortSignal }): AsyncIterable<Event>
    }
-@@ -94,17 +186,50 @@ type SessionTracking = {
+ }
+ 
++function configuredCommand(option: unknown): string | undefined {
++  return firstString(option, process.env.SIDEPULSE_BIN)
++}
++
+ function sidepulseCommand(option: unknown): string {
+-  if (typeof option === "string" && option) return option
+-  if (process.env.SIDEPULSE_BIN) return process.env.SIDEPULSE_BIN
++  const configured = configuredCommand(option)
++  if (configured) return configured
+   // OpenCode's background service may not have ~/.local/bin on its PATH.
+   const installed = join(homedir(), ".local", "bin", "sidepulse")
+   return existsSync(installed) ? installed : "sidepulse"
+ }
+ 
++// Where the daemon listens (docs/protocol/program-status.md), found the way
++// `sidepulse report` finds it. A path too long for a Unix socket is hashed.
++function statusSockets(): string[] {
++  if (process.platform === "win32") return []
++  const fallback = join(process.env.HOME || homedir(), ".local", "state")
++  return [...new Set([process.env.XDG_STATE_HOME || fallback, fallback].map((state) => {
++    const path = join(state, "sidepulse", "agent-monitor", "program-status.sock")
++    if (Buffer.byteLength(path) <= 96) return path
++    const digest = createHash("sha256").update(path).digest("hex").slice(0, 16)
++    return join("/tmp", `sidepulse-status-${process.getuid!()}`, `${digest}.sock`)
++  }))]
++}
++
++// One JSON object, a write-side EOF, one JSON reply. Resolves whether the
++// daemon accepted it.
++function writeSocket(path: string, body: string): Promise<boolean> {
++  return new Promise((resolve) => {
++    const socket = connect(path)
++    const timer = setTimeout(() => socket.destroy(), SOCKET_TIMEOUT_MS)
++    let reply = ""
++    socket.setEncoding("utf8")
++    socket.on("data", (chunk) => { reply += chunk })
++    socket.on("error", () => {})
++    socket.once("close", () => {
++      clearTimeout(timer)
++      try {
++        resolve(JSON.parse(reply).ok === true)
++      } catch {
++        resolve(false)
++      }
++    })
++    socket.end(body)
++  })
++}
++
+ function clip(text: string | undefined): string | undefined {
+   const value = text?.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim()
+   if (!value) return undefined
+@@ -94,17 +237,50 @@ type SessionTracking = {
    tracked: Map<string, Tracked>
    sessions: Map<string, Promise<SessionInfo | undefined>>
    roots: Map<string, string>
@@ -673,9 +756,10 @@ index 5a78853e9c28..f7f8804bd4e5 100644
  
  function createSidePulse(
 -  ctx: Pick<Context, "session">,
-+  ctx: { session: Pick<Context["session"], "get"> },
-   submit: (report: object) => void,
+-  submit: (report: object) => void,
 -  { tracked, sessions, roots }: SessionTracking,
++  ctx: { session: Pick<Context["session"], "get"> },
++  submit: (report: Report) => void,
 +  tracking: SessionTracking,
  ) {
 +  const { tracked, sessions, roots } = tracking
@@ -716,7 +800,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
          // Forget a failed lookup so a later event can retry it.
          sessions.delete(sessionID)
          return undefined
-@@ -136,9 +261,10 @@ function createSidePulse(
+@@ -136,9 +312,10 @@ function createSidePulse(
    const session = (root: SessionInfo) => {
      let entry = tracked.get(root.id)
      if (!entry) {
@@ -728,7 +812,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
      entry.title = clip(root.title) ?? entry.title
      entry.cwd = root.location?.directory ?? entry.cwd
      return entry
-@@ -156,7 +282,17 @@ function createSidePulse(
+@@ -156,7 +333,17 @@ function createSidePulse(
        ? "SessionClosed"
        : event.type
      const context: Record<string, string> = { provider: "opencode", session_id: rootID, event_name: eventName }
@@ -746,7 +830,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
      if (entry.title) {
        context.title = statusTitle(entry.title)
        // OpenCode titles belong to the session, so SidePulse shows renames.
-@@ -189,23 +325,40 @@ function createSidePulse(
+@@ -189,23 +376,40 @@ function createSidePulse(
  
    const finalState = (event: Event): State | undefined => {
      if (event.type === "session.execution.succeeded") return "done"
@@ -789,7 +873,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
          return send(event, sessionID, entry)
        }
        // A deleted subagent can never answer the prompts it left open.
-@@ -218,6 +371,7 @@ function createSidePulse(
+@@ -218,6 +422,7 @@ function createSidePulse(
      }
  
      const root = await rootOf(sessionID)
@@ -797,7 +881,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
      if (!root) return
      const isRoot = root.id === sessionID
  
-@@ -230,15 +384,41 @@ function createSidePulse(
+@@ -230,15 +435,41 @@ function createSidePulse(
        return send(event, root.id, entry)
      }
  
@@ -840,7 +924,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
        case "session.execution.succeeded":
        case "session.execution.failed":
        case "session.execution.interrupted": {
-@@ -249,6 +429,7 @@ function createSidePulse(
+@@ -249,6 +480,7 @@ function createSidePulse(
          const state = finalState(event)
          if (!state) return
          entry.waiting.clear()
@@ -848,7 +932,139 @@ index 5a78853e9c28..f7f8804bd4e5 100644
          entry.state = state
          break
        }
-@@ -373,6 +554,7 @@ class Reporter {
+@@ -276,65 +508,92 @@ function createSidePulse(
+   }
+ }
+ 
++type Queued = { body: string; scope: string; replaceable: boolean }
++
+ // Sends reports one at a time, in event order, so the daemon sees them in the
+-// order they happened.
++// order they happened. Writing to the socket saves starting `sidepulse report`,
++// about 0.2 s, each time.
+ class Reporter {
+-  private pending: string[] = []
+-  private running?: ChildProcess
++  private pending: Queued[] = []
+   private runningBody?: string
+   private warned = false
+   private idleWaiters: (() => void)[] = []
+   private command: string
++  private direct: boolean
+ 
+-  constructor(command: string) {
++  constructor(command: string, direct: boolean) {
+     this.command = command
++    this.direct = direct
+     // `opencode run` exits as soon as its session finishes. Reports that are
+     // still queued then would be lost, so they are sent before exiting.
+     process.once("exit", () => this.flushSync())
+   }
+ 
+-  push(report: object) {
+-    this.pending.push(JSON.stringify(report))
++  push(report: Report) {
++    const { scope, status, context } = report
++    // A newer "working" report says all that a queued one did. Anything else is
++    // a change that must arrive, and so is a person's prompt, which clears an
++    // earlier failure.
++    const replaceable = status.state === "working" && context.event_name !== "session.prompt"
++    const next = { body: JSON.stringify(report), scope, replaceable }
++    // Only the session's latest queued report, so its order never changes.
++    const last = this.pending.findLastIndex((queued) => queued.scope === scope)
++    if (replaceable && this.pending[last]?.replaceable) this.pending[last] = next
++    else this.pending.push(next)
+     this.pump()
+   }
+ 
+   // Resolves once every queued report has been sent.
+   idle(): Promise<void> {
+-    if (!this.running && !this.pending.length) return Promise.resolve()
++    if (this.runningBody === undefined && !this.pending.length) return Promise.resolve()
+     return new Promise((resolve) => this.idleWaiters.push(resolve))
+   }
+ 
+   private pump() {
+-    if (this.running) return
+-    const body = this.pending.shift()
++    if (this.runningBody !== undefined) return
++    const body = this.pending.shift()?.body
+     if (body === undefined) {
+       this.idleWaiters.splice(0).forEach((resolve) => resolve())
+       return
+     }
+-    // A detached child in its own process group outlives OpenCode.
+-    const child = spawn(this.command, ["report", "--json"], {
+-      detached: true,
+-      stdio: ["pipe", "ignore", "ignore"],
+-      windowsHide: true,
+-    })
+-    this.running = child
+     this.runningBody = body
+-    child.stdin?.on("error", () => {})
+-    child.stdin?.end(body)
+-    const timer = setTimeout(() => child.kill(), REPORT_TIMEOUT_MS)
+-    let done = false
+-    const finish = (failure?: string) => {
+-      if (done) return
+-      done = true
+-      clearTimeout(timer)
+-      this.fail(failure)
+-      this.running = undefined
++    void this.deliver(body).finally(() => {
+       this.runningBody = undefined
+       this.pump()
++    })
++  }
++
++  private async deliver(body: string) {
++    if (this.direct) {
++      for (const path of statusSockets()) if (await writeSocket(path, body)) return
+     }
+-    child.once("error", (error) => finish(error.message))
+-    child.once("exit", (code, signal) => finish(code === 0 ? undefined : signal ?? `exit ${code}`))
+-    child.unref()
++    // The daemon ignores a repeated request_id, so trying again is safe.
++    await this.spawnReport(body)
++  }
++
++  private spawnReport(body: string): Promise<void> {
++    return new Promise((resolve) => {
++      // A detached child in its own process group outlives OpenCode.
++      const child = spawn(this.command, ["report", "--json"], {
++        detached: true,
++        stdio: ["pipe", "ignore", "ignore"],
++        windowsHide: true,
++      })
++      child.stdin?.on("error", () => {})
++      child.stdin?.end(body)
++      const timer = setTimeout(() => child.kill(), REPORT_TIMEOUT_MS)
++      let done = false
++      const finish = (failure?: string) => {
++        if (done) return
++        done = true
++        clearTimeout(timer)
++        this.fail(failure)
++        resolve()
++      }
++      child.once("error", (error) => finish(error.message))
++      child.once("exit", (code, signal) => finish(code === 0 ? undefined : signal ?? `exit ${code}`))
++      child.unref()
++    })
+   }
+ 
+   private flushSync() {
+@@ -343,7 +602,8 @@ class Reporter {
+     // only outstanding report. Replay it first, so the queued ones
+     // cannot overtake it. The daemon ignores a repeated request_id, so the
+     // detached copy changes nothing if it lands later.
+-    const bodies = [...(this.runningBody ? [this.runningBody] : []), ...this.pending.splice(0)]
++    const queued = this.pending.splice(0).map((report) => report.body)
++    const bodies = [...(this.runningBody ? [this.runningBody] : []), ...queued]
+     const deadline = Date.now() + REPORT_TIMEOUT_MS
+     for (const body of bodies) {
+       const remaining = deadline - Date.now()
+@@ -373,6 +633,7 @@ class Reporter {
  // copies: the newest module takes over and older copies go quiet.
  const MAX_SEEN_EVENTS = 1000
  const MODULE = {}
@@ -856,7 +1072,14 @@ index 5a78853e9c28..f7f8804bd4e5 100644
  type Shared = {
    module: object
    contexts: Context[]
-@@ -396,6 +578,7 @@ function sharedState(ctx: Context): Shared {
+@@ -391,11 +652,13 @@ function sharedState(ctx: Context): Shared {
+   // Keep the queue and pending prompts through a module reload. A fresh
+   // reporter could deliver a newer event before an older queued report.
+   const contexts: Context[] = current?.contexts ?? []
+-  const reporter = current?.reporter ?? new Reporter(sidepulseCommand(ctx.options?.command))
++  const reporter = current?.reporter ??
++    new Reporter(sidepulseCommand(ctx.options?.command), !configuredCommand(ctx.options?.command))
+   const tracking: SessionTracking = current?.tracking ?? {
      tracked: new Map(),
      sessions: new Map(),
      roots: new Map(),
@@ -864,7 +1087,7 @@ index 5a78853e9c28..f7f8804bd4e5 100644
    }
    const lookup = { session: { get: (input: { sessionID: string }) => contexts.at(-1)!.session.get(input) } }
    const handle = createSidePulse(lookup, (report) => reporter.push(report), tracking)
-@@ -417,23 +600,72 @@ function sharedState(ctx: Context): Shared {
+@@ -417,23 +680,72 @@ function sharedState(ctx: Context): Shared {
  
  export default {
    id: "sidepulse",

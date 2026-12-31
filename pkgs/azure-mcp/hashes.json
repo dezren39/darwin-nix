@@ -1,7 +1,7 @@
 {
-  "version": "3.0.0",
+  "version": "3.0.3",
   "hashes": {
-    "aarch64-darwin": "sha512-jdtYy8PsWn7gcbg30B9/J8ALvyPaJAW4RouOSXjrWRM7rOINq9dbWY8Hox+LEioKWVfFenzaB2nKTSZcyn1cAg==",
-    "x86_64-darwin": "sha512-i9F9+Oivhyy6oC5B2TbQvLsg/qnqI2k7//0csvFBNb290O8GKkkVS7MJUuoHMnx1Pa++ytsO1lH6OVfQB5v1wg=="
+    "aarch64-darwin": "sha512-100mxxlVh/VCGzO/LZWv0MSjVFjQ7mFLXnHVleGg/hrOXMw5x6MrU1jg1XmM+qoU6FTaS8bT3TMntBgqoSZy8g==",
+    "x86_64-darwin": "sha512-ewUionMf/YP3RRjHnv4bkTsAYLmCP+Z18+YgdPtX0KgdcBV0WxOXirRJS2fVnLrxhULn6aMjXM9RulPKX1Tuzg=="
   }
 }

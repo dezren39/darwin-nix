@@ -85,6 +85,9 @@ python3Packages.buildPythonApplication rec {
     "test_declared_frameworks_are_actually_installed"
     "test_every_shipped_module_imports_after_plain_install"
     "test_status_bar_imports_after_plain_install"
+    # pip sees the build's PYTHONPATH and installs no dependencies into the
+    # clean virtualenv, which the test then runs without that path.
+    "test_status_bar_start_foreground_gets_past_startup"
     "test_structured_t3_helper_operation_removes_live_session"
     "test_t3code_canonical_sessions_replace_duplicate_hook_rows"
     "test_t3code_origin_hooks_stay_pending_until_canonical_row"

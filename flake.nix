@@ -991,6 +991,7 @@ rec {
               cp $src/scripts/context-diet-budget.py $src/scripts/context-diet-budget.test.py scripts/
               cp $src/scripts/context-warming-audit.py $src/scripts/context-warming-audit.test.py scripts/
               cp $src/scripts/sidepulse-led-demo.py $src/scripts/sidepulse-led-demo.test.py scripts/
+              cp $src/scripts/retrieval-arctic-run.py $src/scripts/retrieval-arctic-run.test.py scripts/
               chmod -R u+w pkgs scripts
               export HOME="$TMPDIR/home"
               mkdir -p "$HOME"
@@ -1002,6 +1003,7 @@ rec {
               python3 -I scripts/context-diet-budget.test.py
               python3 -I scripts/context-warming-audit.test.py
               python3 scripts/sidepulse-led-demo.test.py
+              python3 -I scripts/retrieval-arctic-run.test.py
               touch $out
             '';
         orphaned-node-suites-tests =

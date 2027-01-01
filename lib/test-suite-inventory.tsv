@@ -81,6 +81,7 @@ scripts/context-diet-budget.test.py	interpreter-named	suite is run through pytho
 scripts/context-warming-audit.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check
 scripts/context-diet-capture.test.mjs	interpreter-named	offline capture suite runs through node in context-diagnostics-tests, including its TypeScript plugin dependency
 scripts/context-warming-check.test.py	interpreter-named	warming policy suite runs through python in context-diagnostics-tests with node and the JSONC parser
+scripts/retrieval-arctic-run.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2894)
 scripts/retrieval-bench.test.mjs	interpreter-named	offline retrieval fixture suite runs through node
 scripts/retrieval-methods.test.py	interpreter-named	independent retrieval metric and signature parser suite runs through python with node
 scripts/sidepulse-led-demo.test.py	interpreter-named	suite is run through python by the orphaned-python-suites-tests flake check (#2415)
